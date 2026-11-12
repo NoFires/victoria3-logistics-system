@@ -100,10 +100,15 @@ powershell -ExecutionPolicy Bypass -File deploy.ps1 -Uninstall
 ## 5. 当前状态与恢复入口
 
 - **当前交付产物**：`dist/freight/freight.dll`（`27cefa0a…`，52,197,771 B）＋`dist/version.dll`（`71dae36d…`，779,879 B），与本机安装目录一致。一期 `G1/G3/G4/G5/G7/G8` 已关闭，`A01–A27` 为 **25 PASS / 2 PARTIAL**（`A12`、`A24`）。
-- **二期进度**：`ECONOMY_DESIGN.md` 已深化至 v1.3；阶段 1 容量层与 `LA` 纯本地模型（`native/src/logistics_capacity.h`＋`logistics_capacity_tests.cpp` 486 项断言）已接入 `build_tests.ps1` 全绿通过，未改冻结 DLL。
+- **二期进度**：`ECONOMY_DESIGN.md` 已定稿至 v1.4（明确区分**第一版 MVP 阶段 1–4 唯一主线**与**第二版第 8 节冻结扩展规划**，要求先完成第一版）；阶段 1 容量层与 `LA` 纯本地模型（`native/src/logistics_capacity.h`＋`logistics_capacity_tests.cpp` 486 项断言）已接入 `build_tests.ps1` 全绿通过，未改冻结 DLL。
 - **恢复入口**：先读 [STATUS.md](docs/transport/STATUS.md) → [TASKS.md](docs/transport/TASKS.md) → [ECONOMY_DESIGN.md](ECONOMY_DESIGN.md)；交付信息见 [DELIVERY.md](docs/DELIVERY.md)。
 
 ## 6. 进度日志（精简保留当前里程碑，最新在上）
+
+### 2026-11-13 — R295：锁定《物流改写》第一版 MVP 范围并写入第二版扩展规划（v1.4）
+
+- 更新 [ECONOMY_DESIGN.md](ECONOMY_DESIGN.md) 至 v1.4，并同步 [MASTER_PLAN.md](MASTER_PLAN.md)、[TASKS.md](docs/transport/TASKS.md) 与 [STATUS.md](docs/transport/STATUS.md)：明确**第一版 MVP（阶段 1–4）为唯一主线**，要求接手 Agent 必须先完成并验收第一版，严禁在第一版完结前提前实施第 8 节的第二版扩展。
+- 冻结第一版口径：砍出内陆倒卖、卖港口过境权收费与跨独立市场陆桥；阶段 2 补齐国际 `statePairs` 对起终州海门 `C_sea` 与 `LA` 的计入；阶段 3 优先按方案 3B（`< 2%` GDP 与 10 年收敛门控）最快闭合；第二版规划含 `w_g` 轻重分化、3A 资金闭环＋水运利益、What-If 试算、跨国中转三件套及地形/港级/焦土。
 
 ### 2026-11-13 — R294：合并 R293 工作树、深化 ECONOMY_DESIGN.md v1.3、落地阶段 1 容量层并全仓精简文档
 
