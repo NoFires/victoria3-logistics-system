@@ -184,6 +184,13 @@ if ($LASTEXITCODE -ne 0) { throw "freight tests build failed" }
 & (Join-Path $testBuild 'freight_tests.exe')
 if ($LASTEXITCODE -ne 0) { throw "freight tests failed" }
 & (Join-Path $tools 'g++.exe') -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX "-I$here\src" `
+  -o (Join-Path $testBuild 'logistics_capacity_tests.exe') (Join-Path $here 'test\logistics_capacity_tests.cpp') `
+  (Join-Path $here 'src\dev_snapshot.cpp') (Join-Path $here 'src\freight.cpp') (Join-Path $here 'src\route_data.cpp') `
+  (Join-Path $here 'src\util.cpp') (Join-Path $here 'src\log.cpp') '-ladvapi32' '-lshell32' '-lole32' '-luuid'
+if ($LASTEXITCODE -ne 0) { throw "logistics capacity tests build failed" }
+& (Join-Path $testBuild 'logistics_capacity_tests.exe')
+if ($LASTEXITCODE -ne 0) { throw "logistics capacity tests failed" }
+& (Join-Path $tools 'g++.exe') -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX "-I$here\src" `
   -o (Join-Path $testBuild 'freight_engine_tests.exe') (Join-Path $here 'test\freight_engine_tests.cpp') `
   (Join-Path $here 'src\freight_engine.cpp') (Join-Path $here 'src\native_trade_view.cpp') (Join-Path $here 'src\freight_worker.cpp') `
   (Join-Path $here 'src\freight.cpp') (Join-Path $here 'src\route_data.cpp') `
