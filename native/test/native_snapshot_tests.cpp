@@ -182,11 +182,11 @@ int main(){
     GoodsMemoryReader memory=[&](uint64_t at,void* out,size_t n){
       for(size_t i=0;i<n;++i){auto f=bytes.find(at+i);if(f==bytes.end())return false;((uint8_t*)out)[i]=f->second;}return true;
     };
-    put(tlsArray,tls);put(tls+0x5b60,uint8_t(1));put(tls+0x34c,uint32_t(1));
-    put(module+0x05404748,uint32_t(2));put(module+0x05404738,uint32_t(0));
-    put(module+0x05c07c18,idler);put(idler,module+0x04678bc0);put(idler+0x20,uint8_t(1));
-    put(module+0x05c07c68,root);put(root,module+0x04660618);put(root+0x588,uint32_t(4));put(root+0x608,machine);
-    put(machine+8,uint32_t(59883360));put(machine+0x120,world);put(module+0x05bd69c8,db);
+    put(tlsArray,tls);put(tls+0x5b60,uint8_t(1));put(tls+0x53c,uint32_t(1));
+    put(module+0x054368a8,uint32_t(2));put(module+0x05436898,uint32_t(0));
+    put(module+0x05c3ef38,idler);put(idler,module+0x046839a8);put(idler+0x20,uint8_t(1));
+    put(module+0x05c3ef90,root);put(root,module+0x04689518);put(root+0x588,uint32_t(4));put(root+0x608,machine);
+    put(machine+8,uint32_t(59883360));put(machine+0x120,world);put(module+0x05c0dcb8,db);
     // A formal native request needs no embedded map/rail graph. Even its access
     // rejection must be reached without those former prerequisites.
     auto valid=bytes;auto request=*a;
@@ -195,8 +195,8 @@ int main(){
           why=="outside completed command scope","selector cannot run outside the verified completed-command access scope");
     };
     rejected(kRvaCommandScopeReturn+1);
-    for(auto [at,value]:{std::pair{tls+0x34c,uint32_t(0)},std::pair{module+0x05404748,uint32_t(1)},
-                       std::pair{module+0x05404738,uint32_t(1)},std::pair{root+0x588,uint32_t(3)}}){
+    for(auto [at,value]:{std::pair{tls+0x53c,uint32_t(0)},std::pair{module+0x054368a8,uint32_t(1)},
+                       std::pair{module+0x05436898,uint32_t(1)},std::pair{root+0x588,uint32_t(3)}}){
       put(at,value);rejected(kRvaCommandScopeReturn);bytes=valid;
     }
     put(tls+0x5b60,uint8_t(0));rejected(kRvaCommandScopeReturn);bytes=valid;

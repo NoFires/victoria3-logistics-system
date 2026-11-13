@@ -88,7 +88,7 @@ powershell -ExecutionPolicy Bypass -File deploy.ps1 -Uninstall
 
 | 路径 | 说明 |
 |---|---|
-| `native/src` | 原生实现与二期本地模型；`game.cpp`/`offsets.h` 使用精确 1.15.0 版本门控 |
+| `native/src` | 原生实现与二期经济改写模型；`game.cpp`/`offsets.h` 使用精确 1.15.1 版本门控 |
 | `native/test` | 回归测试；新增测试必须接入 `native/build_tests.ps1` |
 | `data/` | 五份派生地图数据，参与 DLL 资源打包，**不可删** |
 | `native/assets`、`native/third_party` | GUI/shader 片段与 ImGui/MinHook，**不可删** |
@@ -99,11 +99,21 @@ powershell -ExecutionPolicy Bypass -File deploy.ps1 -Uninstall
 
 ## 5. 当前状态与恢复入口
 
-- **当前交付产物**：`dist/freight/freight.dll`（`27cefa0a…`，52,197,771 B）＋`dist/version.dll`（`71dae36d…`，779,879 B），与本机安装目录一致。一期 `G1/G3/G4/G5/G7/G8` 已关闭，`A01–A27` 为 **25 PASS / 2 PARTIAL**（`A12`、`A24`）。
-- **二期进度**：`ECONOMY_DESIGN.md` 已定稿至 v1.4（明确区分**第一版 MVP 阶段 1–4 唯一主线**与**第二版第 8 节冻结扩展规划**，要求先完成第一版）；阶段 1 容量层与 `LA` 纯本地模型（`native/src/logistics_capacity.h`＋`logistics_capacity_tests.cpp` 486 项断言）已接入 `build_tests.ps1` 全绿通过，未改冻结 DLL。
+- **当前交付产物**：`dist/freight/freight.dll`（`eafb15bc7a3d18a88c2c28c92469c9be2ad475c76a0c4c5b75093d898f3bc381`，55,159,225 B）＋`dist/version.dll`（`32a1d87ce8ae310e05f12b70c4d4f3695847f818ca5ca577fceeff6eeeac63a0`，781,109 B，R297 静默硬错误模式），绑定 Victoria 3 `1.15.1`（`fb4ec069…`），与游戏安装目录逐字节一致。
+- **完成范围**：Victoria 3 `1.15.1` 全量迁移、《物流改写》**第一版 MVP（阶段 1–4）**与 `version.dll` 静默容错全部完成并实机验收通过；同构建 `A01–A27` 为 **25 PASS / 2 PARTIAL**（`A12`、`A24`）；`ECONOMY_DESIGN.md` 第 8 节第二版扩展规划保持冻结待命。
 - **恢复入口**：先读 [STATUS.md](docs/transport/STATUS.md) → [TASKS.md](docs/transport/TASKS.md) → [ECONOMY_DESIGN.md](ECONOMY_DESIGN.md)；交付信息见 [DELIVERY.md](docs/DELIVERY.md)。
 
 ## 6. 进度日志（精简保留当前里程碑，最新在上）
+
+### 2026-11-13 — R297：根治 `version.dll` 加载截断/损坏 PE 时的“损坏的映像（`0xc000007b`）”系统弹窗
+
+定位 18:04–18:41 部署测试期间出现的 `victoria3.exe - 损坏的映像 (0xc000007b)` 根因：`native/src/proxy.cpp` 工作线程调用 `LoadLibraryExW` 未设 `SEM_FAILCRITICALERRORS`，遇到带 `MZ/PE` 头的截断镜像时由 `ntdll` 触发 `csrss.exe` 模态弹窗。先在 `tools/test_freight_loader.py` 无弹窗复现 `mode=0x0` 失败，再补入 `SetThreadErrorMode` 与 `corrupt-pe` 用例并重编部署 `version.dll`（`32a1d87c…`，主体 `eafb15bc…` 哈希不变）；实机 `victoria3.exe` 截断镜像测试与全套官方门控零弹窗通过（系统 `Event ID 26` 零新增）。
+
+### 2026-11-13 — R296：Victoria 3 1.15.1 全量迁移、《物流改写》第一版 MVP（阶段 2A–4）闭环与同构建终验
+
+1. **1.15.1 精确迁移**：完成 `1.15.0` ↔ `1.15.1`（`fb4ec069…`）全量 RVA/vtable/结构体偏移校验（修正 TLS `+0x8680`/`+0x86c8`、命令上下文 `TLS+0x53c`、`CMarketPanel +0x1D8` 及过滤栏容器），三套真机码 ABI harness 与统一测试套件全过。
+2. **阶段 2A–3 落地**：1,156 州四字段实机探针 100% 匹配；新增 `native_state_capacity.h`、`native_economy_write.h` 及回归用例；国际与同市场海门汇入、`LA` 剔除 `UpstreamShortage` 双重惩罚、`freight.ini` 默认关闭惰性写钩子、受控 `price_impact` 与本地 `transportation` 买单注入（含 `<2%` GDP/高价退守 3A 护栏与 `0x00D9E180` 实时余量防超卖）、市场/州面板 LA 卡片/徽章/五因 Tooltip 及英文 `Single good` 修正全部实机通过。
+3. **阶段 4 校准与同构建 `eafb15bc…` 终验**：校准 `economy_k1=20, economy_c_trans=0.05`；32.5 天模拟 `229` 州更新价格零越界、亏损铁路从 `£15.08` 收敛至 `£30.00` 盈利均衡（`settled_exceeds_sell=0`）、关闭即刻自愈。同构建完成 A25 六臂三对（P95 `+0.2821/+0.3989/+0.3171 ms`、模拟降幅 `≤0.80%`）、20 轮缓存（`uploads=0 reused=206`）、G8 四例部署＋换装演练、G4 五夹具改图矩阵及生命周期重绑，五项输入与存档逐字节保持。
 
 ### 2026-11-13 — R295：锁定《物流改写》第一版 MVP 范围并写入第二版扩展规划（v1.4）
 

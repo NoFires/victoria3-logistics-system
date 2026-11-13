@@ -20,6 +20,9 @@ struct LogisticsCapacityParams {
   double impactMin = 0.15;
   double laSmoothTarget = 0.0;
   double maxLaStep = 0.10;
+  double maxTransportGdpShare = 0.02;   // 3B hard cap: injected D_trans * P_trans <= 2% state output
+  double baseTransportPrice = 30.0;     // 00_goods.txt: transportation cost = 30
+  double maxTransportPriceRatio = 1.70; // 3B -> 3A auto-fallback before +75% ceiling pin
   double RailPerTransport() const { return 1.0 / transportPerFreight; }
 };
 
@@ -35,6 +38,8 @@ struct StateCapacityInput {
   double scriptPriceModifiers = 0.0;
   double vanillaMarketAccess = 1.0;
   std::optional<double> previousLa;
+  double stateOutputValue = 0.0; // sum(bldgSell * localPrice); 0 = unknown/unconstrained in pure unit tests
+  double localTransPrice = 30.0;
 };
 
 struct StateEndpointDemand {
@@ -80,6 +85,9 @@ struct StateCapacityOutcome {
   double baseCarried = 0.0;
   double railCarried = 0.0;
   double estimatedTransportDemand = 0.0;
+  double settledTransportDemand = 0.0;
+  double transportGdpShare = 0.0;
+  bool scheme3AFallback = false;
   double targetIn = 0.0, targetOut = 0.0;
   double fulfilledIn = 0.0, fulfilledOut = 0.0;
   double rawLa = 1.0;
@@ -444,13 +452,43 @@ inline std::optional<LogisticsCapacityReport> EvaluateLogisticsCapacity(
     const double totalUsed = st.endpointCarried + st.transitCarried;
     st.baseCarried = std::min(totalUsed, st.baseCapacity);
     st.railCarried = std::max(0.0, totalUsed - st.baseCapacity);
-    st.estimatedTransportDemand = st.railCarried * params.transportPerFreight;
+    st.estimatedTransportDemand =
+        std::min(std::max(0.0, inp.availableTransportSupply), st.railCarried * params.transportPerFreight);
+
+    const double transPrice = inp.localTransPrice > 0.0 ? inp.localTransPrice : params.baseTransportPrice;
+    const bool pricePinned =
+        params.baseTransportPrice > 0.0 &&
+        transPrice > params.baseTransportPrice * params.maxTransportPriceRatio;
+    const bool gdpExceeded =
+        inp.stateOutputValue > 1e-9 &&
+        (st.estimatedTransportDemand * transPrice > params.maxTransportGdpShare * inp.stateOutputValue + 1e-9);
+    if (st.estimatedTransportDemand > 1e-12 && (pricePinned || gdpExceeded)) {
+      // ECONOMY_DESIGN.md v1.4 §4: switch this state's P1 settlement to Scheme 3A
+      // (settle only external P2 transit spillover, bounded by <2% state output).
+      st.scheme3AFallback = true;
+      const double freeBaseAfterP1 = std::max(0.0, st.baseCapacity - st.endpointCarried);
+      const double p2RailCarried = std::max(0.0, st.transitCarried - freeBaseAfterP1);
+      double capped = std::min(std::max(0.0, inp.availableTransportSupply),
+                               p2RailCarried * params.transportPerFreight);
+      if (inp.stateOutputValue > 1e-9 && transPrice > 1e-9) {
+        capped = std::min(capped, (params.maxTransportGdpShare * inp.stateOutputValue) / transPrice);
+      }
+      st.settledTransportDemand = std::max(0.0, capped);
+    } else {
+      st.settledTransportDemand = st.estimatedTransportDemand;
+    }
+    st.transportGdpShare = (inp.stateOutputValue > 1e-9)
+                               ? (st.settledTransportDemand * transPrice) / inp.stateOutputValue
+                               : 0.0;
 
     const double target = st.TargetTotal();
-    st.rawLa = (target <= 1e-12)
+    // Upstream market-wide supply shortages are already priced into MarketPrice; LA measures physical
+    // delivery of shippable freight (Fulfilled + Disconnected + SeaAccessCap + LandCapacityCap + TransitCapacityCap).
+    const double shippableTarget = std::max(0.0, target - st.unmet.upstreamShortage);
+    st.rawLa = (shippableTarget <= 1e-12)
                    ? 1.0
                    : std::clamp((st.FulfilledTotal() + params.laSmoothTarget) /
-                                    (target + params.laSmoothTarget),
+                                    (shippableTarget + params.laSmoothTarget),
                                 0.0, 1.0);
     st.dampedLa = inp.previousLa.has_value()
                       ? std::clamp(st.rawLa, *inp.previousLa - params.maxLaStep,

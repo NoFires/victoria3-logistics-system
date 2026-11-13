@@ -38,9 +38,13 @@ DWORD WINAPI LoadFreight(LPVOID) {
   const auto root = std::wstring(path, slash) + L"\\freight";
   CreateDirectoryW(root.c_str(), nullptr);
   const auto dll = root + L"\\freight.dll";
+  DWORD previousErrorMode = 0;
+  const BOOL suppressedDialogs = SetThreadErrorMode(
+      SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX, &previousErrorMode);
   const HMODULE payload = LoadLibraryExW(dll.c_str(), nullptr,
       LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
   const DWORD error = payload ? ERROR_SUCCESS : GetLastError();
+  if (suppressedDialogs) SetThreadErrorMode(previousErrorMode, nullptr);
   char message[128];
   const int length = std::snprintf(message, sizeof(message),
       "Ironroad freight loader: %s (error=%lu)\r\n",

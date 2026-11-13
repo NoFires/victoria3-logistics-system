@@ -50,33 +50,33 @@ def run(exe):
         c.memmove(address, raw, len(raw))
 
     try:
-        for rva, start, size in [(0xb04000, 0xb04970, 0xb2), (0xcfb000, 0xcfb310, 0x8fb),
-                                 (0xd03000, 0xd039c0, 0x2a8)]:
-            commit(rva, 0x1000)
+        for rva, start, size in [(0xb0c000, 0xb0cf60, 0xb2), (0xd06000, 0xd06a90, 0x8fb),
+                                 (0xd0f000, 0xd0f140, 0x2a8)]:
+            commit(rva, 0x2000)
             c.memmove(base + start, code(start, size), size)
             previous = c.c_uint32()
-            assert kernel.VirtualProtect(base + rva, 0x1000, 0x20, c.byref(previous))
-            assert kernel.FlushInstructionCache(kernel.GetCurrentProcess(), base + rva, 0x1000)
+            assert kernel.VirtualProtect(base + rva, 0x2000, 0x20, c.byref(previous))
+            assert kernel.FlushInstructionCache(kernel.GetCurrentProcess(), base + rva, 0x2000)
         # Fixture services return the passed province token and a valid owner.
-        for rva, stub in [(0xc80000, bytes.fromhex('4889c8c3')),
-                          (0xf1e000, bytes.fromhex('c701000000004889c8c3'))]:
+        for rva, stub in [(0xc8b000, bytes.fromhex('4889c8c3')),
+                          (0xf2b000, bytes.fromhex('c701000000004889c8c3'))]:
             commit(rva, 0x1000)
-            target = rva + (0xcc0 if rva == 0xc80000 else 0x630)
+            target = rva + (0x140 if rva == 0xc8b000 else 0x2e0)
             c.memmove(base + target, stub, len(stub))
             previous = c.c_uint32()
             assert kernel.VirtualProtect(base + rva, 0x1000, 0x20, c.byref(previous))
             assert kernel.FlushInstructionCache(kernel.GetCurrentProcess(), base + rva, 0x1000)
-        for rva in [0x5bd7000, 0x5bdc000, 0x5c43000]:
+        for rva in [0x5c0f000, 0x5c13000, 0x5c7a000]:
             commit(rva, 0x1000)
-        constants = {0x5bdc788: 100000000, 0x5bdc7b0: 25000, 0x5bdc780: 5000,
-                     0x5bdc7a0: 0, 0x5bd7910: 0, 0x5bd7920: 5000,
-                     0x5bd7938: 10000, 0x5bd7940: 20000}
+        constants = {0x5c0f1c0: 100000000, 0x5c0f198: 25000, 0x5c0f1c8: 5000,
+                     0x5c0f1b8: 0, 0x5c13348: 0, 0x5c13328: 5000,
+                     0x5c13310: 10000, 0x5c13308: 20000}
         for rva, value in constants.items():
             put(base + rva, 'q', value)
         database = c.create_string_buffer(0x40)
         entries = c.create_string_buffer(32)
         objects = [c.create_string_buffer(0x130) for _ in range(2)]
-        put(base + 0x5c43138, 'Q', c.addressof(database))
+        put(base + 0x5c7a300, 'Q', c.addressof(database))
         put(c.addressof(database) + 0x20, 'Q', c.addressof(entries))
         put(c.addressof(database) + 0x2c, 'I', 2)
         ids = [0, 0x7f000001]
@@ -88,7 +88,7 @@ def run(exe):
         for obj, definition in zip(objects, definitions):
             put(c.addressof(obj) + 0x120, 'Q', c.addressof(definition))
             put(c.addressof(definition) + 0x40, 'HH', 1, 2)
-        select = c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_uint32, c.c_uint32)(base + 0xd039c0)
+        select = c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_uint32, c.c_uint32)(base + 0xd0f140)
 
         def hash_id(value):
             result = 0x811c9dc5
@@ -102,7 +102,7 @@ def run(exe):
             nonlocal cases
             paths = c.create_string_buffer(len(distances) * 0x38)
             vector = c.create_string_buffer(0x18)
-            put(base + 0x5bdc7a0, 'q', jitter)
+            put(base + 0x5c0f1b8, 'q', jitter)
             market = c.create_string_buffer(0x320)
             groups = c.create_string_buffer(4 * 0x18)
             group = c.create_string_buffer(0x48)

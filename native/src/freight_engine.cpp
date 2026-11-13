@@ -161,6 +161,31 @@ uint64_t HashNativeTrade(uint64_t hash, const NativeWorldTradeSnapshot& trade) {
     value(sea.stateHubs.size());
     for (const auto& [id,available] : sea.stateHubs) { value(id); value(available); }
   }
+  value(trade.stateCapacities.size());
+  for (const auto* cap : ordered(trade.stateCapacities, [](const auto& c) { return c.state; })) {
+    value(cap->state);
+    value(cap->grossInfrastructureFixed);
+    value(cap->railInfrastructureFixed);
+    value(cap->infrastructureUsageFixed);
+    value(cap->availableTransportSupplyFixed);
+    value(cap->seaAccessFactorFixed);
+    value(cap->basePriceImpactFixed);
+    value(cap->scriptPriceModifiersFixed);
+    value(cap->vanillaMarketAccessFixed);
+    value(cap->stateOutputValueFixed);
+    value(cap->transportPriceRatioFixed);
+  }
+  value(trade.capacityParams.k1);
+  value(trade.capacityParams.transportPerFreight);
+  value(trade.capacityParams.seaAccessMin);
+  value(trade.capacityParams.beta);
+  value(trade.capacityParams.impactMin);
+  value(trade.capacityParams.laSmoothTarget);
+  value(trade.capacityParams.maxLaStep);
+  value(trade.capacityParams.maxTransportGdpShare);
+  value(trade.capacityParams.maxTransportPriceRatio);
+  value(trade.previousLa.size());
+  for (const auto& [state, la] : trade.previousLa) { value(state); value(la); }
   return hash;
 }
 // Content identity for the caches. Order-independent and independent of the

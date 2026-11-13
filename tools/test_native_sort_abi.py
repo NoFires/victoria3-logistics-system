@@ -77,8 +77,8 @@ def run(exe):
 
     clone_type = c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p)
     destroy_type = c.WINFUNCTYPE(None, c.c_void_p, c.c_ubyte)
-    clone = clone_type(base + 0x1a0c5b0)
-    destroy = destroy_type(base + 0x9ea3d0)
+    clone = clone_type(base + 0x1a23250)
+    destroy = destroy_type(base + 0x9f2680)
 
     def insert(table, result, hashed, key, unused, function):
         if table != 0x12345050 or hashed != 0x13579:
@@ -107,40 +107,40 @@ def run(exe):
         refresh_events.append(('notify', sorter))
 
     try:
-        for rva in [0x19d4ef0, 0x19d8490, 0x1a0c5b0, 0x1a0c4f0, 0x9ea3d0, 0x1a05570, 0x2333460]:
+        for rva in [0x19eb880, 0x19eef50, 0x1a23250, 0x1a23190, 0x9f2680, 0x1a1c210, 0x234db70]:
             native(rva)
-        for rva, size in [(0x20ed7a0, 14), (0x20ed780, 26), (0x26dabc0, 14),
-                          (0x7b7ff0, 32), (0x1a0ff50, 10), (0x1a0ff80, 10)]:
+        for rva, size in [(0x21063b0, 14), (0x2106390, 26), (0x27014e0, 14),
+                          (0x7be460, 32), (0x1a26bf0, 10), (0x1a26c20, 10)]:
             native(rva, size)
-        for table in [0x47b6938, 0x480c328, 0x485da18, 0x47b7828, 0x47b49a8]:
+        for table in [0x47ddc60, 0x4829e00, 0x4888f00, 0x47dab00, 0x47dbd20]:
             commit(table, 40)
             for index in range(5):
                 put(base + table + index * 8, 'Q', base + pe.u64(table + index * 8) - pe.base)
-        stub(0x43b2210, c.WINFUNCTYPE(c.c_void_p, c.c_size_t), allocate)
-        stub(0x43b2100, c.WINFUNCTYPE(None, c.c_void_p), release)
-        stub(0x3e59340, c.WINFUNCTYPE(c.c_uint32, c.c_void_p, c.c_void_p, c.c_uint32),
+        stub(0x43d95c0, c.WINFUNCTYPE(c.c_void_p, c.c_size_t), allocate)
+        stub(0x43d94b0, c.WINFUNCTYPE(None, c.c_void_p), release)
+        stub(0x3e806f0, c.WINFUNCTYPE(c.c_uint32, c.c_void_p, c.c_void_p, c.c_uint32),
              lambda unused, text, size: 0x13579)
-        stub(0x1a0edd0, c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p, c.c_uint32,
+        stub(0x1a25a70, c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p, c.c_uint32,
                                      c.c_void_p, c.c_void_p, c.c_void_p), insert)
-        for rva in [0x200f110, 0x200dd50]:
+        for rva in [0x2026020, 0x2024ca0]:
             stub(rva, c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p), numeric)
-        stub(0x1a02440, c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p),
+        stub(0x1a190e0, c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p),
              lambda table, key: c.addressof(direction))
-        stub(0x1a0e740, c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p, c.c_uint32,
+        stub(0x1a253e0, c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p, c.c_uint32,
                                      c.c_void_p, c.c_void_p, c.c_void_p), refresh_direction)
-        stub(0x19d4c60, c.WINFUNCTYPE(None, c.c_void_p, c.c_void_p), refresh_select)
-        stub(0x19e2730, c.WINFUNCTYPE(None, c.c_void_p), refresh_notify)
+        stub(0x19eb5f0, c.WINFUNCTYPE(None, c.c_void_p, c.c_void_p), refresh_select)
+        stub(0x19f91f0, c.WINFUNCTYPE(None, c.c_void_p), refresh_notify)
         for page in pages:
             previous = c.c_uint32()
             assert kernel.VirtualProtect(base + page, 0x1000, 0x20, c.byref(previous))
         assert kernel.FlushInstructionCache(kernel.GetCurrentProcess(), base, 0x4900000)
-        register = c.WINFUNCTYPE(None, c.c_void_p, c.c_void_p, c.c_void_p)(base + 0x19d8490)
-        sort = c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p, c.c_void_p)(base + 0x1a05570)
+        register = c.WINFUNCTYPE(None, c.c_void_p, c.c_void_p, c.c_void_p)(base + 0x19eef50)
+        sort = c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p, c.c_void_p)(base + 0x1a1c210)
         cases = 0
-        for getter_table in [0x480c328, 0x485da18]:
+        for getter_table in [0x4829e00, 0x4888f00]:
             source = c.create_string_buffer(80)
             owner = c.addressof(source)
-            put(owner, 'Q', base + 0x47b6938)
+            put(owner, 'Q', base + 0x47ddc60)
             put(owner + 8, 'Q', base + getter_table)
             put(owner + 64, 'Q', owner + 8)
             put(owner + 72, 'I', 1)
@@ -181,7 +181,7 @@ def run(exe):
                 destroy(retained, 1)
                 assert retained in freed
                 del registry[key]
-        refresh = c.WINFUNCTYPE(None, c.c_void_p)(base + 0x19d4ef0)
+        refresh = c.WINFUNCTYPE(None, c.c_void_p)(base + 0x19eb880)
         for heap in [False, True]:
             sorter = c.create_string_buffer(80)
             address = c.addressof(sorter)

@@ -17,9 +17,11 @@ assert patched.count('MarketPanel.GetFilters') == original.count('MarketPanel.Ge
 # usable in Logistics, including the native expand/collapse condition.
 control_starts = {
     'filter header': original.rfind('section_header_button = {', 0, original.index('"FILTERS"')),
+    'filters body': original.rfind('flowcontainer = {', 0, original.index(
+        'visible = "[Not(GetVariableSystem.Exists( \'market_filters\' ))]"', original.index('"FILTERS"'))),
     'search': original.index('search_bar = {'),
     'categories': original.rfind('flowcontainer = {', 0, original.index(
-        'visible = "[Not(GetVariableSystem.Exists( \'market_filters\' ))]"', original.index('search_bar = {'))),
+        'goods_filters = {}', original.index('search_bar = {'))),
 }
 pairs = braces(original)
 for name, start in control_starts.items():
@@ -245,6 +247,9 @@ for content in localization_files().values():
         expected = ([0, thresholds[0]] if band == 0 else [thresholds[-1]] if band == 7 else [thresholds[band-1], thresholds[band]])
         for threshold in expected:
             assert re.search(rf'(?<!\d){threshold:g}(?!\d)', line), (band, line)
-    for key in ('LEGEND_STATE', 'LEGEND_MARKET', 'LEGEND_GOODS', 'LEGEND_NATIVE', 'WIDTH_TOOLTIP'):
+    for key in ('LEGEND_STATE', 'LEGEND_MARKET', 'LEGEND_GOODS', 'LEGEND_NATIVE', 'WIDTH_TOOLTIP',
+                'LOGISTICS_ACCESS', 'MARKET_ACCESS_TOOLTIP', 'STATE_ACCESS_TOOLTIP'):
         assert f' IRONROAD_{key}:' in text
+assert ' IRONROAD_COLOR_GOODS:0 "Single good"' in localization_files()['localization/english/ironroad_l_english.yml'].decode('utf-8-sig')
+assert "ironroad_access_v1" in fragment and "ironroad_state_access_v1" in fragment
 print('PASS: formal colour modes, selected-good indicator and bilingual eight-band legend match production width thresholds/ratios')

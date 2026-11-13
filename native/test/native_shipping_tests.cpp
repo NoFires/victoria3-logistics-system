@@ -16,13 +16,13 @@ struct Memory {
 };
 int main(){
   constexpr uint64_t base=0x10000000,db=0x10000,entries=0x20000,lane=0x40000,ranges=0x50000;
-  Memory good;good.Put<uint64_t>(base+0x05c42d88,db);good.Zero(db,0x40);
-  good.Put<uint64_t>(db,base+0x0470cc00);good.Put<uint64_t>(db+0x20,entries);
+  Memory good;good.Put<uint64_t>(base+0x05c79f50,db);good.Zero(db,0x40);
+  good.Put<uint64_t>(db,base+0x0473f300);good.Put<uint64_t>(db+0x20,entries);
   good.Put<uint32_t>(db+0x2c,2050);good.Put<uint32_t>(db+0x3c,1);good.Zero(entries,2050*16);
   good.Put<uint64_t>(entries+2049*16+8,lane);good.Zero(lane,0x68);
   good.Put<uint32_t>(entries+2049*16+4,0xab000000);
-  good.Put<uint64_t>(lane,base+0x04670978);good.Put<uint32_t>(lane+8,0xab000801);
-  good.Put<uint64_t>(lane+0x10,base+0x04661088);good.Put<uint32_t>(lane+0x18,0);
+  good.Put<uint64_t>(lane,base+0x0469dee0);good.Put<uint32_t>(lane+8,0xab000801);
+  good.Put<uint64_t>(lane+0x10,base+0x04689f88);good.Put<uint32_t>(lane+0x18,0);
   good.Put<uint32_t>(lane+0x1c,1);good.Put<uint16_t>(lane+0x20,0x61);
   good.Put<uint32_t>(lane+0x28,0xcd000000);good.Put<uint64_t>(lane+0x30,ranges);
   good.Put<uint32_t>(lane+0x38,2);good.Put<uint32_t>(lane+0x3c,2);
@@ -69,7 +69,7 @@ int main(){
   test([&](auto& m){m.template Put<std::array<uint16_t,2>>(ranges+4,{5,0});},"unordered ranges rejected");
   test([&](auto& m){m.template Put<uint64_t>(lane+0x30,UINT64_MAX-2);},"range address overflow rejected");
   test([&](auto& m){m.bytes.erase(ranges);},"unreadable range rejected");
-  for(auto address:{base+0x05c42d88,db,entries,entries+2049*16+4,lane,ranges})
+  for(auto address:{base+0x05c79f50,db,entries,entries+2049*16+4,lane,ranges})
     test([&](auto& m){m.mutate=address;},"any observed input mutation rejected");
   test([&](auto& m){m.current=false;},"retired request rejected");
   auto port=good;port.Put<uint32_t>(lane+0x1c,0);port.Put<uint16_t>(lane+0x20,0);

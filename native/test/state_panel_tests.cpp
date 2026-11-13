@@ -20,7 +20,7 @@ struct Fixture {
     Put(root+0x10,gfx);Put(gfx,module+kRvaInterfaceGfxVtable);Put(gfx+0x20,handler);
     Put(handler,module+kRvaInterfaceHandlerVtable);Put(handler+0xe8,handler+0xe8);
     Put(handler+0xf0,panels);Put(handler+0xfc,int32_t(56));Put(panels+14*8,panel);
-    Put(panel,module+0x0485DB38);Text(panel,8,"states_panel");Text(panel,0x30,"default");
+    Put(panel,module+0x04888F80);Text(panel,8,"states_panel");Text(panel,0x30,"default");
     Put(panel+0x70,uint32_t(UINT32_MAX));Put(handler+0xe8+0x40,uint8_t(1));
     Put(handler+0xe8+0x20,history);
   }
@@ -83,14 +83,14 @@ int main(){
   f=Fixture();
   constexpr auto nativeState=Fixture::machine,definition=Fixture::panel;
   f.Put(nativeState+8,uint32_t(433));f.Put(nativeState+0xf10,definition);
-  f.Put(definition,Fixture::module+0x046BA948);f.Put(definition+0x10,uint32_t(17));
+  f.Put(definition,Fixture::module+0x046E3410);f.Put(definition+0x10,uint32_t(17));
   f.Text(definition,0x18,"STATE_MIDLANDS");
   auto regionKey=[&](){return DecodeNativeStateRegionKey([&](auto a,auto p,auto n){return f.Read(a,p,n);},Fixture::module,nativeState,433);};
   Check(regionKey()=="STATE_MIDLANDS","runtime state433 and definition17 resolve a key, not guessed map ID433 or17");
   f.Put(nativeState+8,uint32_t(434));Check(!regionKey(),"wrong native state identity rejects region key");
   f.Put(nativeState+8,uint32_t(433));f.Put(definition,Fixture::module+kRvaMarketPanelVtable);
   Check(!regionKey(),"wrong region definition type rejected");
-  f.Put(definition,Fixture::module+0x046BA948);f.Text(definition,0x18,"STATE_CUSTOM_MOD_LONG_REGION");
+  f.Put(definition,Fixture::module+0x046E3410);f.Text(definition,0x18,"STATE_CUSTOM_MOD_LONG_REGION");
   Check(regionKey()=="STATE_CUSTOM_MOD_LONG_REGION","custom map keys and heap strings do not rely on vanilla numeric IDs");
   reads=0;
   auto changedKey=DecodeNativeStateRegionKey([&](auto a,auto p,auto n){

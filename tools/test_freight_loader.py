@@ -57,6 +57,9 @@ def child(stage, available, expected_error=None):
         assert module, "payload was not loaded from freight subdirectory"
         fn = kernel.GetProcAddress(module, b"FreightLoaderTest")
         assert fn and ctypes.WINFUNCTYPE(ctypes.c_int)(fn)() == 83
+        mode_fn = kernel.GetProcAddress(module, b"FreightLoaderErrorMode")
+        mode = ctypes.WINFUNCTYPE(w.DWORD)(mode_fn)() if mode_fn else 0
+        assert (mode & 0x0001) != 0, f"LoadFreight thread lacked SEM_FAILCRITICALERRORS (mode={hex(mode)}), allowing csrss Bad Image popups"
     else:
         assert not module, "invalid payload was loaded"
     print("PASS", stage.name, "exports/system parity and isolated payload loading")
@@ -119,7 +122,16 @@ def run():
                         "-DUNICODE", "-D_UNICODE", "-D_WIN32_WINNT=0x0A00",
                         str(ROOT / "native/src/proxy.cpp"), "-o", str(proxy)], check=True)
         stub = base / "stub.cpp"
-        stub.write_text('extern "C" __declspec(dllexport) int FreightLoaderTest() { return 83; }')
+        stub.write_text(
+            '#include <windows.h>\n'
+            'static DWORD g_loaderErrorMode = 0;\n'
+            'extern "C" __declspec(dllexport) int FreightLoaderTest() { return 83; }\n'
+            'extern "C" __declspec(dllexport) DWORD FreightLoaderErrorMode() { return g_loaderErrorMode; }\n'
+            'BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {\n'
+            '  if (reason == DLL_PROCESS_ATTACH) g_loaderErrorMode = GetThreadErrorMode();\n'
+            '  return TRUE;\n'
+            '}\n'
+        )
         payload = base / "stub.dll"
         subprocess.run([str(GPP), "-shared", "-static", str(stub), "-o", str(payload)], check=True)
         decoy = base / "cwd"
@@ -130,7 +142,7 @@ def run():
         if delivered.is_file():
             proxies.append(("delivered", delivered))
         for kind, candidate in proxies:
-            for name, error in [("valid space 中文", 0), ("missing", 126), ("corrupt", 193)]:
+            for name, error in [("valid space 中文", 0), ("missing", 126), ("corrupt", 193), ("corrupt-pe", 193)]:
                 stage = base / kind / name
                 stage.mkdir(parents=True)
                 # The bootstrap must create its runtime directory when it is absent.
@@ -141,6 +153,9 @@ def run():
                     shutil.copy2(payload, stage / "freight/freight.dll")
                 elif name == "corrupt":
                     (stage / "freight/freight.dll").write_bytes(b"invalid DLL")
+                elif name == "corrupt-pe":
+                    raw_pe = payload.read_bytes()
+                    (stage / "freight/freight.dll").write_bytes(raw_pe[:min(4096, len(raw_pe))] + b"\x00" * 4096)
                 subprocess.run([sys.executable, str(Path(__file__).resolve()), "--child", str(stage),
                                 "--available" if name.startswith("valid") else "--unavailable",
                                 "--expected-error", str(error)], cwd=decoy, check=True, timeout=12)

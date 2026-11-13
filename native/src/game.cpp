@@ -136,7 +136,7 @@ void* Game::ResolveArrowType(const char* name, std::string* error) {
 
   MsvcString s;
   BuildName(&s, name, std::strlen(name));
-  // 0x3A8CEC0 obtains the asset factory singleton internally and only reads rdx
+  // 0x3AB43F0 obtains the asset factory singleton internally and only reads rdx
   // as an MSVC std::string; rcx is not consumed (verified against its prologue).
   void* type = ((FnGetType)Fn<FnGetType>(kRvaGetArrowType))(nullptr, &s);
   FreeName(&s);

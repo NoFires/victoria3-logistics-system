@@ -1,9 +1,21 @@
 #pragma once
 #include "freight.h"
+#include "logistics_capacity.h"
 #include <optional>
 
 namespace v3 {
 struct NativeTradeView;
+struct ScopeCapacitySummary {
+  double rawLa=1.0,dampedLa=1.0;
+  double targetTotal=0.0,fulfilledTotal=0.0;
+  UnmetBreakdown unmet;
+  double baseCapacity=0.0,railCapacity=0.0,totalCapacity=0.0;
+  std::optional<double> seaCapacity;
+  double baseCarried=0.0,railCarried=0.0,transitCarried=0.0;
+  double estimatedTransportDemand=0.0,settledTransportDemand=0.0;
+  double finalPriceImpact=0.75,effectivePriceWeight=0.75;
+  uint32_t stateCount=0,scheme3ACount=0;
+};
 struct NativeTradeSummary {
   int64_t marketQuantity=0,scopeQuantity=0,scopeDrawable=0,selectionQuantity=0,filteredQuantity=0;
   int64_t domesticMarketQuantity=0,domesticScopeQuantity=0,domesticSelectionQuantity=0;
@@ -52,6 +64,7 @@ struct LogisticsDocument {
   std::optional<double> railKilometres;
   std::optional<double> railMapUnits; // authored 2D polyline length; no kilometre calibration implied
   std::optional<NativeTradeSummary> nativeTrade;
+  std::optional<ScopeCapacitySummary> scopeCapacity;
 };
 LogisticsDocument BuildLogisticsDocument(const EconomySnapshot&,const NativeTradeView&,const FreightFilter&);
 std::string FormatNativeTradeQuantity(int64_t quantity,bool compact=false);

@@ -31,7 +31,7 @@ template<class Reader,class Current>
 std::optional<NativeShippingSnapshot> DecodeNativeShipping(const Reader& reader,uint64_t module,
     const Current& current,std::string* error=nullptr) {
   auto fail=[&](const char* why)->std::optional<NativeShippingSnapshot>{if(error)*error=why;return {};};
-  if(!current() || !module || module>UINT64_MAX-0x05c42d90)return fail("missing current shipping identity");
+  if(!current() || !module || module>UINT64_MAX-0x05c79f58)return fail("missing current shipping identity");
   struct Copy {uint64_t address;std::vector<uint8_t> bytes;};
   std::vector<Copy> copies;size_t total=0;
   auto read=[&](uint64_t address,void* out,size_t size){
@@ -46,7 +46,7 @@ std::optional<NativeShippingSnapshot> DecodeNativeShipping(const Reader& reader,
   // 1.15.0: CShippingLane database global and RTTI. The lane object layout is
   // unchanged from 1.13.11 (verified on the current save: ids, countries,
   // kind 0 endpoints, +0x58 demand, +0x60 distance and province ranges).
-  if(!field(module,0x05c42d88,db) || !field(db,0,type) || type!=module+0x0470cc00 ||
+  if(!field(module,0x05c79f50,db) || !field(db,0,type) || type!=module+0x0473f300 ||
      !field(db,0x20,entries) || !field(db,0x2c,slots) || !field(db,0x3c,active) ||
      slots>131072 || active>slots)return fail("invalid shipping database type or bounds");
   std::vector<uint64_t> roster(size_t(slots)*2);
@@ -56,7 +56,7 @@ std::optional<NativeShippingSnapshot> DecodeNativeShipping(const Reader& reader,
     const uint64_t object=roster[size_t(slot)*2+1];if(!object)continue;
     std::array<uint8_t,0x68> row{};
     if(!seen.insert(object).second || !read(object,row.data(),row.size()) ||
-       u64(row,0)!=module+0x04670978 || u64(row,0x10)!=module+0x04661088 ||
+       u64(row,0)!=module+0x0469dee0 || u64(row,0x10)!=module+0x04689f88 ||
        u32(row,8)==UINT32_MAX || (u32(row,8)&0xffffff)!=slot ||
        uint32_t(roster[size_t(slot)*2]>>32)!=(u32(row,8)&0xff000000))
       return fail("invalid shipping lane type or full handle");

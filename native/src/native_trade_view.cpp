@@ -94,6 +94,155 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
     }
     result.builtRailMapLengths=std::move(lengths);
   }
+  const auto& trade=*result.source;
+  if(!trade.stateCapacities.empty()){
+    std::map<uint32_t,double> freightScale;
+    for(const auto& g:snapshot.goods){
+      freightScale[g.id]=(!g.freightIntermediary && !g.localOnly &&
+                          std::isfinite(g.freightPerOrder) && g.freightPerOrder>=0.0)
+          ?g.freightPerOrder:0.0;
+    }
+    std::vector<StateCapacityInput> capStates;
+    capStates.reserve(trade.stateCapacities.size());
+    std::set<uint32_t> knownCapStates;
+    std::set<uint32_t> seaConnectedStates;
+    for(const auto& raw:trade.stateCapacities){
+      std::optional<double> prev;
+      if(auto it=trade.previousLa.find(raw.state);it!=trade.previousLa.end())prev=it->second;
+      capStates.push_back(ToStateCapacityInput(raw,prev));
+      knownCapStates.insert(raw.state);
+      if(capStates.back().seaAccessFactor && *capStates.back().seaAccessFactor>0.0)seaConnectedStates.insert(raw.state);
+    }
+    std::map<std::pair<uint32_t,uint32_t>,StateEndpointDemand> demandMap;
+    std::vector<LogisticsCandidateFlow> capFlows;
+
+    if(result.domestic){
+      const auto& dom=*result.domestic;
+      const auto& alloc=dom.allocation;
+      std::map<std::pair<uint32_t,uint32_t>,std::pair<double,double>> marketUnrouted;
+      for(const auto& b:alloc.balances){
+        const double sc=0.001*(freightScale.count(b.good)?freightScale.at(b.good):1.0);
+        const double uExp=double(std::max<int64_t>(0,b.availableExport-b.allocatedExport))*sc;
+        const double uImp=double(std::max<int64_t>(0,b.targetImport-b.allocatedImport))*sc;
+        auto& mu=marketUnrouted[std::make_pair(b.market,b.good)];
+        mu.first+=uExp;
+        mu.second+=uImp;
+      }
+      struct SeaResidualEndpoint { uint32_t state=0; double matched=0.0; };
+      std::map<std::pair<uint32_t,uint32_t>,std::pair<std::vector<SeaResidualEndpoint>,std::vector<SeaResidualEndpoint>>> marketSeaPool;
+      for(const auto& b:alloc.balances){
+        if(!knownCapStates.count(b.state))continue;
+        const double rawSc=freightScale.count(b.good)?freightScale.at(b.good):1.0;
+        if(rawSc<=0.0)continue;
+        const double sc=0.001*rawSc;
+        auto& d=demandMap[std::make_pair(b.state,b.good)];
+        d.state=b.state;d.good=b.good;
+        d.targetOut+=double(std::max<int64_t>(0,b.availableExport))*sc;
+        d.targetIn+=double(std::max<int64_t>(0,b.targetImport))*sc;
+        const double uExp=double(std::max<int64_t>(0,b.availableExport-b.allocatedExport))*sc;
+        const double uImp=double(std::max<int64_t>(0,b.targetImport-b.allocatedImport))*sc;
+        const auto mg=std::make_pair(b.market,b.good);
+        const auto& [totExp,totImp]=marketUnrouted.at(mg);
+        const double disc=std::min(totExp,totImp);
+        if(totExp>1e-12 && uExp>0.0){
+          const double share=uExp/totExp;
+          const double matchedExp=disc*share;
+          d.upstreamShortageOut+=std::max(0.0,totExp-totImp)*share;
+          if(seaConnectedStates.count(b.state))marketSeaPool[mg].first.push_back({b.state,matchedExp});
+          else d.disconnectedOut+=matchedExp;
+        }
+        if(totImp>1e-12 && uImp>0.0){
+          const double share=uImp/totImp;
+          const double matchedImp=disc*share;
+          d.upstreamShortageIn+=std::max(0.0,totImp-totExp)*share;
+          if(seaConnectedStates.count(b.state))marketSeaPool[mg].second.push_back({b.state,matchedImp});
+          else d.disconnectedIn+=matchedImp;
+        }
+      }
+      // Route intra-market custom-union maritime residual across sea-connected ports (gated by C_sea).
+      for(const auto& [mg,pool]:marketSeaPool){
+        double seaExp=0.0,seaImp=0.0;
+        for(const auto& e:pool.first)seaExp+=e.matched;
+        for(const auto& i:pool.second)seaImp+=i.matched;
+        const double seaRoutable=std::min(seaExp,seaImp);
+        for(const auto& e:pool.first){
+          if(seaExp>1e-12)demandMap[std::make_pair(e.state,mg.second)].disconnectedOut+=std::max(0.0,seaExp-seaRoutable)*(e.matched/seaExp);
+        }
+        for(const auto& i:pool.second){
+          if(seaImp>1e-12)demandMap[std::make_pair(i.state,mg.second)].disconnectedIn+=std::max(0.0,seaImp-seaRoutable)*(i.matched/seaImp);
+        }
+        if(seaRoutable<=1e-9 || seaExp<=1e-12 || seaImp<=1e-12)continue;
+        for(const auto& e:pool.first){
+          for(const auto& i:pool.second){
+            const double q=seaRoutable*(e.matched/seaExp)*(i.matched/seaImp);
+            if(q<=1e-9)continue;
+            LogisticsCandidateFlow cf;
+            cf.good=mg.second;cf.source=e.state;cf.destination=i.state;cf.quantity=q;
+            cf.visits={{e.state,true},{i.state,true}};
+            capFlows.push_back(std::move(cf));
+          }
+        }
+      }
+      for(const auto& s:alloc.shipments){
+        if(s.quantity<=0 || !knownCapStates.count(s.source) || !knownCapStates.count(s.destination))continue;
+        const double rawSc=freightScale.count(s.good)?freightScale.at(s.good):1.0;
+        if(rawSc<=0.0)continue;
+        const double sc=0.001*rawSc;
+        LogisticsCandidateFlow cf;
+        cf.good=s.good;cf.source=s.source;cf.destination=s.destination;
+        cf.quantity=double(s.quantity)*sc;
+        auto appendVisit=[&](uint32_t st,bool sea){
+          if(!knownCapStates.count(st))return;
+          if(!cf.visits.empty() && cf.visits.back().state==st){
+            cf.visits.back().usesSeaGate=cf.visits.back().usesSeaGate || sea;
+          }else{
+            cf.visits.push_back(LogisticsStateVisit{st,sea});
+          }
+        };
+        appendVisit(s.source,false);
+        for(const auto& te:s.route){
+          if(te.id>=dom.edgeStates.size() || te.id>=dom.seaEdges.size())continue;
+          const bool sea=dom.seaEdges[te.id];
+          uint32_t stA=dom.edgeStates[te.id][0],stB=dom.edgeStates[te.id][1];
+          if(!te.forward)std::swap(stA,stB);
+          appendVisit(stA,sea);
+          appendVisit(stB,sea);
+        }
+        appendVisit(s.destination,false);
+        capFlows.push_back(std::move(cf));
+      }
+    }
+
+    // International statePairs consume endpoint sea gates C_sea and count into LA (ECONOMY_DESIGN v1.4 §3).
+    for(const auto& b:result.bindings){
+      const auto& pair=trade.statePairs.at(b.pair);
+      if(!knownCapStates.count(pair.source) || !knownCapStates.count(pair.destination))continue;
+      for(const auto& amount:pair.goods){
+        if(amount.valueFixed<=0)continue;
+        const double sc=freightScale.count(amount.good)?freightScale.at(amount.good):0.0;
+        if(sc<=0.0)continue;
+        const double q=(double(amount.valueFixed)/double(kNativeTradeQuantityScale))*sc;
+        if(q<=1e-12)continue;
+        auto& dSrc=demandMap[std::make_pair(pair.source,amount.good)];
+        dSrc.state=pair.source;dSrc.good=amount.good;dSrc.targetOut+=q;
+        auto& dDst=demandMap[std::make_pair(pair.destination,amount.good)];
+        dDst.state=pair.destination;dDst.good=amount.good;dDst.targetIn+=q;
+        LogisticsCandidateFlow cf;
+        cf.good=amount.good;cf.source=pair.source;cf.destination=pair.destination;cf.quantity=q;
+        cf.visits.push_back(LogisticsStateVisit{pair.source,true});
+        if(pair.destination!=pair.source)cf.visits.push_back(LogisticsStateVisit{pair.destination,true});
+        capFlows.push_back(std::move(cf));
+      }
+    }
+
+    std::vector<StateEndpointDemand> capDemands;
+    capDemands.reserve(demandMap.size());
+    for(auto& [key,val]:demandMap)capDemands.push_back(val);
+    std::string capErr;
+    auto capReport=EvaluateLogisticsCapacity(trade.capacityParams,capStates,capDemands,capFlows,&capErr);
+    if(!capReport)return fail(capErr.empty()?"logistics capacity evaluation failed":capErr.c_str());
+    result.capacity=std::move(*capReport);
+  }
   if(error)error->clear();return result;
 }
 
@@ -129,6 +278,7 @@ std::optional<NativeTradeView> BuildNativeTradeView(const EconomySnapshot& snaps
     if(length==facts.builtRailMapLengths->end())return fail("current market railway scope unavailable");
     result.builtRailMapLength=length->second;
   }
+  result.capacity=facts.capacity;
   std::map<uint64_t,int64_t> heat;
   std::map<std::pair<uint64_t,int>,NativeSegmentQuantity> segments;
   for(size_t i=0;i<facts.bindings.size();++i){

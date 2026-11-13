@@ -9,7 +9,7 @@ import hashlib
 from pathlib import Path
 import re
 
-BASE_SHA256 = '831ec4036314d4d27313030e824b1db32f3d639407bf26e2fc26bb4b83fd4ed0'
+BASE_SHA256 = '7881848fba7541d6da42cf1b50cad31815302a8248a31e0062cc35530871195e'
 STATE_SHA256 = 'fa5dfdb31d17f9c00e60b64067b851e1dc2105c846f3dc3e13ce933829c90e2e'
 TAB = 'ironroad_logistics'
 TAB_OVERRIDE = '''
@@ -247,8 +247,9 @@ def localization_files():
         keys += ['COLOR', 'COLOR_STATE', 'COLOR_MARKET', 'COLOR_GOODS', 'COLOR_NATIVE', 'COLOR_MODES',
                  'LEGEND', 'LEGEND_STATE', 'LEGEND_MARKET', 'LEGEND_GOODS', 'LEGEND_NATIVE',
                  'LEGEND_STATE_TOOLTIP', 'LEGEND_MARKET_TOOLTIP', 'LEGEND_GOODS_TOOLTIP', 'LEGEND_NATIVE_TOOLTIP',
-                 'WIDTH_LEGEND', 'WIDTH_TOOLTIP', 'WIDTH_EXPLANATION']
-        translations += (['Colour', 'Flow', 'Heat', 'Good', 'Native', 'Display only',
+                 'WIDTH_LEGEND', 'WIDTH_TOOLTIP', 'WIDTH_EXPLANATION',
+                 'LOGISTICS_ACCESS', 'MARKET_ACCESS_TOOLTIP', 'STATE_ACCESS_TOOLTIP']
+        translations += (['Colour', 'Flow', 'Heat', 'Single good', 'Native', 'Display only',
                           'Legend', 'Green imports / orange exports', 'Market heat: green → lime → yellow → orange → red',
                           'One good: hover a market row or click a state Trade cell', 'Native green: colour does not encode traffic',
                           'Direction relative to this state. Arrowheads follow the net original direction; opposing equal traffic has no one-way glyph. Width still follows final allocated goods quantity.',
@@ -257,7 +258,10 @@ def localization_files():
                           'Uniform colour from the verified native building-flow green style. Colour does not indicate imports, exports, heat or capacity. Original direction glyphs and quantity widths are retained.',
                           'Width: 8 fixed quantity bands',
                           'Final allocated goods quantity sets width, before distance or goods weights. Zero draws no line; missing data is --. Hover each sample for its exact interval. Samples show width ratios, not screen pixels.',
-                          'Samples 1–8 show relative width. Hover for quantity thresholds; filters keep the absolute scale.']
+                          'Samples 1–8 show relative width. Hover for quantity thresholds; filters keep the absolute scale.',
+                          'Logistics access',
+                          "[GetVariableSystem.Get('ironroad_access_tip_v1')]",
+                          "[GetVariableSystem.Get('ironroad_state_access_tip_v1')]"]
                          if language == 'english' else
                          ['颜色', '流向', '热度', '单商品', '原生绿', '仅改变显示',
                           '图例', '绿色输入／橙色输出', '市场热度：绿→浅绿→黄→橙→红',
@@ -268,7 +272,10 @@ def localization_files():
                           '统一使用已验证的原生建筑流线绿色样式；颜色不表示输入、输出、热度或容量，保留原有方向箭头与数量线宽。',
                           '线宽：按分配量分8档',
                           '线宽取最终分配商品数量，不乘距离或商品权重。零不画线，缺数据为--。悬停各示例查看精确数量区间；示例仅表示宽度比例，不是屏幕像素。',
-                          '1–8档仅示宽度比例。悬停查看数量阈值；筛选保持绝对尺度。'])
+                          '1–8档仅示宽度比例。悬停查看数量阈值；筛选保持绝对尺度。',
+                          '物流接入度',
+                          "[GetVariableSystem.Get('ironroad_access_tip_v1')]",
+                          "[GetVariableSystem.Get('ironroad_state_access_tip_v1')]"])
         for band, interval in enumerate(['0 < q < 10', '10 ≤ q < 50', '50 ≤ q < 200', '200 ≤ q < 500',
                                          '500 ≤ q < 2000', '2000 ≤ q < 5000', '5000 ≤ q < 20000', 'q ≥ 20000']):
             keys += [f'WIDTH_{band}']

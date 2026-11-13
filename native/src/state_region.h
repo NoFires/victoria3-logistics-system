@@ -7,7 +7,7 @@ namespace v3 {
 // definition. Its engine ID is distinct from both runtime state and map IDs.
 inline std::optional<std::string> DecodeNativeStateRegionKey(const GoodsMemoryReader& reader,
     uint64_t module,uint64_t state,uint32_t expectedId) {
-  if(!reader || !module || module>UINT64_MAX-0x046ba948 || !state || state>UINT64_MAX-0xf18)return {};
+  if(!reader || !module || module>UINT64_MAX-0x046e3410 || !state || state>UINT64_MAX-0xf18)return {};
   uint32_t id=0;uint64_t definition=0;
   if(!reader(state+8,&id,4) || id!=expectedId || !reader(state+0xf10,&definition,8) ||
      !definition || definition>UINT64_MAX-0x38)return {};
@@ -16,7 +16,7 @@ inline std::optional<std::string> DecodeNativeStateRegionKey(const GoodsMemoryRe
   uint64_t type=0,size=0,capacity=0;uint32_t definitionId=0;
   std::memcpy(&type,before.data(),8);std::memcpy(&definitionId,before.data()+0x10,4);
   std::memcpy(&size,before.data()+0x28,8);std::memcpy(&capacity,before.data()+0x30,8);
-  if(type!=module+0x046ba948 || definitionId==UINT32_MAX || !size || size>128 || size>capacity ||
+  if(type!=module+0x046e3410 || definitionId==UINT32_MAX || !size || size>128 || size>capacity ||
      (capacity<16 && capacity!=15))return {};
   std::string key(size+1,'\0');uint64_t heap=0;
   if(capacity<16)std::memcpy(key.data(),before.data()+0x18,key.size());

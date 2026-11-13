@@ -20,19 +20,19 @@ struct Fixture {
     Zero(data,16);Put(data+good*8,value);
   }
   Fixture(){
-    Put(module+0x05bd69c8,db);Put(db+0x20,entries);Put(db+0x2c,uint32_t(2050));
+    Put(module+0x05c0dcb8,db);Put(db+0x20,entries);Put(db+0x2c,uint32_t(2050));
     Zero(entries,2050*16);Put(entries+8,first);Put(entries+2049*16+8,last);
-    Zero(region,0x38);Put(region,module+0x046ba948);Put(region+0x10,uint32_t(99));
+    Zero(region,0x38);Put(region,module+0x046e3410);Put(region+0x10,uint32_t(99));
     const char key[]="STATE_TEST";for(size_t i=0;i<sizeof(key);++i)bytes[region+0x18+i]=key[i];
     Put(region+0x28,uint64_t(sizeof(key)-1));Put(region+0x30,uint64_t(15));
-    Put(module+0x05c42c20,countryDb);Put(countryDb+0x20,countryDb+0x100);
+    Put(module+0x05c0c460,countryDb);Put(countryDb+0x20,countryDb+0x100);
     Put(countryDb+0x2c,uint32_t(1));Put(countryDb+0x108,country);
-    Put(country,module+0x0468fce0);Put(country+0x18,uint32_t(0));Put(country+0xaf4,uint32_t(0));
-    Put(module+0x05c43518,marketDb);Put(marketDb+0x20,marketDb+0x100);
+    Put(country,module+0x046b8c80);Put(country+0x18,uint32_t(0));Put(country+0xaf4,uint32_t(0));
+    Put(module+0x05c7a6e0,marketDb);Put(marketDb+0x20,marketDb+0x100);
     Put(marketDb+0x2c,uint32_t(1));Put(marketDb+0x108,market);
-    Put(market,module+0x046d4670);Put(market+8,uint32_t(0));
+    Put(market,module+0x046fbcf8);Put(market+8,uint32_t(0));
     for(auto [state,id]:{std::pair{first,uint32_t(0)},std::pair{last,lastId}}){
-      Put(state,module+0x046bad90);Put(state+8,id);Put(state+0xf10,region);
+      Put(state,module+0x046e3868);Put(state+8,id);Put(state+0xf10,region);
       Put(state+0x1258,uint8_t(0));Put(state+0xb78,UINT32_MAX);Put(state+0xed8,uint32_t(0));
     }
     Counter(first,0xd0,0xb0000,300123,0);Counter(first,0x80,0xb1000,100099,1);

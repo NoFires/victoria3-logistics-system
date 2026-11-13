@@ -27,14 +27,14 @@ struct Fixture {
     Put(panel,module+kRvaMarketPanelVtable);Text(panel,8,"market_panel");Text(panel,0x30,"default");
     Put(panel+0x70,uint32_t(UINT32_MAX));Put(handler+0xe8+0x40,uint8_t(1));
     Put(handler+0xe8+0x20,history);
-    Text(panel,0x88,"");Put(panel+0x110,exclusions);
+    Text(panel,0x260,"");Put(panel+0x2e8,exclusions);
     Put(registry,entries);Put(registry+8,int32_t(1));Put(registry+12,int32_t(1));Put(entries,marketWrapper);
     Put(marketWrapper,module+kRvaGuiMarketVtable);Put(marketWrapper+0x10,uint32_t(79));
     Text(marketWrapper,0x328,"");Put(marketWrapper+0x60,rows);
     Put(marketWrapper+0x68,int32_t(1));Put(marketWrapper+0x6c,int32_t(1));Put(rows,row);
     Put(row,module+kRvaGuiGoodsVtable);Put(row+0x10,definition);Put(row+0x18,uint32_t(UINT32_MAX));Put(row+0x1c,uint32_t(79));
     Put(definition,module+kRvaGoodVtable);Put(definition+0x10,uint32_t(7));Put(definition+0x40,uint8_t(2));Put(definition+0x41,uint8_t(1));
-    Put(gameRoot,module+0x04660618);Put(gameRoot+0x588,uint32_t(4));Put(gameRoot+0x608,machine);
+    Put(gameRoot,module+0x04689518);Put(gameRoot+0x588,uint32_t(4));Put(gameRoot+0x608,machine);
     Put(machine+0x108,epochs);Put(machine+0x114,uint32_t(3));Put(epochs+8,uint32_t(7));
     Put(marketWrapper+0x58,uint32_t(2));Put(marketWrapper+0x5c,uint32_t(7));
   }
@@ -46,8 +46,8 @@ struct Fixture {
   bool Read(uint64_t a,void* out,size_t n)const{
     if(a==module+kRvaInterfaceIdlerGlobal && n==8){std::memcpy(out,&global,8);return true;}
     if(a==module+kRvaGuiMarketRegistry && n==8){std::memcpy(out,&registryGlobal,8);return true;}
-    if(a==module+0x05c07c68 && n==8){std::memcpy(out,&gameGlobal,8);return true;}
-    if(a==module+0x05404748 && n==4){std::memcpy(out,&initialized,4);return true;}
+    if(a==module+0x05c3ef90 && n==8){std::memcpy(out,&gameGlobal,8);return true;}
+    if(a==module+0x054368a8 && n==4){std::memcpy(out,&initialized,4);return true;}
     if(a<root || a-root>bytes.size() || n>bytes.size()-(a-root))return false;
     std::memcpy(out,bytes.data()+a-root,n);return true;
   }
@@ -79,13 +79,13 @@ int main(){
     Check(!s.visibleGoods,"native epoch or cache marker changes during copy reject rows");
   }
   f=Fixture();f.Open();
-  f.Text(Fixture::panel,0x88,"谷物");f.Text(Fixture::marketWrapper,0x328,"谷物");s=f.Decode();
+  f.Text(Fixture::panel,0x260,"谷物");f.Text(Fixture::marketWrapper,0x328,"谷物");s=f.Decode();
   Check(s.visibleGoods && *s.visibleGoods==std::vector<uint32_t>{7},"localized query uses native results without English-key rematching");
-  f.Text(Fixture::panel,0x88,"煤");Check(!f.Decode().visibleGoods,"new query cannot reuse old native search rows");
+  f.Text(Fixture::panel,0x260,"煤");Check(!f.Decode().visibleGoods,"new query cannot reuse old native search rows");
   f=Fixture();f.Open();f.Put(Fixture::marketWrapper+0x320,uint8_t(1));Check(!f.Decode().visibleGoods,"dirty cache is unavailable, not a known empty filter");
   f=Fixture();f.Open();f.Put(Fixture::marketWrapper+0x54,uint32_t(1));Check(!f.Decode().visibleGoods,"cache writer is never waited on");
   f=Fixture();f.Open();f.Put(Fixture::marketWrapper+0x6c,int32_t(0));s=f.Decode();Check(s.visibleGoods && s.visibleGoods->empty(),"clean zero rows means a known empty match set");
-  f=Fixture();f.Open();f.Put(Fixture::panel+0x118,int32_t(1));f.Put(Fixture::panel+0x11c,int32_t(1));f.Put(Fixture::exclusions,uint8_t(1));
+  f=Fixture();f.Open();f.Put(Fixture::panel+0x2f0,int32_t(1));f.Put(Fixture::panel+0x2f4,int32_t(1));f.Put(Fixture::exclusions,uint8_t(1));
   Check(!f.Decode().visibleGoods,"excluded category still in cache means pending native refresh");
   f.Put(Fixture::marketWrapper+0x6c,int32_t(0));s=f.Decode();Check(s.visibleGoods && s.visibleGoods->empty(),"native exclusions are not inverted into selected categories");
   f=Fixture();f.Open();f.Put(Fixture::row+0x1c,uint32_t(80));Check(!f.Decode().visibleGoods,"cached rows must belong to current panel market");

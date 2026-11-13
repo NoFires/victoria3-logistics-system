@@ -27,9 +27,9 @@ struct Identity {
   bool operator==(const Identity&)const=default;
 };
 bool Observe(uint64_t module,Identity& id){
-  return Read(module+0x05c07c68,&id.root,8) && Read(id.root+0x588,&id.phase,4) && id.phase==4 &&
+  return Read(module+0x05c3ef90,&id.root,8) && Read(id.root+0x588,&id.phase,4) && id.phase==4 &&
       Read(id.root+0x608,&id.machine,8) && id.machine && Read(id.machine+0x120,&id.world,8) && id.world &&
-      Read(module+0x05bd69c8,&id.states,8) && id.states;
+      Read(module+0x05c0dcb8,&id.states,8) && id.states;
 }
 struct Window {DWORD pid=0,thread=0;unsigned count=0;};
 BOOL CALLBACK FindWindow(HWND window,LPARAM parameter){
@@ -54,8 +54,8 @@ bool ObserveContext(HANDLE thread,QueryThread query,DWORD pid,ThreadContext& res
   result.teb=(uint64_t)info.teb;
   return result.teb<=UINT64_MAX-0x60 && Read(result.teb+0x58,&result.array,8) &&
       Read(result.array,&result.storage,8) && result.storage<=UINT64_MAX-0x86c0 &&
-      Read(result.storage+0x8670,&initialized,4) && (initialized&1) &&
-      Read(result.storage+0x86b8,&result.token,8) && uint32_t(result.token)<16;
+      Read(result.storage+0x8680,&initialized,4) && (initialized&1) &&
+      Read(result.storage+0x86c8,&result.token,8) && uint32_t(result.token)<16;
 }
 }
 int main(int argc,char** argv){

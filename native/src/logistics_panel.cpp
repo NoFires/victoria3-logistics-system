@@ -209,6 +209,15 @@ bool LogisticsPanel::Draw(const LogisticsDocument* doc,FreightViewKind kind) {
     if(ready && doc->nativeTrade){
       ImGui::Text("Original %s   Domestic model %s",FormatNativeTradeQuantity(doc->nativeTrade->scopeQuantity-doc->nativeTrade->domesticScopeQuantity).c_str(),
           FormatNativeTradeQuantity(doc->nativeTrade->domesticScopeQuantity).c_str());
+      if (doc->scopeCapacity) {
+        const auto& sc = *doc->scopeCapacity;
+        ImGui::Text("LA %.1f%% (raw %.1f%%) | Base %.1f + Rail %.1f | D_trans est %.1f / settled %.1f (3A:%u)",
+                    sc.dampedLa * 100.0, sc.rawLa * 100.0, sc.baseCapacity, sc.railCapacity,
+                    sc.estimatedTransportDemand, sc.settledTransportDemand, sc.scheme3ACount);
+        ImGui::TextDisabled("Unmet %.1f = short %.1f | disc %.1f | sea %.1f | land %.1f | transit %.1f",
+                            sc.unmet.Total(), sc.unmet.upstreamShortage, sc.unmet.disconnected,
+                            sc.unmet.seaAccessCap, sc.unmet.landCapacityCap, sc.unmet.transitCapacityCap);
+      }
     }else if (ready) {
       ImGui::Text("Target import %s   Allocated %s   Unmet %s  (orders, model)",
                   Number(doc->targetImport).c_str(),Number(doc->allocatedImport).c_str(),

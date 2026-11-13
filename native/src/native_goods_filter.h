@@ -42,8 +42,8 @@ inline NativeGoodsFilter DecodeNativeGoodsFilter(const GoodsMemoryReader& reader
   // Copy its current invalidation entry; never call the getter or take its lock.
   uint64_t root=0,machine=0,type=0,epochs=0;
   uint32_t initialized=0,phase=0,key=0,generation=0,epochCount=0,liveGeneration=1;
-  if(!field(module,0x05404748,initialized) || !initialized ||
-     !field(module,0x05c07c68,root) || !field(root,0,type) || type!=module+0x04660618 ||
+  if(!field(module,0x054368a8,initialized) || !initialized ||
+     !field(module,0x05c3ef90,root) || !field(root,0,type) || type!=module+0x04689518 ||
      !field(root,0x588,phase) || phase!=4 || !field(root,0x608,machine) ||
      !field(match,0x58,key) || !field(match,0x5c,generation) || !field(machine,0x114,epochCount))
     return fail("native goods cache generation unavailable");

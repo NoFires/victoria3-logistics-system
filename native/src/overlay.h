@@ -24,6 +24,7 @@
 #include "native_state_owner.h"
 #include "state_region.h"
 #include "native_snapshot.h"
+#include "native_economy_write.h"
 
 namespace v3 {
 
@@ -73,6 +74,12 @@ struct Settings {
   // Debug-only observation of the verified MarketPanel::GetMarket getter.
   // Default off until panel identity/thread/lifetime are verified in game.
   bool probePanelMarket = false;
+  float economyBeta = 0.0f;            // Stage 2B price delta phase [0, 1]; 0 = byte-exact vanilla
+  bool economySettle = false;          // Stage 3 Scheme 3B controlled D_trans buy-order write
+  float economyK1 = 20.0f;             // Base road/waterway capacity per net non-rail infra (1.15 calibrated)
+  float economyTransportPerFreight = 0.05f; // c_trans: transportation units per rail Freight (k2 = 20)
+  float economyImpactMin = 0.15f;      // Minimum price impact floor blended by beta
+  float economyMaxLaStep = 0.10f;      // Per-capture LA damping cap
 };
 
 class Overlay {
@@ -127,6 +134,12 @@ class Overlay {
   static void __fastcall AppendThunk(void* arrow, void* ctx);
   static void __fastcall AccessScopeEndThunk(void* scope);
   static void __fastcall DestroyNativeWorldThunk(void* world);
+  static void __fastcall StateUpdateAccessAndImpactThunk(void* stateMarketData);
+  static void __fastcall StateRebuildOrdersThunk(void* stateMarketData, uint8_t flag);
+  void EnsureEconomyWriteHooks();
+  std::shared_ptr<const EconomySnapshot> EnrichSnapshotCapacityParams(const std::shared_ptr<const EconomySnapshot>& snapshot);
+  void RefreshEconomyWritePlan(const std::shared_ptr<const EconomySnapshot>& snapshot);
+  void PollEconomyWritePlan();
   static LRESULT CALLBACK WndProcThunk(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
   // D3D
@@ -163,6 +176,27 @@ class Overlay {
   void* m_origAppend = nullptr;
   void* m_origAccessScopeEnd = nullptr;
   void* m_origDestroyNativeWorld = nullptr;
+  void* m_origStateUpdateAccessAndImpact = nullptr;
+  void* m_origStateRebuildOrders = nullptr;
+  bool m_economyHooksInstalled = false;
+  EconomyWriteRegistry m_economyWrites;
+  struct EconomyPlanInput {
+    std::shared_ptr<const EconomySnapshot> snapshot;
+    bool priceWrite = false;
+    bool settleWrite = false;
+  };
+  struct EconomyPlanOutput {
+    uint64_t world = 0, revision = 0;
+    std::shared_ptr<const EconomyWritePlan> plan;
+    std::map<uint32_t, double> dampedLa;
+  };
+  std::unique_ptr<LatestWorker<EconomyPlanInput, EconomyPlanOutput>> m_economyWriteWorker;
+  uint64_t m_economyWriteAppliedGen = 0;
+  uint64_t m_economyPlanRevision = 0;
+  Mutex m_previousLaMutex;
+  std::map<uint32_t, double> m_previousStateLa;
+  uint64_t m_previousStateLaWorld = 0;
+  std::atomic<uint64_t> m_priceWriteCalls{0}, m_settleWriteCalls{0};
   std::atomic<bool> m_nativeCaptureHooked{false};
   bool m_inAppend = false;
   bool m_piggyback = false;

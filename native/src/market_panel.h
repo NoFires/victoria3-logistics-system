@@ -126,15 +126,15 @@ inline NativeMarketPanelState DecodeNativeMarketPanel(const GoodsMemoryReader& r
   if(result.marketOpen && result.tab=="ironroad_logistics") {
     uint64_t excluded=0;int32_t excludedCount=0,excludedCapacity=0;
     std::vector<uint8_t> exclusions;
-    if(!field(panel,0x110,excluded) || !field(panel,0x118,excludedCapacity) ||
-       !field(panel,0x11c,excludedCount) || excludedCount<0 || excludedCount>4 || excludedCapacity<excludedCount)
+    if(!field(panel,0x2e8,excluded) || !field(panel,0x2f0,excludedCapacity) ||
+       !field(panel,0x2f4,excludedCount) || excludedCount<0 || excludedCount>4 || excludedCapacity<excludedCount)
       return fail("invalid native categories");
     exclusions.resize(excludedCount);
     if(excludedCount && !read(excluded,exclusions.data(),exclusions.size()))return fail("unreadable native categories");
     uint8_t seen=0;
     for(uint8_t c:exclusions){if(c>=4 || (seen&(1u<<c)))return fail("invalid native category value");seen|=1u<<c;}
     std::array<uint8_t,32> textBytes{};
-    if(!read(panel+0x88,textBytes.data(),textBytes.size()))return fail("native search state unavailable");
+    if(!read(panel+0x260,textBytes.data(),textBytes.size()))return fail("native search state unavailable");
     uint64_t size=0,cap=0;std::memcpy(&size,textBytes.data()+16,8);std::memcpy(&cap,textBytes.data()+24,8);
     if(size>4096 || size>cap || (cap<16 && cap!=15))return fail("invalid native search state");
     std::string query(size+1,'\0');

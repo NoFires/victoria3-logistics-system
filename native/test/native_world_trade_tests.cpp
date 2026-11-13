@@ -23,10 +23,10 @@ struct Fixture {
     Zero(a,0x28);Put(a+8,data);Put(a+0x10,uint32_t(1));Put(a+0x14,uint32_t(1));
   }
   Fixture(){
-    Put(module+0x05bd69c8,stateDb);Put(stateDb+0x20,stateEntries);Put(stateDb+0x2c,uint32_t(2050));
+    Put(module+0x05c0dcb8,stateDb);Put(stateDb+0x20,stateEntries);Put(stateDb+0x2c,uint32_t(2050));
     Zero(stateEntries,2050*16);Put(stateEntries+8,first);Put(stateEntries+2049*16+8,last);Put(stateEntries+3*16+8,third);
     for(auto [a,id]:{std::pair{first,uint32_t(0)},std::pair{last,lastId},std::pair{third,uint32_t(3)}}){
-      Put(a,module+0x046bad90);Put(a+8,id);Zero(a+0x870,0x90);
+      Put(a,module+0x046e3868);Put(a+8,id);Zero(a+0x870,0x90);
       Put(a+0xb48,uint32_t(id==lastId?1:0));
       const uint32_t area=id==lastId?1u:0u;
       Put(a+0xb78,area);
@@ -38,18 +38,18 @@ struct Fixture {
     for(auto [a,id,center]:{std::tuple{firstArea,uint32_t(0),uint32_t(0)},std::tuple{lastArea,uint32_t(1),lastId}}){
       Put(a,module+0x04430cd8);Put(a+8,id);Put(a+0x48,center);
     }
-    Put(module+0x05c44e00,hubDb);Put(hubDb+0x20,hubEntries);Put(hubDb+0x2c,uint32_t(2));
+    Put(module+0x05c7bf40,hubDb);Put(hubDb+0x20,hubEntries);Put(hubDb+0x2c,uint32_t(2));
     Zero(hubEntries,32);Put(hubEntries+8,firstArea);Put(hubEntries+24,lastArea);
     for(auto [a,id]:{std::pair{firstArea,uint32_t(0)},std::pair{lastArea,uint32_t(1)}}){
-      Put(a,module+0x04677060);Put(a+8,id);
+      Put(a,module+0x046a01d8);Put(a+8,id);
       Zero(a+0x48,0x30);Put(a+0x60,hubLists+id*0x40);Put(a+0x68,uint32_t(2));Put(a+0x6c,uint32_t(id==0?2:1));
     }
     Zero(hubLists,0x80);Put(hubLists,uint32_t(0));Put(hubLists+4,uint32_t(3));Put(hubLists+0x40,lastId);
-    Put(module+0x05c43138,straitDb);Put(straitDb,module+0x0471cc78);Put(straitDb+0x20,straitEntries);
+    Put(module+0x05c7a300,straitDb);Put(straitDb,module+0x0474f3f8);Put(straitDb+0x20,straitEntries);
     Put(straitDb+0x2c,uint32_t(1));Put(straitDb+0x3c,uint32_t(1));Zero(straitEntries,16);Put(straitEntries+8,strait);
-    Zero(strait,0x130);Put(strait,module+0x046c9758);Put(strait+8,straitId);Put(strait+0x120,definition);Put(strait+0x12d,uint8_t(3));
-    Zero(definition,0x4c);Put(definition,module+0x04786528);Put(definition+0x44,uint16_t(11));Put(definition+0x46,uint16_t(12));
-    Put(module+0x05c07c68,root);Put(root+0x608,machine);Put(machine+0x120,world);
+    Zero(strait,0x130);Put(strait,module+0x046f4288);Put(strait+8,straitId);Put(strait+0x120,definition);Put(strait+0x12d,uint8_t(3));
+    Zero(definition,0x4c);Put(definition,module+0x047ac5e8);Put(definition+0x44,uint16_t(11));Put(definition+0x46,uint16_t(12));
+    Put(module+0x05c3ef90,root);Put(root+0x608,machine);Put(machine+0x120,world);
     Zero(world+0x870,0x18);Put(world+0x870,groups);Put(world+0x878,uint32_t(2));Put(world+0x87c,uint32_t(2));
     Zero(groups,2*0x48);Put(groups,uint32_t(0));Put(groups+8,members);Put(groups+0x10,uint32_t(2));Put(groups+0x14,uint32_t(2));
     Put(members,uint32_t(0));Put(members+4,uint32_t(3));Put(groups+0x48,lastId);Put(groups+0x50,members+0x100);
@@ -69,7 +69,7 @@ struct Fixture {
     Put(ranges,std::array<uint16_t,2>{10,0});Put(ranges+4,std::array<uint16_t,2>{11,1});
     Put(paths+0x38+0x18,straitList);Put(paths+0x38+0x20,uint32_t(1));Put(paths+0x38+0x24,uint32_t(1));Put(straitList,straitId);
     Map(first+0x898,pairs);Zero(pairs,2*0x60);Put(pairs+4,uint8_t(1));Put(pairs+8,lastId);
-    Put(pairs+0x10,module+0x0465cb70);Put(pairs+0x18,values);Put(pairs+0x20,uint32_t(2));Put(pairs+0x24,uint32_t(2));
+    Put(pairs+0x10,module+0x046859f0);Put(pairs+0x18,values);Put(pairs+0x20,uint32_t(2));Put(pairs+0x24,uint32_t(2));
     Put(pairs+0x30,uint64_t(1));Put(values,int64_t(100001));Put(values+8,int64_t(-999));
     Map(first+0x8c0,pairs); // Same fixture bytes, independent original tables.
   }
@@ -187,7 +187,7 @@ int main(){
   }
   f.Map(Fixture::last+0x898,Fixture::pairs+0x200);f.Zero(Fixture::pairs+0x200,2*0x60);
   f.Put(Fixture::pairs+0x204,uint8_t(1));f.Put(Fixture::pairs+0x208,uint32_t(0));
-  f.Put(Fixture::pairs+0x210,Fixture::module+0x0465cb70);f.Put(Fixture::pairs+0x218,Fixture::values+0x100);
+  f.Put(Fixture::pairs+0x210,Fixture::module+0x046859f0);f.Put(Fixture::pairs+0x218,Fixture::values+0x100);
   f.Put(Fixture::pairs+0x220,uint32_t(2));f.Put(Fixture::pairs+0x224,uint32_t(2));f.Put(Fixture::pairs+0x230,uint64_t(2));
   f.Put(Fixture::values+0x100,int64_t(-333));f.Put(Fixture::values+0x108,int64_t(200003));
   auto reverse=f.Decode();
@@ -231,7 +231,7 @@ int main(){
   test([](auto& m){m.template Put<uint64_t>(Fixture::pairs+0x38,1);},"goods mask outside catalog rejected");
   test([](auto& m){m.template Put<int64_t>(Fixture::values,-1);},"negative populated trade value rejected");
   test([](auto& m){m.bytes.erase(Fixture::ranges);},"unreadable path rejected");
-  for(auto a:{Fixture::module+0x05c07c68,Fixture::groups,Fixture::members,Fixture::paths,Fixture::ranges,Fixture::straitList,
+  for(auto a:{Fixture::module+0x05c3ef90,Fixture::groups,Fixture::members,Fixture::paths,Fixture::ranges,Fixture::straitList,
       Fixture::pairs,Fixture::values,Fixture::strait,Fixture::definition,Fixture::groupLookup})
     test([&](auto& m){m.mutate=a;},"observed mutation in any component rejects whole candidate");
   f.bytes=original;f.current=true;f.mutate=0;f.reads=0;int calls=0;

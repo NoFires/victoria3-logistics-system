@@ -112,7 +112,24 @@ types ironroad_logistics
                 onclick = "[GetVariableSystem.Set('ironroad_state_color_v1', Concatenate(GetVariableSystem.Get('ironroad_state_context_v1'), ':native'))]"
                 textbox = { text = "IRONROAD_COLOR_NATIVE" parentanchor = center size = { 100% 100% } align = center alwaystransparent = yes using = elide_fontsize_min }
             }
-            textbox = { text = "IRONROAD_COLOR_MODES" size = { 160 32 } align = center using = elide_fontsize_min }
+            widget = {
+                size = { 160 32 }
+                background = { using = entry_bg }
+                tooltip = "IRONROAD_STATE_ACCESS_TOOLTIP"
+                textbox = {
+                    visible = "[GetVariableSystem.Exists('ironroad_state_access_v1')]"
+                    raw_text = "[GetVariableSystem.Get('ironroad_state_access_v1')]"
+                    parentanchor = center autoresize = yes maximumsize = { 152 32 }
+                    align = center
+                    using = elide_fontsize_min
+                }
+                textbox = {
+                    visible = "[Not(GetVariableSystem.Exists('ironroad_state_access_v1'))]"
+                    raw_text = "--"
+                    parentanchor = center autoresize = yes maximumsize = { 152 32 }
+                    align = center
+                }
+            }
         }
         ironroad_flow_legend = {}
     }
@@ -349,28 +366,45 @@ types ironroad_logistics
         flowcontainer = {
             spacing = 10
             widget = {
-                size = { 260 100 }
+                size = { 170 100 }
                 background = { using = entry_bg }
                 tooltip = "IRONROAD_WORK_TOOLTIP"
-                textbox = { text = "IRONROAD_FREIGHT_WORK" position = { 12 15 } size = { 165 26 } }
-                textbox = { raw_text = "[GetVariableSystem.Get('ironroad_freight_v1')]" position = { 12 47 } size = { 165 35 } }
+                textbox = { text = "IRONROAD_FREIGHT_WORK" position = { 10 15 } size = { 112 26 } using = elide_fontsize_min }
+                textbox = { raw_text = "[GetVariableSystem.Get('ironroad_freight_v1')]" position = { 10 47 } size = { 150 35 } using = elide_fontsize_min }
                 icon = {
                     texture = "gfx/interface/icons/law_icons/law_icon_parts/crate.dds"
-                    position = { 190 21 }
-                    size = { 58 58 }
+                    position = { 124 10 }
+                    size = { 36 36 }
                 }
             }
             widget = {
-                size = { 260 100 }
+                size = { 170 100 }
                 background = { using = entry_bg }
+                tooltip = "IRONROAD_TRACK_TOOLTIP"
+                textbox = { text = "IRONROAD_LAID_TRACK" position = { 10 15 } size = { 112 26 } using = elide_fontsize_min }
+                textbox = { raw_text = "[GetVariableSystem.Get('ironroad_track_v1')]" position = { 10 47 } size = { 150 35 } using = elide_fontsize_min }
                 icon = {
                     texture = "gfx/interface/icons/building_icons/building_railway.dds"
-                    position = { 8 12 }
-                    size = { 75 75 }
+                    position = { 122 8 }
+                    size = { 40 40 }
                 }
-                tooltip = "IRONROAD_TRACK_TOOLTIP"
-                textbox = { text = "IRONROAD_LAID_TRACK" position = { 90 18 } size = { 160 26 } }
-                textbox = { raw_text = "[GetVariableSystem.Get('ironroad_track_v1')]" position = { 90 50 } size = { 160 30 } }
+            }
+            widget = {
+                size = { 170 100 }
+                background = { using = entry_bg }
+                tooltip = "IRONROAD_MARKET_ACCESS_TOOLTIP"
+                textbox = { text = "IRONROAD_LOGISTICS_ACCESS" position = { 10 15 } size = { 150 26 } using = elide_fontsize_min }
+                textbox = {
+                    visible = "[GetVariableSystem.Exists('ironroad_access_v1')]"
+                    raw_text = "[GetVariableSystem.Get('ironroad_access_v1')]"
+                    position = { 10 47 } size = { 150 35 }
+                    using = elide_fontsize_min
+                }
+                textbox = {
+                    visible = "[Not(GetVariableSystem.Exists('ironroad_access_v1'))]"
+                    raw_text = "--"
+                    position = { 10 47 } size = { 150 35 }
+                }
             }
         }
         default_header_2texts = {

@@ -19,7 +19,7 @@ def run(exe):
     expected = re.search(r'kExpectedExeSha256\s*=\s*"([0-9a-f]{64})"', profile).group(1)
     assert hashlib.sha256(data).hexdigest() == expected, 'unsupported executable; no native bytes executed'
     getter = int(re.search(r'kRvaWorldMarketHub\s*=\s*(0x[0-9a-fA-F]+)', profile).group(1), 16)
-    assert getter == 0xda2500
+    assert getter == 0xdae000
     pe = struct.unpack_from('<I', data, 0x3c)[0]
     machine, sections = struct.unpack_from('<HH', data, pe + 4)
     assert machine == 0x8664
@@ -33,8 +33,8 @@ def run(exe):
         raise AssertionError('native code outside file sections')
 
     assert code(getter, 8) == bytes.fromhex('48895c241048896c')
-    assert code(0x67b920, 3) == bytes.fromhex('b001c3')
-    assert code(0x6745c0, 3) == bytes.fromhex('32c0c3')
+    assert code(0x67f1f0, 3) == bytes.fromhex('b001c3')
+    assert code(0x677e90, 3) == bytes.fromhex('32c0c3')
     kernel = c.WinDLL('kernel32', use_last_error=True)
     kernel.VirtualAlloc.argtypes = [c.c_void_p, c.c_size_t, c.c_uint32, c.c_uint32]
     kernel.VirtualAlloc.restype = c.c_void_p
@@ -57,8 +57,8 @@ def run(exe):
         commit(rva, len(raw))
         c.memmove(base + rva, raw, len(raw))
 
-    functions = [(getter, 0xd0), (0xd9f9c0, 0xa9), (0xd16d80, 0xb2),
-                 (0x72ca60, 0xb2), (0x67b920, 3), (0x6745c0, 3)]
+    functions = [(getter, 0xd0), (0xdab4c0, 0xa9), (0xd22500, 0xb2),
+                 (0x731560, 0xb2), (0x67f1f0, 3), (0x677e90, 3)]
     code_pages = set()
     try:
         for rva, size in functions:
@@ -73,17 +73,17 @@ def run(exe):
         null_area, null_state, hubs = fixture + 0x700, fixture + 0x800, fixture + 0x900
         objects = {0: fixture + 0x1000, 0xab000002: fixture + 0x3000, 0x7f000003: fixture + 0x5000}
         source = objects[0]
-        put(0x5c44e00, '<Q', base + area_db)
-        put(0x5bd69c8, '<Q', base + state_db)
-        put(0x5bd6158, '<Q', base + null_area)
-        put(0x5c3fdf8, '<Q', base + null_state)
+        put(0x5c7bf40, '<Q', base + area_db)
+        put(0x5c0dcb8, '<Q', base + state_db)
+        put(0x5c0d410, '<Q', base + null_area)
+        put(0x5c771d0, '<Q', base + null_state)
         put(area_db + 0x20, '<Q', base + area_entries)
         put(area_db + 0x2c, '<I', 1)
         put(area_entries + 4, '<IQ', 0, base + area)
         put(state_db + 0x20, '<Q', base + state_entries)
         put(state_db + 0x2c, '<I', 4)
-        put(true_vt + 8, '<Q', base + 0x67b920)
-        put(false_vt + 8, '<Q', base + 0x6745c0)
+        put(true_vt + 8, '<Q', base + 0x67f1f0)
+        put(false_vt + 8, '<Q', base + 0x677e90)
         put(null_state, '<Q', base + false_vt)
         put(null_state + 8, '<I', 0xffffffff)
         for identity, obj in objects.items():
@@ -103,9 +103,9 @@ def run(exe):
             return out
 
         stub = b'\x48\xb8' + struct.pack('<Q', c.cast(metric, c.c_void_p).value) + b'\xff\xe0'
-        commit(0x10219a0, len(stub))
-        c.memmove(base + 0x10219a0, stub, len(stub))
-        code_pages.add(0x1021000)
+        commit(0x102e880, len(stub))
+        c.memmove(base + 0x102e880, stub, len(stub))
+        code_pages.add(0x102e000)
         for page in code_pages:
             old = c.c_uint32()
             assert kernel.VirtualProtect(base + page, 4096, 0x20, c.byref(old))

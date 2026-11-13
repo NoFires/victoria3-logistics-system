@@ -26,41 +26,41 @@ int main(){
   constexpr uint64_t nkey=(uint64_t(0x8493e0)<<35)|(uint64_t(0x800108)<<6)|3;
   Memory good;
   auto region=[&](uint64_t at,uint32_t id,uint32_t geo){
-    good.Zero(at,0x50);good.Put<uint64_t>(at,base+0x046ba948);
+    good.Zero(at,0x50);good.Put<uint64_t>(at,base+0x046e3410);
     good.Put<uint32_t>(at+0x10,id);good.Put<uint32_t>(at+0x40,geo);good.Put<uint8_t>(at+0x44,1);
   };
   // Selected state: region id 17 / geo 42, owner country 0 -> market 7.
   // Slot 1 holds the selected state in the current typed state database.
-  good.Put<uint64_t>(base+0x05bd69c8,db);good.Put<uint64_t>(db+0x20,entries);
+  good.Put<uint64_t>(base+0x05c0dcb8,db);good.Put<uint64_t>(db+0x20,entries);
   good.Put<uint32_t>(db+0x2c,2);good.Zero(entries,32);good.Put<uint64_t>(entries+8+16,stateObject);
-  good.Put<uint64_t>(stateObject,base+0x046bad90);good.Put<uint32_t>(stateObject+8,state);
+  good.Put<uint64_t>(stateObject,base+0x046e3868);good.Put<uint32_t>(stateObject+8,state);
   good.Put<uint8_t>(stateObject+0x1258,0);good.Put<uint32_t>(stateObject+0xb78,UINT32_MAX);
   good.Put<uint32_t>(stateObject+0xed8,owner);good.Put<uint64_t>(stateObject+0xf10,stateRegion);
   region(stateRegion,17,42);
-  good.Put<uint64_t>(base+0x05c42c20,countryDb);good.Put<uint64_t>(countryDb+0x20,countryEntries);
+  good.Put<uint64_t>(base+0x05c0c460,countryDb);good.Put<uint64_t>(countryDb+0x20,countryEntries);
   good.Put<uint32_t>(countryDb+0x2c,1);good.Put<uint64_t>(countryEntries+8,country);
-  good.Put<uint64_t>(country,base+0x0468fce0);good.Put<uint32_t>(country+0x18,owner);
+  good.Put<uint64_t>(country,base+0x046b8c80);good.Put<uint32_t>(country+0x18,owner);
   good.Put<uint32_t>(country+0xaf4,7);
-  good.Put<uint64_t>(base+0x05c43518,marketDb);good.Put<uint64_t>(marketDb+0x20,marketEntries);
+  good.Put<uint64_t>(base+0x05c7a6e0,marketDb);good.Put<uint64_t>(marketDb+0x20,marketEntries);
   good.Put<uint32_t>(marketDb+0x2c,8);good.Put<uint64_t>(marketEntries+8+7*16,market);
-  good.Put<uint64_t>(market,base+0x046d4670);good.Put<uint32_t>(market+8,7);
+  good.Put<uint64_t>(market,base+0x046fbcf8);good.Put<uint32_t>(market+8,7);
   // Province runtime table: 1 = sea physical province (no owner), 2 = the port's
   // land province, owned by the selected state.
   good.Put<uint64_t>(machine+0xb0,provinceTable);good.Put<uint32_t>(machine+0xb8,4);good.Put<uint32_t>(machine+0xbc,4);
   good.Put<uint64_t>(provinceTable+8,p1);good.Put<uint64_t>(provinceTable+16,p2);
   good.Zero(p1,0x28);good.Zero(p2,0x28);
-  good.Put<uint64_t>(p1,base+0x046ac1c0);good.Put<int32_t>(p1+0x18,-1);
-  good.Put<uint64_t>(p2,base+0x046ac1c0);good.Put<int32_t>(p2+0x18,int32_t(state));
+  good.Put<uint64_t>(p1,base+0x046d4610);good.Put<int32_t>(p1+0x18,-1);
+  good.Put<uint64_t>(p2,base+0x046d4610);good.Put<int32_t>(p2+0x18,int32_t(state));
   // Province template registry: physical sea province 1 -> region 900/700.
-  good.Put<uint64_t>(base+0x05bd7308,templates);good.Put<uint64_t>(templates+0x2a0,templateData);
+  good.Put<uint64_t>(base+0x05c0e5f8,templates);good.Put<uint64_t>(templates+0x2a0,templateData);
   good.Put<uint32_t>(templates+0x2ac,4);good.Put<uint64_t>(templateData+8,seaTemplate);
-  good.Put<uint64_t>(seaTemplate,base+0x046ab568);good.Put<uint64_t>(seaTemplate+0xc8,seaRegion);
+  good.Put<uint64_t>(seaTemplate,base+0x046d4838);good.Put<uint64_t>(seaTemplate+0xc8,seaRegion);
   region(seaRegion,900,700);
   // Current travel network: one naval type-5 access with land province 2 and sea province 1.
-  good.Put<uint64_t>(base+0x05c07c68,root);good.Put<uint64_t>(root,base+0x04660618);
-  good.Put<uint64_t>(root+0x608,machine);good.Put<uint64_t>(machine,base+0x04723c88);
-  good.Put<uint64_t>(machine+0x120,world);good.Put<uint64_t>(world,base+0x0468ef80);
-  good.Put<uint64_t>(world+0x5028,base+0x046b1d48);
+  good.Put<uint64_t>(base+0x05c3ef90,root);good.Put<uint64_t>(root,base+0x04689518);
+  good.Put<uint64_t>(root+0x608,machine);good.Put<uint64_t>(machine,base+0x04756690);
+  good.Put<uint64_t>(machine+0x120,world);good.Put<uint64_t>(world,base+0x046b7e30);
+  good.Put<uint64_t>(world+0x5028,base+0x046da8c0);
   good.Put<uint64_t>(world+0x5028+0x58,navalConns);good.Put<uint32_t>(world+0x5028+0x60,2);good.Put<uint32_t>(world+0x5028+0x64,1);
   good.Put<uint64_t>(world+0x5028+0x68,1);
   good.Zero(navalConns,0x40);good.Zero(ncdef,0x28);good.Zero(ndefLand,0x38);good.Zero(ndefSea,0x38);

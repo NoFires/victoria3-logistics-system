@@ -8,6 +8,8 @@ struct NativeDomesticModel {
   FreightResult allocation;
   std::vector<NativeTradeGeometry> edges; // model edge index -> current native strips
   std::vector<bool> seaEdges; // same indices; current port lane vs current land connection
+  std::vector<std::array<uint32_t,2>> edgeStates; // model edge index -> owning {fromState, toState}
+  std::vector<std::pair<uint32_t,uint32_t>> graphEdgeNodes; // model edge index -> {nodeA, nodeB}
   // Bit63 distinguishes copied original keyless paths from native spline IDs.
   std::map<uint64_t,std::vector<NativeSplinePoint>> portPaths;
   uint32_t landConnections=0,seaConnections=0,unavailableSea=0,partialSea=0;
@@ -112,6 +114,7 @@ inline std::optional<NativeDomesticModel> BuildNativeDomesticModel(const Economy
     const auto a=node(from,(*endpoints)[0]),b=node(to,(*endpoints)[1]);
     const auto id=uint32_t(result.edges.size());
     result.edges.push_back(std::move(geometry));result.seaEdges.push_back(type==2 || type==4);
+    result.edgeStates.push_back({from,to});result.graphEdgeNodes.push_back({a,b});
     // Split states at the same witnessed port can share a zero-length terminal;
     // a self-loop grants no extra connectivity or physical transport distance.
     if(a!=b){

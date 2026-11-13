@@ -79,7 +79,7 @@ std::optional<NativeDomesticSources> DecodeNativeDomesticSources(const Reader& r
     const std::vector<NativeStateEconomy>& states,uint32_t goodCount,const NativeSplineNetwork& network,
     const Current& current,std::string* error=nullptr) {
   auto fail=[&](const char* why)->std::optional<NativeDomesticSources>{if(error)*error=why;return {};};
-  if(!module || module>UINT64_MAX-0x05c07c70 || states.empty() || states.size()>65536 ||
+  if(!module || module>UINT64_MAX-0x05c3ef98 || states.empty() || states.size()>65536 ||
      !goodCount || goodCount>128 || !current())return fail("missing current domestic source identity");
   EconomyReadWindow window(reader);
   GoodsMemoryReader read=[&](uint64_t a,void* p,size_t n){return window.Read(a,p,n);};
@@ -126,9 +126,9 @@ std::optional<NativeDomesticSources> DecodeNativeDomesticSources(const Reader& r
     auto found=references.find(lane.country);
     if(found==references.end()){
       uint64_t db=0,entries=0,country=0,type=0;uint32_t slots=0,id=UINT32_MAX;
-      if(!field(module,0x05c42c20,db) || !field(db,0x20,entries) || !field(db,0x2c,slots) || slots>65536 ||
+      if(!field(module,0x05c0c460,db) || !field(db,0x20,entries) || !field(db,0x2c,slots) || slots>65536 ||
          (lane.country&0xffffff)>=slots || !field(entries,8+uint64_t(lane.country&0xffffff)*16,country) ||
-         !field(country,0,type) || type!=module+0x0468fce0 || !field(country,0x18,id) || id!=lane.country)
+         !field(country,0,type) || type!=module+0x046b8c80 || !field(country,0x18,id) || id!=lane.country)
         return fail("domestic lane country is not current");
       std::array<uint8_t,0x18> header{};
       if(country>UINT64_MAX-0x3b8 || !read(country+0x3a0,header.data(),header.size()) ||
@@ -144,15 +144,15 @@ std::optional<NativeDomesticSources> DecodeNativeDomesticSources(const Reader& r
   }
   uint64_t root=0,machine=0,world=0,manager=0,type=0,provinces=0;
   uint32_t provinceCap=0,provinceCount=0;
-  if(!field(module,0x05c07c68,root) || !field(root,0,type) || type!=module+0x04660618 ||
-     !field(root,0x608,machine) || !field(machine,0,type) || type!=module+0x04723c88 ||
-     !field(machine,0x120,world) || !field(world,0,type) || type!=module+0x0468ef80 ||
+  if(!field(module,0x05c3ef90,root) || !field(root,0,type) || type!=module+0x04689518 ||
+     !field(root,0x608,machine) || !field(machine,0,type) || type!=module+0x04756690 ||
+     !field(machine,0x120,world) || !field(world,0,type) || type!=module+0x046b7e30 ||
      !field(machine,0xb0,provinces) || !field(machine,0xb8,provinceCap) ||
      !field(machine,0xbc,provinceCount) || provinceCount>provinceCap || provinceCap>131072 ||
      !provinceCount || world>UINT64_MAX-0x5028)
     return fail("current domestic travel/province manager unavailable");
   manager=world+0x5028;
-  if(!field(manager,0,type) || type!=module+0x046b1d48)return fail("invalid current travel network manager");
+  if(!field(manager,0,type) || type!=module+0x046da8c0)return fail("invalid current travel network manager");
   std::map<uint16_t,uint32_t> provinceStates;
   auto provinceState=[&](uint16_t id)->std::optional<uint32_t>{
     if(!id || id>=provinceCount)return {};
@@ -162,7 +162,7 @@ std::optional<NativeDomesticSources> DecodeNativeDomesticSources(const Reader& r
     }
     uint64_t object=0,vt=0;int32_t state=-1;
     if(!field(provinces,uint64_t(id)*8,object) || !object || !field(object,0,vt) ||
-       vt!=module+0x046ac1c0 || !field(object,0x18,state) || state==-1 ||
+       vt!=module+0x046d4610 || !field(object,0x18,state) || state==-1 ||
        !markets.count(uint32_t(state))){provinceStates.emplace(id,UINT32_MAX);return {};}
     provinceStates.emplace(id,uint32_t(state));
     return uint32_t(state);

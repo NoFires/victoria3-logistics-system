@@ -1,16 +1,18 @@
 # 工作日志（当前有效摘要）
 
-> 历史逐轮过程记录（R1–R293，逾 3100 行）已完整归档备份于本机检查点 `E:\Code\v3-analysis\checkpoints\2026-11-12-r294-economy-stage1\before\docs_backup\WORKLOG.md`，仓库内仅保留关键里程碑与活跃工作日志。
+> 早期历史逐轮记录（R1–R293）已归档备份于 `E:\Code\v3-analysis\checkpoints\2026-11-12-r294-economy-stage1\before\docs_backup\WORKLOG.md`，仓库内仅保留活跃里程碑。
 
-### 2026-11-13 — R294：二期策划 v1.3 深化、阶段 1 容量层实现与全仓记录瘦身
+### 2026-11-13 — R297：根治 `version.dll` 加载截断/损坏 PE 时的“损坏的映像（`0xc000007b`）”系统弹窗
 
-- **工作树整合**：将 `worktree-r273-g2-static-retraction`（`ef5fad5`）无冲突快进合入 `main`，解除陈旧锁，归档根目录 `probe-addresses.json`，`.gitignore` 忽略 `/.claude/`。
-- **游戏策划深化（`ECONOMY_DESIGN.md` v1.3）**：结合 1.15 原版脚本实测（基础基建 `3`、价格影响 `0.75`、铁路 PM 同步产出运力与基建、河流特质 `+15/+20`），修复 v1.2 四项机制漏洞：（1）扣除铁路基建与本地建筑占用，防止铁路免费膨胀 `C_base` 自噬付费运力；（2）P1 端点民生优先于 P2 纯过境双桶水填充，保走廊州 `LA` 的同时保留过境铁路运力收入；（3）双向 `LA` 覆盖净出口州憋死与自给州 `T=0 => LA=1.0`；（4）五类守恒未满足拆解、`β=0` 逐字节原版与崩溃地板 `impact_min=0.15`。
-- **阶段 1 纯本地模型与先 FAIL 后 PASS 验证**：新建 `native/src/logistics_capacity.h` 与 `native/test/logistics_capacity_tests.cpp` 并接入 `native/build_tests.ps1`。先用 v1.2 朴素实现复现 90 项反例失败（留存 `fail-first.log`），再切换为 v1.3 逐级瓶颈水填充与 `AllocateFreight` 桥接实现，通过 **486 项断言**（含 `data/` 48 州真实派生地图多商品回放，`pass.log`）。一期冻结双 DLL（`27cefa0a…` / `71dae36d…`）保持逐字节未变。
-- **文档清理**：备份 23 份记录文件后删除 7 份已完成历史归档/1.13 报告，重写精简全部活动文档。
+- **根因与修复**：`native/src/proxy.cpp` 的 `LoadFreight` 工作线程在调用 `LoadLibraryExW` 时未设置 `SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX)`，导致 G8 `corrupt-core` 测试中写入带 `MZ/PE` 头的截断镜像时由 `ntdll` 同步触发 `csrss.exe` 模态弹窗。已在 `test_freight_loader.py` 先无弹窗复现 `mode=0x0` 失败、补齐 `proxy.cpp` 错误模式包裹与 `corrupt-pe` 用例并重编部署 `version.dll`（`32a1d87c…`，主体 `eafb15bc…` 哈希不变）；实机 `victoria3.exe` 截断镜像测试确认立即静默记录 `error=193` 且系统 `Event ID 26` 零新增。
 
-### 2026-11-09 至 2026-11-10 — R262–R293：一期冻结构建 `27cefa0a…` 实机验收闭环
+### 2026-11-13 — R296：Victoria 3 1.15.1 全量迁移、《物流改写》第一版 MVP（阶段 2A–4）闭环与同构建终验
 
-- **需求账与 UI 闭环（R262/R263/R269/R282–R291）**：真档三作用域（market 0 41 商品、state 5 29 商品、market 2 26 商品）逐商品求和＝总账（差 ≤0.03）、逐行守恒；分类/搜索/空结果/hover/开关面板、右键菜单、商品详情四页签、五列原版排序、三色模式、64 组 GPU 水位及中英双语来源标识全部通过；记录 `Gora UI +` 模板覆盖冲突与英文按钮 `Good` 文案待修。
-- **性能、改图、部署与生命周期（R264–R268/R280）**：六臂三对 65s P95 `+0.379/+0.430/+0.394 ms`、模拟零降幅、20 轮 `uploads=0 reused=206 pool=206`；五类改图夹具全部绑定通过；缺失/损坏/卸载/重装及 `deploy.ps1` 往返换装全过；同档重载池恢复 241 槽、缩放往返、最小化通过；跨存档列表行确认不响应外部注入（R277/R292）。
-- **海端定性（R271–R275）**：撤回 R272 静态误判，核实 38/38 条 partial 海路均因至少一端缺本州 `portTransfers` 走同地区 peer 回退，保留显式 partial 标注。
+- **1.15.0 → 1.15.1 二进制精确迁移**：针对游戏升级至 `1.15.1`（`fb4ec0698afd3d3b1a785926d57bd5d68c95a4afd04b56f6bd45abd7a5672b15`），完成双 PE 全量 RTTI/指令流/交叉引用比对，定位并修正三处关键结构变化：（1）TLS 存储槽位 `+0x8670→+0x8680`、`+0x86b8→+0x86c8`；（2）命令线程上下文 `TLS+0x34c→+0x53c`；（3）`CMarketPanel`（vtable `0x04873210`）自 `+0x78` 起整体后移 `+0x1D8` 及 `market_panel.gui` 过滤栏外层容器变更。三套直接执行 1.15.1 机器码的 ABI 用例全部通过。
+- **阶段 2A（1,156 州实机只读探针）**：在活进程验证基础设施总值（`CState+0x1dc0`）、占用（`+0x1df0`）、铁路产出与运力供给（`CBuildingEconomyDatabase 0x05c7aec0`＋`CState+0xD0/+0x170`）、国际市场接入度（`+0x68`）及 `state_market_access_price_impact`（`+0x60` 与 `[+0x1950]+0x10` Robin-Hood 表在 `1156/1156` 州零误差相等）。
+- **阶段 2B & 3（受控价格/运力结算写入与面板 UI）**：新增 `native_state_capacity.h`、`native_economy_write.h` 及 `native_economy_write_tests.cpp`；国际航线与同市场沿海关税同盟残差接入 `C_sea`；`LA` 分母剔除 `UpstreamShortage` 防双重惩罚；`freight.ini` 默认关闭（`economy_beta=0, economy_settle=0` 惰性不挂写钩子）；开启后在 `0x00D9DF00` / `0x00D9E180` 写入受控 `price_impact` 与本地 `transportation` 买单，配合 `<2%` GDP/高价退守 3A 护栏与逐 tick `liveSell - liveVanillaBuy` 实时截断防超卖；原版市场/地区面板新增 LA 卡片/徽章与五因 Tooltip，修正英文 `Single good` 文案。
+- **阶段 4（平衡校准与同构建 `eafb15bc…` 全矩阵验收）**：校准实机默认旋钮 `economy_k1=20, economy_c_trans=0.05`；32.5 天模拟中 `229` 州更新价格零越界，兰开夏等亏损铁路运力价从 `£15.08` 精准收敛至 `£30.00` 盈利均衡（`settled_exceeds_sell=0`），切回默认瞬时自愈。同构建完成 A25 六臂三对（P95 `+0.2821/+0.3989/+0.3171 ms`、模拟降幅 `≤0.80%`）、20 轮缓存（`uploads=0 reused=206`）、G8 四例部署＋换装演练、G4 五夹具改图矩阵及生命周期重绑，全部受保护输入与存档逐字节保持。证据：`E:\Code\v3-analysis\checkpoints\2026-11-13-r296-stage4-final`。
+
+### 2026-11-13 — R294–R295：策划 v1.3→v1.4 锁定、阶段 1 容量层（486 断言）与全仓记录瘦身
+
+- 快进合入 R273–R293 工作树，按游戏策划视角重写 `ECONOMY_DESIGN.md` 并锁定第一版 MVP 范围（冻结第 8 节第二版规划）；新增 `native/src/logistics_capacity.h` 与 `logistics_capacity_tests.cpp`（486 项断言先 FAIL 后 PASS）；全仓文档瘦身逾 92%。

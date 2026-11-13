@@ -9,7 +9,7 @@ struct Memory {
   void Zero(uint64_t at,size_t n){for(size_t i=0;i<n;++i)bytes[at+i]=0;}
   bool Read(uint64_t at,void* out,size_t n){
     for(size_t i=0;i<n;++i){auto p=bytes.find(at+i);if(p==bytes.end())return false;((uint8_t*)out)[i]=p->second;}
-    if(at==0x10000000+0x05c07c68 && mutate)Put<uint64_t>(at,0);
+    if(at==0x10000000+0x05c3ef90 && mutate)Put<uint64_t>(at,0);
     return true;
   }
 };
@@ -24,27 +24,27 @@ int main(){
       strip=0x100000000,nstrip=0x100000001;
   constexpr uint32_t first=0xab000001,second=0xcd000002;
   Memory good;
-  good.Put<uint64_t>(base+0x05bd69c8,db);good.Put<uint64_t>(db+0x20,entries);good.Put<uint32_t>(db+0x2c,3);
+  good.Put<uint64_t>(base+0x05c0dcb8,db);good.Put<uint64_t>(db+0x20,entries);good.Put<uint32_t>(db+0x2c,3);
   good.Zero(entries,48);good.Put<uint64_t>(entries+24,s0);good.Put<uint64_t>(entries+40,s1);
   for(auto [object,id]:{std::pair{s0,first},std::pair{s1,second}}){
-    good.Put<uint64_t>(object,base+0x046bad90);good.Put<uint32_t>(object+8,id);
+    good.Put<uint64_t>(object,base+0x046e3868);good.Put<uint32_t>(object+8,id);
     good.Zero(object+0x80,0x30);good.Zero(object+0xd0,0x30);
   }
   good.Put<uint64_t>(s0+0xd8,0x340000);good.Put<uint32_t>(s0+0xe0,2);good.Put<uint32_t>(s0+0xe4,2);
   good.Put<uint64_t>(s0+0xf0,1);good.Put<int64_t>(0x340000,1234500);good.Put<int64_t>(0x340008,-100);
   // Empty but valid shipping database: no lanes.
-  good.Put<uint64_t>(base+0x05c42d88,0x350000);good.Put<uint64_t>(0x350000,base+0x0470cc00);
+  good.Put<uint64_t>(base+0x05c79f50,0x350000);good.Put<uint64_t>(0x350000,base+0x0473f300);
   good.Put<uint64_t>(0x350020,0x351000);good.Put<uint32_t>(0x35002c,0);good.Put<uint32_t>(0x35003c,0);
-  good.Put<uint64_t>(base+0x05c07c68,root);good.Put<uint64_t>(root,base+0x04660618);
-  good.Put<uint64_t>(root+0x608,machine);good.Put<uint64_t>(machine,base+0x04723c88);
-  good.Put<uint64_t>(machine+0x120,world);good.Put<uint64_t>(world,base+0x0468ef80);
+  good.Put<uint64_t>(base+0x05c3ef90,root);good.Put<uint64_t>(root,base+0x04689518);
+  good.Put<uint64_t>(root+0x608,machine);good.Put<uint64_t>(machine,base+0x04756690);
+  good.Put<uint64_t>(machine+0x120,world);good.Put<uint64_t>(world,base+0x046b7e30);
   good.Put<uint64_t>(machine+0xb0,provinceTable);good.Put<uint32_t>(machine+0xb8,3);good.Put<uint32_t>(machine+0xbc,3);
   good.Put<uint64_t>(provinceTable+8,p0);good.Put<uint64_t>(provinceTable+16,p1);
   good.Zero(p0,0x28);good.Zero(p1,0x28);
-  good.Put<uint64_t>(p0,base+0x046ac1c0);good.Put<uint32_t>(p0+0x18,first);
-  good.Put<uint64_t>(p1,base+0x046ac1c0);good.Put<uint32_t>(p1+0x18,second);
+  good.Put<uint64_t>(p0,base+0x046d4610);good.Put<uint32_t>(p0+0x18,first);
+  good.Put<uint64_t>(p1,base+0x046d4610);good.Put<uint32_t>(p1+0x18,second);
   // NTravelNetwork manager and its land/naval containers.
-  good.Put<uint64_t>(world+0x5028,base+0x046b1d48);
+  good.Put<uint64_t>(world+0x5028,base+0x046da8c0);
   good.Put<uint64_t>(world+0x5028+0x10,landNodes);good.Put<uint32_t>(world+0x5028+0x18,2);good.Put<uint32_t>(world+0x5028+0x1c,0);
   good.Put<uint64_t>(world+0x5028+0x28,crow);good.Put<uint32_t>(world+0x5028+0x30,1);good.Put<uint32_t>(world+0x5028+0x34,1);
   good.Put<uint64_t>(world+0x5028+0x58,ncrow);good.Put<uint32_t>(world+0x5028+0x60,1);good.Put<uint32_t>(world+0x5028+0x64,1);

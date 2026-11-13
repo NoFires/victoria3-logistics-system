@@ -18,6 +18,7 @@ struct NativeTradeFacts {
   std::vector<NativeTradeShape> shapes;
   std::optional<NativeDomesticModel> domestic;
   std::optional<std::map<uint32_t,double>> builtRailMapLengths; // unique strips, both endpoints in market
+  std::optional<LogisticsCapacityReport> capacity;
 };
 struct NativeGoodQuantity {uint32_t good=0;int64_t quantity=0;};
 struct NativeSegmentQuantity {
@@ -42,6 +43,7 @@ struct NativeTradeView {
   // freight-demand units, so goods rows can attribute the ledger totals.
   std::map<uint32_t,FreightDemand> domesticGoodDemand;
   std::optional<double> builtRailMapLength; // current market, independent of goods/state/hover
+  std::optional<LogisticsCapacityReport> capacity;
   std::vector<NativeGoodQuantity> goods;
   std::vector<NativeSegmentQuantity> segments;
 };

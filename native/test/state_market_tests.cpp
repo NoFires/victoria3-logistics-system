@@ -13,11 +13,11 @@ struct Fixture {
   Put(db+0x108+uint64_t(id&0xffffff)*0x10,object);Put(object,module+type);Put(object+idOffset,id);
  }
  Fixture(){
-  Put(state,module+0x046bad90);Put(state+8,uint32_t(433));Put(state+0x48,uint32_t(111));
+  Put(state,module+0x046e3868);Put(state+8,uint32_t(433));Put(state+0x48,uint32_t(111));
   Put(state+0x1258,uint8_t(0));Put(state+0xb78,uint32_t(UINT32_MAX));Put(state+0xed8,uint32_t(1));
-  Database(0x05c42c20,0x50000,country,1,0x18,0x0468fce0);Put(country+0xaf4,uint32_t(0));
-  Database(0x05c43518,0x60000,market,0,8,0x046d4670);
-  Database(0x05c44e00,0x70000,area,4,8,0x04677060);Put(area+0x10,uint32_t(0));
+  Database(0x05c0c460,0x50000,country,1,0x18,0x046b8c80);Put(country+0xaf4,uint32_t(0));
+  Database(0x05c7a6e0,0x60000,market,0,8,0x046fbcf8);
+  Database(0x05c7bf40,0x70000,area,4,8,0x046a01d8);Put(area+0x10,uint32_t(0));
  }
  bool Read(uint64_t a,void* p,size_t n)const{
   for(size_t i=0;i<n;++i){auto it=bytes.find(a+i);if(it==bytes.end())return false;((uint8_t*)p)[i]=it->second;}return true;

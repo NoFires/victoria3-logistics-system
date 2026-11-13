@@ -32,6 +32,8 @@ struct NativeCaptureRequest {
   // each completed-command copy receives its own newer snapshot revision.
   uint64_t world=0,revision=0;
   uint32_t marketOverride=0;
+  LogisticsCapacityParams capacityParams;
+  std::map<uint32_t,double> previousLa;
 };
 // Adapter-only owned batch and independent collection witness. The witness
 // reads only our collection epoch, never engine objects or native permissions.
@@ -219,6 +221,11 @@ inline std::shared_ptr<const NativeCaptureResult> CopyNativeSnapshot(
   trade->domestic=std::make_shared<const NativeDomesticSources>(std::move(*domestic));
   auto sea=DecodeNativeSeaGeography(read,module,tlsArray,*states,*trade,current,&why);
   if(!sea)return fail(why);
+  auto capacities=DecodeNativeStateCapacities(read,module,before->world,*states,catalog.goods,current,&why);
+  if(!capacities)return fail(why);
+  trade->stateCapacities=std::move(*capacities);
+  trade->capacityParams=request.capacityParams;
+  trade->previousLa=request.previousLa;
   // This capture marks only current own-state port transfers. The 1.15 regional
   // graphics-hub predicate still exists, but is not copied or used as landing permission here.
   for(const auto& transfer:trade->domestic->portTransfers)sea->stateHubs[transfer.state]=true;

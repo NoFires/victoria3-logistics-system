@@ -23,7 +23,7 @@ template<class Reader,class Current>
 std::optional<NativePortApproaches> DecodeNativePortApproaches(const Reader& reader,uint64_t module,
     uint32_t state,uint16_t logicalProvince,const Current& current,std::string* error=nullptr) {
   auto fail=[&](const char* why)->std::optional<NativePortApproaches>{if(error)*error=why;return {};};
-  if(!reader || !module || module>UINT64_MAX-0x05c07c68 || state==UINT32_MAX ||
+  if(!reader || !module || module>UINT64_MAX-0x05c3ef90 || state==UINT32_MAX ||
      !logicalProvince || logicalProvince==UINT16_MAX || !current())
     return fail("missing current port approach identity");
   EconomyReadWindow window(reader);
@@ -35,7 +35,7 @@ std::optional<NativePortApproaches> DecodeNativePortApproaches(const Reader& rea
   auto u16=[](const uint8_t* b,size_t at){uint16_t n=0;std::memcpy(&n,b+at,2);return n;};
   auto region=[&](uint64_t p,uint32_t& id,uint32_t& geo){
     uint64_t vt=0;uint8_t valid=0;
-    return field(p,0,vt) && vt==module+0x046ba948 && field(p,0x10,id) && id!=UINT32_MAX &&
+    return field(p,0,vt) && vt==module+0x046e3410 && field(p,0x10,id) && id!=UINT32_MAX &&
         field(p,0x40,geo) && geo!=UINT32_MAX && field(p,0x44,valid) && valid==1;
   };
   const uint64_t object=ReadNativeStateObject(read,module,state);
@@ -45,25 +45,25 @@ std::optional<NativePortApproaches> DecodeNativePortApproaches(const Reader& rea
      !region(stateRegion,stateDefinition,stateGeo))return fail("invalid selected port state");
   uint64_t root=0,machine=0,world=0,type=0,provinces=0;
   uint32_t provinceCap=0,provinceCount=0;
-  if(!field(module,0x05c07c68,root) || !field(root,0,type) || type!=module+0x04660618 ||
-     !field(root,0x608,machine) || !field(machine,0,type) || type!=module+0x04723c88 ||
-     !field(machine,0x120,world) || !field(world,0,type) || type!=module+0x0468ef80 ||
+  if(!field(module,0x05c3ef90,root) || !field(root,0,type) || type!=module+0x04689518 ||
+     !field(root,0x608,machine) || !field(machine,0,type) || type!=module+0x04756690 ||
+     !field(machine,0x120,world) || !field(world,0,type) || type!=module+0x046b7e30 ||
      !field(machine,0xb0,provinces) || !field(machine,0xb8,provinceCap) ||
      !field(machine,0xbc,provinceCount) || provinceCount>provinceCap || provinceCap>131072 ||
      !provinceCount || world>UINT64_MAX-0x5028)
     return fail("current travel/province manager unavailable");
   const uint64_t manager=world+0x5028;
-  if(!field(manager,0,type) || type!=module+0x046b1d48)return fail("invalid current travel network manager");
+  if(!field(manager,0,type) || type!=module+0x046da8c0)return fail("invalid current travel network manager");
   // Current province template array (1.15 CGraphicalMap template registry).
   uint64_t templates=0,templateData=0;uint32_t templateCount=0;
-  if(!field(module,0x05bd7308,templates) || !field(templates,0x2a0,templateData) ||
+  if(!field(module,0x05c0e5f8,templates) || !field(templates,0x2a0,templateData) ||
      !field(templates,0x2ac,templateCount) || !templateCount || templateCount>131072)
     return fail("current province template registry unavailable");
   auto provinceState=[&](uint16_t id)->std::optional<uint32_t>{
     if(!id || id>=provinceCount)return {};
     uint64_t provinceObject=0,vt=0;int32_t owner=-1;
     if(!field(provinces,uint64_t(id)*8,provinceObject) || !provinceObject ||
-       !field(provinceObject,0,vt) || vt!=module+0x046ac1c0 ||
+       !field(provinceObject,0,vt) || vt!=module+0x046d4610 ||
        !field(provinceObject,0x18,owner) || owner==-1)return {};
     return uint32_t(owner);
   };
@@ -71,7 +71,7 @@ std::optional<NativePortApproaches> DecodeNativePortApproaches(const Reader& rea
     if(!id || id>=templateCount)return false;
     uint64_t object=0,vt=0,seaRegion=0;
     if(!field(templateData,uint64_t(id)*8,object) || !object ||
-       !field(object,0,vt) || vt!=module+0x046ab568 ||
+       !field(object,0,vt) || vt!=module+0x046d4838 ||
        !field(object,0xc8,seaRegion) || !region(seaRegion,definition,geo))return false;
     return true;
   };
