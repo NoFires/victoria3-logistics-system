@@ -12,7 +12,7 @@ template<class F> void Reject(F f) {
   assert(rejected);
 }
 int wmain(int argc,wchar_t** argv) {
-  assert(argc==4);
+  assert(argc==4 || argc==5);
   assert(v3::Sha256Bytes(nullptr,0)=="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
   assert(v3::Sha256Bytes("abc",3)=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
   Reject([]{v3::BuildStoredZip({});});
@@ -64,12 +64,53 @@ int wmain(int argc,wchar_t** argv) {
     std::cerr<<error<<'\n';return 1;
   }
   assert(v3::PrepareNativeGui(module,argv[2],argv[3],&again,&error) && archive==again);
+  const auto wrong=editable+L"\\gui\\00_gora_market_panel.gui";
+  v3::WriteResourceFile(wrong,{'x'});
+  std::wstring adapter=L"stale";
+  assert(!v3::PrepareGoraGui(module,argv[2],argv[3],wrong,&adapter,&error) && adapter.empty());
+  if(argc==5){
+#ifdef FREIGHT_PROFILE_1153
+    std::vector<uint8_t> stock,zip,original;
+    assert(v3::ReadFileBytes(archive,&stock) && v3::ReadFileBytes(argv[4],&original));
+    if(!v3::PrepareGoraGui(module,argv[2],argv[3],argv[4],&adapter,&error)){
+      std::cerr<<error<<'\n';return 1;
+    }
+    assert(adapter!=archive && v3::ReadFileBytes(adapter,&zip));
+    assert(v3::PrepareGoraGui(module,argv[2],argv[3],argv[4],&again,&error) && again==adapter);
+    const auto files=v3::ReadStoredZip(zip);
+    assert(files.size()==1 && files.front().name=="gui/00_gora_market_panel.gui");
+    const std::string text(files.front().bytes.begin(),files.front().bytes.end());
+    auto unique=[&](const std::string& token){
+      const auto at=text.find(token);
+      assert(at!=std::string::npos && text.find(token,at+token.size())==std::string::npos);
+    };
+    for(const char* name:{"default","world_market_trade","straits","food_security","states","ironroad_logistics"})
+      unique(std::string("InformationPanel.SelectTab('")+name+"')");
+    for(const char* token:{"type market_panel =","type goods_entry_button =","type ironroad_gora_row =",
+        "using = ironroad_gora_icon","template ironroad_gora_icon","ironroad_gora_row = {",
+        "type ironroad_gora_categories =","ironroad_gora_categories = {}","ironroad_gora_content = {}",
+        "type ironroad_gora_content =","Market.Sort('ironroad_work')","Market.Sort('ironroad_share')"})unique(token);
+    assert(text.find("type ironroad_flow_legend =")==std::string::npos);
+    assert(text.find("type ironroad_market_logistics_content =")==std::string::npos);
+    assert(text.find("onmousehierarchyenter")!=std::string::npos && text.find("onmousehierarchyleave")!=std::string::npos);
+    assert(v3::ReadFileBytes(archive,&zip) && zip==stock);
+    original.back()^=1;v3::WriteResourceFile(wrong,original);
+    assert(!v3::PrepareGoraGui(module,argv[2],argv[3],wrong,&again,&error) && again.empty());
+    assert(error.find("1.4.9")!=std::string::npos);
+#else
+    assert(!v3::PrepareGoraGui(module,argv[2],argv[3],argv[4],&adapter,&error) && adapter.empty());
+#endif
+  }
   const auto ownPath=std::wstring(argv[3])+L"\\native-gui\\gui\\ironroad_logistics.gui";
   std::vector<uint8_t> own;
   assert(v3::ReadFileBytes(ownPath,&own));
   auto edited=own;const std::string comment="\n# persistent player edit\n";
   edited.insert(edited.end(),comment.begin(),comment.end());v3::WriteResourceFile(ownPath,edited);
   assert(v3::PrepareNativeGui(module,argv[2],argv[3],&again,&error) && again!=archive);
+  if(argc==5 && !adapter.empty()){
+    assert(!v3::PrepareGoraGui(module,argv[2],argv[3],argv[4],&adapter,&error) && adapter.empty());
+    assert(error.find("player")!=std::string::npos);
+  }
   std::wstring customAgain;
   assert(v3::PrepareNativeGui(module,argv[2],argv[3],&customAgain,&error) && customAgain==again);
   std::vector<uint8_t> retained;assert(v3::ReadFileBytes(ownPath,&retained) && retained==edited);

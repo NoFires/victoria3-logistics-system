@@ -1,4 +1,5 @@
 #include "native_gui.h"
+#include "profile.h"
 #include "stored_zip.h"
 #include "editable_resources.h"
 #include "util.h"
@@ -74,6 +75,24 @@ std::map<std::string,size_t> GuiTypes(const std::string& text) {
   }
   return result;
 }
+constexpr char kExtraTab1153[]=R"gui(
+                tab_button = {
+                    layoutstretchfactor_horizontal = 1
+                    layoutpolicy_horizontal = preferred
+                    visible = "[Not(InformationPanel.IsTabSelected('ironroad_logistics'))]"
+                    onclick = "[InformationPanel.SelectTab('ironroad_logistics')]"
+                    tooltip = "IRONROAD_LOGISTICS"
+                    using = tooltip_above
+                    textbox = { text = "IRONROAD_LOGISTICS" default_format = "#title" using = tab_text_properties }
+                }
+                icon = {
+                    using = selected_tabs
+                    layoutstretchfactor_horizontal = 1
+                    layoutpolicy_horizontal = preferred
+                    visible = "[InformationPanel.IsTabSelected('ironroad_logistics')]"
+                    textbox = { text = "IRONROAD_LOGISTICS" default_format = "#variable" using = tab_text_properties }
+                }
+)gui";
 } // namespace
 
 bool PatchNativeMarketGui(const std::vector<uint8_t>& original,const std::string& tabOverride,
@@ -91,24 +110,7 @@ bool PatchNativeMarketGui(const std::vector<uint8_t>& original,const std::string
     const auto tabs=Block(text,"tab_buttons =",top.first,top.second);
     // In 1.15.3 Straits moves States into the last of the five override slots.
     // Append a native button and its selected face to this panel's hbox only.
-    text.insert(tabs.second,hash==kMarketGuiHash1151?tabOverride:R"gui(
-                tab_button = {
-                    layoutstretchfactor_horizontal = 1
-                    layoutpolicy_horizontal = preferred
-                    visible = "[Not(InformationPanel.IsTabSelected('ironroad_logistics'))]"
-                    onclick = "[InformationPanel.SelectTab('ironroad_logistics')]"
-                    tooltip = "IRONROAD_LOGISTICS"
-                    using = tooltip_above
-                    textbox = { text = "IRONROAD_LOGISTICS" default_format = "#title" using = tab_text_properties }
-                }
-                icon = {
-                    using = selected_tabs
-                    layoutstretchfactor_horizontal = 1
-                    layoutpolicy_horizontal = preferred
-                    visible = "[InformationPanel.IsTabSelected('ironroad_logistics')]"
-                    textbox = { text = "IRONROAD_LOGISTICS" default_format = "#variable" using = tab_text_properties }
-                }
-)gui");
+    text.insert(tabs.second,hash==kMarketGuiHash1151?tabOverride:kExtraTab1153);
     const std::string old="[Or(InformationPanel.IsTabSelected('default'), InformationPanel.IsTabSelected('world_market_trade'))]";
     const auto filter=Unique(text,old);
     text.replace(filter,old.size(),"[Or(InformationPanel.IsTabSelected('ironroad_logistics'), "+old.substr(1,old.size()-2)+")]");
@@ -211,40 +213,50 @@ bool PatchNativeStateGui(const std::vector<uint8_t>& original,std::string* patch
   } catch(const std::exception& ex){if(error)*error=ex.what();return false;}
 }
 
+namespace {
+std::vector<ArchiveFile> GuiDefaults(HMODULE self,const std::wstring& gameRoot,bool gora) {
+  std::vector<uint8_t> original;
+  if(!ReadFileBytes(gameRoot+L"\\game\\gui\\market_panel.gui",&original))
+    throw std::runtime_error("cannot read installed native market GUI");
+  if(gora && Sha256Bytes(original.data(),original.size())!=kMarketGuiHash1153)
+    throw std::runtime_error("GORA requires the verified 1.15.3 market GUI");
+  const auto tab=Resource(self,304);
+  std::string patched,why;
+  if(!PatchNativeMarketGui(original,std::string(tab.begin(),tab.end()),&patched,&why))throw std::runtime_error(why);
+  std::vector<uint8_t> stateSource;
+  std::string stateGui;
+  if(!ReadFileBytes(gameRoot+L"\\game\\gui\\states_panel.gui",&stateSource))
+    throw std::runtime_error("cannot read installed native state GUI");
+  if(gora && Sha256Bytes(stateSource.data(),stateSource.size())!=kStateGuiHash1153)
+    throw std::runtime_error("GORA requires the verified 1.15.3 state GUI");
+  if(!PatchNativeStateGui(stateSource,&stateGui,&why))throw std::runtime_error(why);
+  // Derive the vanilla price/graph block locally; never embed copied base GUI.
+  std::string source(original.begin(),original.end());
+  const auto row=Block(source,"type goods_entry_button =");
+  const auto price=Block(source,"block \"last_column\"",row.first,row.second);
+  const auto own=Resource(self,301);
+  std::string logistics(own.begin(),own.end());
+  const std::string marker="__IRONROAD_NATIVE_MARKET_PRICE__";
+  std::string priceWidget=source.substr(price.first+1,price.second-price.first-1);
+  const std::string priceSize="size = { 215 55 }";
+  priceWidget.replace(Unique(priceWidget,priceSize),priceSize.size(),"size = { 210 55 }");
+  logistics.replace(Unique(logistics,marker),marker.size(),priceWidget);
+  Braces(logistics);
+  return {
+    {"gui/market_panel.gui",{patched.begin(),patched.end()}},
+    {"gui/states_panel.gui",{stateGui.begin(),stateGui.end()}},
+    {"gui/ironroad_logistics.gui",{logistics.begin(),logistics.end()}},
+    {"localization/english/ironroad_l_english.yml",Resource(self,302)},
+    {"localization/simp_chinese/ironroad_l_simp_chinese.yml",Resource(self,303)}};
+}
+} // namespace
+
 bool PrepareNativeGui(HMODULE self,const std::wstring& gameRoot,const std::wstring& cacheRoot,
                       std::wstring* archivePath,std::string* error) {
   if(archivePath)archivePath->clear();
   try {
     if(!archivePath)throw std::runtime_error("native GUI archive output is missing");
-    std::vector<uint8_t> original;
-    if(!ReadFileBytes(gameRoot+L"\\game\\gui\\market_panel.gui",&original))
-      throw std::runtime_error("cannot read installed native market GUI");
-    const auto tab=Resource(self,304);
-    std::string patched,why;
-    if(!PatchNativeMarketGui(original,std::string(tab.begin(),tab.end()),&patched,&why))throw std::runtime_error(why);
-    std::vector<uint8_t> stateSource;
-    std::string stateGui;
-    if(!ReadFileBytes(gameRoot+L"\\game\\gui\\states_panel.gui",&stateSource))
-      throw std::runtime_error("cannot read installed native state GUI");
-    if(!PatchNativeStateGui(stateSource,&stateGui,&why))throw std::runtime_error(why);
-    // Derive the vanilla price/graph block locally; never embed copied base GUI.
-    std::string source(original.begin(),original.end());
-    const auto row=Block(source,"type goods_entry_button =");
-    const auto price=Block(source,"block \"last_column\"",row.first,row.second);
-    const auto own=Resource(self,301);
-    std::string logistics(own.begin(),own.end());
-    const std::string marker="__IRONROAD_NATIVE_MARKET_PRICE__";
-    std::string priceWidget=source.substr(price.first+1,price.second-price.first-1);
-    const std::string priceSize="size = { 215 55 }";
-    priceWidget.replace(Unique(priceWidget,priceSize),priceSize.size(),"size = { 210 55 }");
-    logistics.replace(Unique(logistics,marker),marker.size(),priceWidget);
-    Braces(logistics);
-    const auto files=EditableResources(cacheRoot+L"\\native-gui",{
-      {"gui/market_panel.gui",{patched.begin(),patched.end()}},
-      {"gui/states_panel.gui",{stateGui.begin(),stateGui.end()}},
-      {"gui/ironroad_logistics.gui",{logistics.begin(),logistics.end()}},
-      {"localization/english/ironroad_l_english.yml",Resource(self,302)},
-      {"localization/simp_chinese/ironroad_l_simp_chinese.yml",Resource(self,303)}});
+    const auto files=EditableResources(cacheRoot+L"\\native-gui",GuiDefaults(self,gameRoot,false));
     std::map<std::string,size_t> types;
     for(const auto& file:files)if(file.name.ends_with(".gui")){
       const std::string text(file.bytes.begin(),file.bytes.end());Braces(text);
@@ -266,6 +278,80 @@ bool PrepareNativeGui(HMODULE self,const std::wstring& gameRoot,const std::wstri
       if(ok)ok=MoveFileExW(temporary.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;
       if(!ok){DeleteFileW(temporary.c_str());throw std::runtime_error("cannot cache native GUI archive");}
     }
+    *archivePath=path;return true;
+  } catch(const std::exception& ex){if(error)*error=ex.what();return false;}
+}
+
+bool PrepareGoraGui(HMODULE self,const std::wstring& gameRoot,const std::wstring& cacheRoot,
+                    const std::wstring& goraFile,std::wstring* archivePath,std::string* error) {
+  if(archivePath)archivePath->clear();
+  try {
+    if(!archivePath)throw std::runtime_error("GORA GUI archive output is missing");
+    if(!ProfileValue(0,1))throw std::runtime_error("GORA requires the 1.15.3 profile");
+    std::vector<uint8_t> bytes;
+    if(std::filesystem::file_size(goraFile)!=92397 || !ReadFileBytes(goraFile,&bytes) ||
+       Sha256Bytes(bytes.data(),bytes.size())!=kGoraMarketGuiHash149)
+      throw std::runtime_error("GORA market GUI differs from verified 1.4.9 template");
+    std::string text(bytes.begin(),bytes.end()),stock,logistics;
+    // The vanilla archive is already mounted. Do not regenerate editable files here.
+    for(const auto& file:GuiDefaults(self,gameRoot,true)){
+      if(!ReadFileBytes(cacheRoot+L"\\native-gui\\"+Widen(file.name),&bytes) || bytes!=file.bytes)
+        throw std::runtime_error("GORA skipped; missing or modified player resource: "+file.name);
+      if(file.name=="gui/market_panel.gui")stock.assign(bytes.begin(),bytes.end());
+      if(file.name=="gui/ironroad_logistics.gui")logistics.assign(bytes.begin(),bytes.end());
+    }
+    const auto pairs=Braces(stock);
+    auto part=[&](size_t at){return stock.substr(at,pairs.at(stock.find('{',at))-at+1);};
+    auto replace=[](std::string& s,const std::string& from,const std::string& to){
+      s.replace(Unique(s,from),from.size(),to);
+    };
+    // GORA's shared goods row has its own widget filters and different geometry.
+    auto row=part(Unique(stock,"type goods_entry_button ="));
+    replace(row,"type goods_entry_button","type ironroad_gora_row");
+    replace(row,"using = goods_list_item","using = ironroad_gora_icon");
+    replace(row,"@panel_width 50","540 55");
+    auto icon=part(Unique(stock,"template goods_list_item {"));
+    replace(icon,"template goods_list_item","template ironroad_gora_icon");
+    auto categories=part(Unique(stock,"type goods_filters ="));
+    replace(categories,"type goods_filters","type ironroad_gora_categories");
+    const auto pageStart=Unique(logistics,"type ironroad_market_logistics_content =");
+    auto page=logistics.substr(pageStart,Braces(logistics).at(logistics.find('{',pageStart))-pageStart+1);
+    replace(page,"type ironroad_market_logistics_content","type ironroad_gora_content");
+    replace(page,"goods_entry_button = {","ironroad_gora_row = {");
+    const auto title=stock.rfind("section_header_button = {",Unique(stock,"text = \"FILTERS\""));
+    auto filters=part(stock.rfind("flowcontainer = {",Unique(stock,"goods_filters = {}")));
+    replace(filters,"goods_filters = {}","ironroad_gora_categories = {}");
+    replace(filters,"@panel_width","540");
+    const auto top=Block(text,"blockoverride \"fixed_top\"");
+    const auto tabs=Block(text,"tab_buttons =",top.first,top.second);
+    const auto scroll=Block(text,"blockoverride \"scrollarea_content\"");
+    const auto at=Unique(text,"\t\t\t\tmarket_panel_details_content = {",scroll.first,scroll.second);
+    text.insert(at,R"gui(
+                container = {
+                    visible = "[InformationPanel.IsTabSelected('ironroad_logistics')]"
+                    using = default_fade_in_out
+                    ironroad_gora_content = {}
+                }
+)gui");
+    text.insert(tabs.second+1,R"gui(
+            flowcontainer = {
+                visible = "[InformationPanel.IsTabSelected('ironroad_logistics')]"
+                direction = vertical
+                )gui"+part(title)+R"gui(
+                flowcontainer = {
+                    visible = "[Not(GetVariableSystem.Exists( 'market_filters' ))]"
+                    direction = vertical
+                    parentanchor = hcenter
+                    )gui"+part(Unique(stock,"search_bar = {",title))+"\n"+filters+R"gui(
+                }
+            }
+)gui");
+    text.insert(tabs.second,kExtraTab1153);
+    text+="\n"+icon+"\ntypes ironroad_gora_types {\n"+row+"\n"+categories+"\n"+page+"\n}\n";
+    Braces(text);
+    const auto zip=BuildStoredZip({{"gui/00_gora_market_panel.gui",{text.begin(),text.end()}}});
+    const auto path=cacheRoot+L"\\gora-gui-"+Widen(Sha256Bytes(zip.data(),zip.size()))+L".zip";
+    if(!ReadFileBytes(path,&bytes) || bytes!=zip)WriteResourceFile(path,zip);
     *archivePath=path;return true;
   } catch(const std::exception& ex){if(error)*error=ex.what();return false;}
 }

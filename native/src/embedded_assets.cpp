@@ -1,6 +1,7 @@
 #include "embedded_assets.h"
 #include "game.h"
 #include "native_gui.h"
+#include "native_vfs.h"
 #include "editable_resources.h"
 #include "log.h"
 #include "offsets.h"
@@ -16,6 +17,10 @@ namespace {
 std::wstring dataDirectory, assetArchive, guiArchive;
 std::atomic<bool> mountedArchive{false};
 std::atomic<bool> mountedGui{false};
+#ifdef FREIGHT_PROFILE_1153
+std::atomic<bool> mountedGora{false};
+HMODULE runtimeModule=nullptr;
+#endif
 using MountFn = int(__fastcall*)(void*, const char*, const char*);
 using ResetRootsFn = void(__fastcall*)();
 struct NativeStringView { const char* data; uint32_t length; uint32_t flags = 0; };
@@ -39,6 +44,28 @@ void __fastcall MountDataThunk(void* roots, void* prefix, void* paths) {
   };
   mount(assetArchive, mountedArchive, "embedded");
   mount(guiArchive, mountedGui, "native GUI");
+#ifdef FREIGHT_PROFILE_1153
+  if (!mountedGui.load() || mountedGora.load() || !runtimeModule) return;
+  try {
+    const auto head = StartupDirectory1153([](uint64_t p, void* out, size_t size) {
+      SIZE_T n=0;
+      return ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<const void*>(p),out,size,&n) && n==size;
+    },reinterpret_cast<uint64_t>(base),__readgsqword(0x58));
+    if (!head) return;
+    const std::filesystem::path root(Widen(*head));
+    if (!root.is_absolute()) return;
+    const auto source = root / L"gui" / L"00_gora_market_panel.gui";
+    if (!std::filesystem::is_regular_file(source)) return;
+    std::wstring archive;
+    std::string why;
+    if (PrepareGoraGui(runtimeModule,DirectoryOf(DirectoryOf(ModulePath(nullptr))),
+                       DirectoryOf(ModulePath(runtimeModule)),source.wstring(),&archive,&why))
+      mount(archive, mountedGora, "GORA market compatibility");
+    else V3_WARN("GORA market compatibility disabled: %s",why.c_str());
+  } catch (const std::exception& ex) {
+    V3_WARN("GORA market compatibility skipped: %s",ex.what());
+  }
+#endif
 }
 
 bool WriteResource(HMODULE self, int id, const std::wstring& path, std::string* error) {
@@ -84,6 +111,9 @@ void __fastcall PreEnumerateThunk(const NativeStringView* root, const NativeStri
 
 bool PrepareEmbeddedRuntime(HMODULE self, std::string* error) {
   try {
+#ifdef FREIGHT_PROFILE_1153
+    runtimeModule = self;
+#endif
     const auto root = DirectoryOf(ModulePath(self));
     if (root.empty()) { if (error) *error = "freight DLL directory unavailable"; return false; }
     dataDirectory = root + L"\\data";

@@ -50,6 +50,28 @@ int main(){
     return v3::DecodeNativeVfsConfiguration([&](auto a,auto b,auto c){return memory.Read(a,b,c);},module,context,[&]{return memory.current;});
   };
   auto result=check(good);require(result && result->mounts.size()==2,"current frozen mounts copied");
+#ifdef FREIGHT_PROFILE_1153
+  {
+    auto live=good;
+    constexpr uint64_t fs3=base+0x5453988,tls=0x80000;
+    live.Put<uint64_t>(0x10000,tls);live.Put<uint32_t>(tls+0x86b0,1);live.Put<uint32_t>(tls+0x86f8,0);
+    live.Put<uint8_t>(fs3+0x120,1);live.Put<uint64_t>(fs3+0xb8,0x20000);
+    live.Put<uint8_t>(0x200fa,0);
+    live.Put<uint64_t>(0x50038,base+0x03e2a6e0);
+    live.Put<uint64_t>(0x50040,base+0x03e2a940);
+    live.Put<uint64_t>(0x50068,base+0x03e2ab80);
+    auto head=[&](Memory& m){
+      return v3::StartupDirectory1153([&](auto a,auto p,auto n){return m.Read(a,p,n);},base,0x10000);
+    };
+    require(head(live)==result->mounts[0].root,"active unfrozen game directory is discoverable");
+    for(auto address:{0x200faull,0x30010ull,0x30018ull,0x50068ull,tls+0x86f8ull}){
+      auto wrong=live;wrong.Put<uint8_t>(address,1);
+      require(!head(wrong),"frozen, prefixed, foreign or off-context mount refused");
+    }
+    auto changed=live;changed.mutate=true;changed.headReads=0;
+    require(!head(changed),"mount changed during path copy");
+  }
+#endif
   require(result->mounts[0].kind==v3::NativeVfsKind::Directory && result->mounts[1].kind==v3::NativeVfsKind::Zip,"backend functions identify directory and ZIP");
   require(result->mounts[0].root=="E:\\Mods\\改图","UTF-8 root retained in search order");
   require(result->replacements.empty() && result->exclusions.empty(),"empty rule tables are explicit");

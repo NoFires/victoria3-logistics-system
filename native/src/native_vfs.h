@@ -8,6 +8,40 @@
 #include <vector>
 
 namespace v3 {
+#ifdef FREIGHT_PROFILE_1153
+// MountData prepends the accepted directory. Only inspect the live head of
+// the main filesystem before enumeration, never the launcher's playset.
+template<class Reader>
+std::optional<std::string> StartupDirectory1153(const Reader& read,uint64_t module,uint64_t tlsArray) {
+  auto field=[&](uint64_t p,uint64_t off,auto& out){
+    return p && off<=UINT64_MAX-p && sizeof(out)<=UINT64_MAX-p-off && read(p+off,&out,sizeof(out));
+  };
+  if(!module || module>UINT64_MAX-0x5453ac0)return {};
+  const uint64_t fs=module+0x5453988;
+  uint64_t tls=0,raw=0,head=0,backend=0,path=0,prefix=0,point=0,a=0,b=0,c=0;
+  uint32_t flags=0,context=0;
+  uint8_t ready=0,frozen=1;
+  if(!field(tlsArray,0,tls) || !field(tls,0x86b0,flags) || !(flags&1) ||
+     !field(tls,0x86f8,context) || context || !field(fs,0x120,ready) || ready!=1 ||
+     !field(fs,0xb8,raw) || !field(raw,0xfa,frozen) || frozen || !field(raw,8,head) ||
+     !field(head,8,path) || !field(head,0x10,point) || !field(head,0x18,prefix) || prefix ||
+     !field(head,0x28,backend) || !field(backend,0x38,a) || a!=module+0x03e2a6e0 ||
+     !field(backend,0x40,b) || b!=module+0x03e2a940 || !field(backend,0x68,c) || c!=module+0x03e2ab80)return {};
+  char ch=0;
+  if(point && (!field(point,0,ch) || ch))return {};
+  std::string directory;
+  for(size_t i=0;i<4096;++i){
+    if(!field(path,i,ch))return {};
+    if(!ch){
+      uint64_t now=0;
+      if(directory.empty() || !field(raw,8,now) || now!=head || !field(raw,0xfa,frozen) || frozen)return {};
+      return directory;
+    }
+    directory+=ch;
+  }
+  return {};
+}
+#endif
 enum class NativeVfsKind { Directory, Zip };
 // Owned strings in native search order. No engine address leaves the decoder.
 struct NativeVfsMount {
