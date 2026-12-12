@@ -76,6 +76,7 @@ int main(){
     auto frame=engine.Build(market);
     Check(frame->nativeFacts && frame->nativeFacts->shapes.size()==2 && frame->nativeView && frame->ribbons.size()==5 &&
         frame->nativeView->marketQuantity==300004 && frame->nativeView->scopeDrawable==300004 &&
+        frame->nativeView->scopePartial==0 && frame->nativeView->scopeMissing==0 &&
         quantity(frame,portA)==300004 && quantity(frame,portB)==300004 && quantity(frame,direct)==100001 &&
         quantity(frame,detourA)==200003 && quantity(frame,detourB)==200003,
         "shared hub keeps separate country choices and merges only the two shared port strips");
@@ -130,6 +131,48 @@ int main(){
     auto legacy=std::make_shared<NativeWorldTradeSnapshot>(*trade);next.nativeTrade=legacy;legacy->hasGroupedExports=true;
     Check(!NativeTradeEquivalent(*trade,*legacy) && engine.SetSnapshot(next) && !engine.Build(market)->error.empty(),
         "a changed grouped-export contract cannot reuse cached detailed-only facts");
+    for(bool missingSource:{false,true}){
+      changed=std::make_shared<NativeWorldTradeSnapshot>(*trade);next.nativeTrade=changed;
+      auto ports=std::make_shared<NativeDomesticSources>(*domestic);changed->domestic=ports;
+      ports->portTransfers.erase(ports->portTransfers.begin()+(missingSource?0:1));
+      Check(engine.SetSnapshot(next),"single-ended international path enters the production engine");
+      auto partial=engine.Build(market);
+      Check(partial->nativeView && partial->nativeView->scopeQuantity==300004 && partial->nativeView->scopeDrawable==0 &&
+          partial->nativeView->scopePartial==300004 && partial->nativeView->scopeMissing==0 &&
+          partial->ribbons.size()==4 && quantity(partial,missingSource?portA:portB)==0 &&
+          quantity(partial,missingSource?portB:portA)==300004 && quantity(partial,direct)==100001 &&
+          quantity(partial,detourA)==200003 && quantity(partial,detourB)==200003,
+          "a unique current port orients only the witnessed international strips without completing the route");
+      for(const auto& segment:partial->nativeView->segments)
+        Check(segment.netQuantity==(segment.strip==portB?-segment.quantity:segment.quantity),
+            "a destination witness preserves forward sea flow and reverses the landing strip");
+      auto hovered=engine.Build(iron);
+      Check(hovered->nativeView && hovered->nativeView->scopePartial==300004 && hovered->nativeView->filteredQuantity==200003 &&
+          hovered->nativeView->heatReference==300004 && quantity(hovered,direct)==0 && hovered->ribbons.size()==3,
+          "hover keeps unfiltered partial coverage and paints only the selected country's path");
+    }
+    auto coverage=[&](std::vector<NativePortTransfer> transfers,auto edit,int64_t partial,const char* why){
+      auto current=std::make_shared<NativeWorldTradeSnapshot>(*trade);
+      auto ports=std::make_shared<NativeDomesticSources>();ports->portTransfers=std::move(transfers);
+      current->domestic=ports;edit(*current);next.nativeTrade=current;
+      auto facts=BuildNativeTradeFacts(next);Check(bool(facts),why);
+      auto view=BuildNativeTradeView(next,*facts,market);
+      Check(view && view->scopeQuantity==300004 && view->scopeDrawable==0 && view->scopePartial==partial &&
+          view->scopeMissing==300004-partial && view->segments.empty()==!partial,why);
+    };
+    const auto own=domestic->portTransfers.front();
+    coverage({own},[](auto& t){t.statePairs[1].selectedPath.reset();},100001,
+        "an unselected peer keeps its quantity without adopting the other partial route");
+    coverage({own},[](auto& t){t.groups[0].destinations[0].candidates[0].straits.clear();},200003,
+        "a closed strait cannot turn into a lone port strip");
+    coverage({own},[](auto& t){
+      auto& paths=t.groups[0].destinations[0].candidates;
+      paths[0].provinces={{10,10}};paths[1].provinces={{12,12}};
+    },100001,"a port alone requires the selected single sea province to match its sea anchor");
+    coverage({{3,300,{b,t},keyB,true}},[](auto&){},0,
+        "another state in the destination region cannot witness either missing port");
+    coverage({own,{3,100,{b,t},keyB,true}},[](auto&){},0,
+        "ambiguous state transfers cannot be resolved by choosing the first port");
   }
   {
     auto snapshot=Snapshot();
@@ -1143,7 +1186,8 @@ int main(){
     auto missingPort=sea;missingPort.stateHubs.at(400)=false;source->seaGeography=std::make_shared<const NativeSeaGeography>(missingPort);
     auto missingPortFacts=BuildNativeTradeFacts(domesticSnapshot);auto missingPortView=BuildNativeTradeView(domesticSnapshot,*missingPortFacts,filter);
     Check(missingPortFacts->domestic->seaConnections==1 && missingPortFacts->domestic->partialSea==1 &&
-        missingPortView->domesticMarketQuantity==50000000 && missingPortView->domesticUnmet==0 && missingPortView->scopeDrawable==700012,
+        missingPortView->domesticMarketQuantity==50000000 && missingPortView->domesticUnmet==0 && missingPortView->scopeDrawable==700012 &&
+        missingPortView->scopePartial==50000000 && missingPortView->scopeMissing==0,
         "missing visual port retains original connectivity and modeled quantity, while fully drawable quantity stays separate");
     const auto& partial=missingPortFacts->domestic->edges.at(0);
     Check(!partial.complete && partial.strips==std::vector<NativeDirectedStrip>{{0x100000003,true}},
@@ -1151,7 +1195,8 @@ int main(){
     auto noPorts=missingPort;noPorts.stateHubs.at(100)=false;source->seaGeography=std::make_shared<const NativeSeaGeography>(noPorts);
     auto invisibleFacts=BuildNativeTradeFacts(domesticSnapshot);auto invisibleView=BuildNativeTradeView(domesticSnapshot,*invisibleFacts,filter);
     Check(invisibleFacts->domestic->unavailableSea==1 && invisibleFacts->domestic->edges[0].strips.empty() &&
-        invisibleView->domesticMarketQuantity==50000000 && invisibleView->scopeDrawable==0 && invisibleView->segments.empty(),
+        invisibleView->domesticMarketQuantity==50000000 && invisibleView->scopeDrawable==0 && invisibleView->segments.empty() &&
+        invisibleView->scopePartial==0 && invisibleView->scopeMissing==50700012,
         "known original connection can allocate without drawable endpoints, without guessing map direction or geometry");
     auto noPath=std::make_shared<NativeDomesticSources>(*ports);noPath->shipping.lanes[0].provinces.clear();source->domestic=noPath;
     auto noPathFacts=BuildNativeTradeFacts(domesticSnapshot);auto noPathView=BuildNativeTradeView(domesticSnapshot,*noPathFacts,filter);

@@ -34,7 +34,9 @@ struct NativeTradeView {
   uint64_t world=0,revision=0;
   FreightColorMode colorMode=FreightColorMode::Business;
   int64_t highlightGood=-1;
-  int64_t marketQuantity=0,scopeQuantity=0,scopeDrawable=0;
+  int64_t marketQuantity=0,scopeQuantity=0;
+  // Partition of unfiltered scope quantity, counted once per shipment.
+  int64_t scopeDrawable=0,scopePartial=0,scopeMissing=0;
   int64_t selectionQuantity=0,filteredQuantity=0,heatReference=0;
   int64_t domesticMarketQuantity=0,domesticScopeQuantity=0,domesticSelectionQuantity=0;
   int64_t domesticTarget=0,domesticAllocated=0,domesticUnmet=0; // milli-orders

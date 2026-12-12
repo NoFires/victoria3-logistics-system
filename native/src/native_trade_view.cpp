@@ -31,6 +31,8 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
   auto bindings=BindNativeTradeRoutes(*snapshot.nativeTrade,error);if(!bindings)return {};
   NativeTradeFacts result;result.world=snapshot.world;result.revision=snapshot.revision;
   result.source=snapshot.nativeTrade;result.bindings=std::move(*bindings);
+  std::unordered_map<uint32_t,size_t> ports;
+  if(result.source->domestic)for(const auto& transfer:result.source->domestic->portTransfers)++ports[transfer.state];
   std::map<std::tuple<size_t,size_t,std::optional<uint32_t>>,size_t> shapes;
   for(const auto& binding:result.bindings){
     if(cancelled && cancelled())return fail("cancelled");
@@ -44,8 +46,22 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
       if(found==shapes.end()){
         const auto& destination=result.source->groups[*binding.sourceGroup].destinations[*binding.route];
         NativeTradeShape value;
-        value.geometry=BuildNativeTradeGeometry(*result.source,binding.sourceCenter,destination,&value.unavailable,cancelled,false,false,selected);
+        const auto path=selected?selected:destination.selected;
+        if(!path)value.unavailable="native route not selected";
+        else if(!ports.empty() && (ports[binding.sourceCenter]>1 || ports[destination.state]>1))
+          value.unavailable="ambiguous native endpoint port transfer";
+        else value.geometry=BuildNativeTradeGeometry(*result.source,binding.sourceCenter,destination,&value.unavailable,cancelled,!ports.empty(),false,selected);
         if(value.unavailable=="cancelled")return fail("cancelled");
+        // A port alone is evidence only for a selected single sea province
+        // ending at that exact anchor, never for a blocked or missing sea leg.
+        if(value.geometry && !value.geometry->complete && value.geometry->connections.sea.keys.empty()){
+          const auto& ranges=destination.candidates[*path].provinces;
+          const auto loose=value.geometry->connections.ports[0]?value.geometry->endAnchor:value.geometry->startAnchor;
+          if(ranges.size()!=1 || ranges[0].first!=ranges[0].last ||
+             loose!=(((result.source->seaGeography->provinces.at(ranges[0].first).region.geo*100)&0x1fffffff)|0x800000)){
+            value.geometry.reset();value.unavailable="unwitnessed native port-only path";
+          }
+        }
         found=shapes.emplace(key,result.shapes.size()).first;result.shapes.push_back(std::move(value));
       }
       shape=found->second;
@@ -314,7 +330,8 @@ std::optional<NativeTradeView> BuildNativeTradeView(const EconomySnapshot& snaps
       total+=amount.valueFixed;
       if(!scoped)continue;
       if(!Add(result.scopeQuantity,amount.valueFixed) || !Add(good->second.quantity,amount.valueFixed) ||
-         (geometry && !Add(result.scopeDrawable,amount.valueFixed)))return fail("native scope quantity overflow");
+         (geometry && !Add(geometry->complete?result.scopeDrawable:result.scopePartial,amount.valueFixed)))
+        return fail("native scope quantity overflow");
       if(!good->second.selected)continue;
       if(!Add(result.selectionQuantity,amount.valueFixed))return fail("native selection quantity overflow");
       if(filter.hoverGood>=0 && uint64_t(filter.hoverGood)!=amount.good)continue;
@@ -358,11 +375,12 @@ std::optional<NativeTradeView> BuildNativeTradeView(const EconomySnapshot& snaps
       const bool hovered=selected && (filter.hoverGood<0 || uint64_t(filter.hoverGood)==shipment.good) &&
           (filter.colorMode!=FreightColorMode::Goods || filter.hoverGood>=0) &&
           (!filter.mapDirection || direction==filter.mapDirection);
-      bool complete=!shipment.route.empty(),modeMatches=false;
+      bool complete=!shipment.route.empty(),hasStrips=false,modeMatches=false;
       for(const auto& edge:shipment.route){
         if(edge.id>=facts.domestic->edges.size())return fail("invalid domestic allocated edge identity");
         const auto& geometry=facts.domestic->edges[edge.id];
         complete&=geometry.complete;
+        hasStrips|=!geometry.strips.empty();
         const bool shown=hovered && transportMatches(facts.domestic->seaEdges[edge.id]);
         modeMatches|=shown;
         for(const auto& strip:geometry.strips)
@@ -370,12 +388,14 @@ std::optional<NativeTradeView> BuildNativeTradeView(const EconomySnapshot& snaps
             return fail("domestic heat quantity overflow");
       }
       if(scoped && (!Add(result.scopeQuantity,quantity) || !Add(result.domesticScopeQuantity,quantity) ||
-         (complete && !Add(result.scopeDrawable,quantity)) || !Add(good->second.quantity,quantity)))return fail("domestic scope quantity overflow");
+         ((complete || hasStrips) && !Add(complete?result.scopeDrawable:result.scopePartial,quantity)) ||
+         !Add(good->second.quantity,quantity)))return fail("domestic scope quantity overflow");
       if(selected && (!Add(result.selectionQuantity,quantity) || !Add(result.domesticSelectionQuantity,quantity)))
         return fail("domestic selection quantity overflow");
       if(modeMatches && !Add(result.filteredQuantity,quantity))return fail("domestic filtered quantity overflow");
     }
   }
+  result.scopeMissing=result.scopeQuantity-result.scopeDrawable-result.scopePartial;
   for(const auto& [id,row]:traffic){
     result.heatReference=std::max(result.heatReference,row.heat);
     for(const auto& segment:row.visible)if(segment.quantity)result.segments.push_back(segment);
