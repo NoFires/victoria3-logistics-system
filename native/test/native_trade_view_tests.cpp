@@ -83,6 +83,19 @@ int main(){
     Check(hover->nativeFacts==frame->nativeFacts && hover->nativeView && hover->ribbons.size()==4 &&
         quantity(hover,direct)==0 && quantity(hover,detourB)==200003 && hover->nativeView->marketQuantity==300004,
         "goods hover isolates the importing country's detour without changing the denominator");
+    Check(hover->nativeView->heatReference==300004 &&
+        std::is_sorted(frame->nativeView->segments.begin(),frame->nativeView->segments.end(),
+            [](const auto& a,const auto& b){return a.strip<b.strip;}),
+        "visible strips retain canonical order and use unfiltered heat");
+    auto malformed=*frame->nativeFacts;
+    auto& shipment=malformed.domestic->allocation.shipments.emplace_back(Shipment{100,200,7,1,1});
+    shipment.route={{0,true},{UINT32_MAX,false}};
+    std::string error;
+    Check(!BuildNativeTradeView(input,malformed,iron,{},&error) && error=="invalid domestic allocated edge identity",
+        "a hidden shipment cannot bypass edge validation");
+    shipment.quantity=INT64_MAX/100-10000;shipment.route={{0,true},{0,false}};
+    Check(!BuildNativeTradeView(input,malformed,iron,{},&error) && error=="domestic heat quantity overflow",
+        "opposite traversals cannot cancel an overflow of unfiltered strip heat");
     auto changed=std::make_shared<NativeWorldTradeSnapshot>(*trade);auto next=input;next.nativeTrade=changed;
     std::reverse(changed->statePairs.begin(),changed->statePairs.end());
     Check(NativeTradeEquivalent(*trade,*changed) && engine.SetSnapshot(next) && engine.Build(market)->nativeView==frame->nativeView,

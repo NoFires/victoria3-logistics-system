@@ -2,6 +2,7 @@
 #include "arrow_geometry.h"
 #include "flow_width.h"
 #include <limits>
+#include <unordered_map>
 
 namespace v3 {
 namespace {
@@ -262,14 +263,15 @@ std::optional<NativeTradeView> BuildNativeTradeView(const EconomySnapshot& snaps
   if(!snapshot.world || !snapshot.revision || snapshot.world!=facts.world || snapshot.revision!=facts.revision ||
      !facts.source || facts.shapeForBinding.size()!=facts.bindings.size())
     return fail("native trade facts unavailable");
-  std::map<uint32_t,uint32_t> markets;
+  std::unordered_map<uint32_t,uint32_t> markets;
+  markets.reserve(facts.source->states.size());
   for(const auto& state:facts.source->states)markets.emplace(state.id,state.market);
   if(std::none_of(markets.begin(),markets.end(),[&](const auto& row){return row.second==filter.market;}) ||
      (filter.kind==FreightViewKind::State && (!markets.count(filter.state) || markets.at(filter.state)!=filter.market)))
     return fail("native trade scope unavailable");
-  std::map<uint32_t,const FreightGood*> goods;
-  std::map<uint32_t,int64_t> totals;
-  for(const auto& good:snapshot.goods){goods.emplace(good.id,&good);totals.emplace(good.id,0);}
+  struct GoodTotal {int64_t quantity;bool selected;};
+  std::map<uint32_t,GoodTotal> goods;
+  for(const auto& good:snapshot.goods)goods.emplace(good.id,GoodTotal{0,Matches(good,filter)});
   for(uint32_t id:filter.allowedGoods)if(filter.restrictGoods && !goods.count(id))return fail("unknown native filtered good");
   if(filter.hoverGood>=0 && (uint64_t(filter.hoverGood)>UINT32_MAX || !goods.count(uint32_t(filter.hoverGood))))return fail("unknown native hovered good");
   NativeTradeView result;result.world=snapshot.world;result.revision=snapshot.revision;
@@ -280,8 +282,19 @@ std::optional<NativeTradeView> BuildNativeTradeView(const EconomySnapshot& snaps
     result.builtRailMapLength=length->second;
   }
   result.capacity=facts.capacity;
-  std::map<uint64_t,int64_t> heat;
-  std::map<std::pair<uint64_t,int>,NativeSegmentQuantity> segments;
+  struct Traffic {int64_t heat=0;std::array<NativeSegmentQuantity,2> visible{};};
+  std::unordered_map<uint64_t,Traffic> traffic;
+  auto accumulate=[&](uint64_t id,bool forward,int direction,int64_t total,int64_t shown){
+    auto& row=traffic[id];
+    if(!Add(row.heat,total))return false;
+    if(shown){
+      // A view has either two state directions (-1,+1) or one market direction (0).
+      // Each visible sum and its signed net are bounded by the checked full-market heat.
+      auto& segment=row.visible[direction>0];segment.strip=id;segment.direction=direction;
+      segment.quantity+=shown;segment.netQuantity+=forward?shown:-shown;
+    }
+    return true;
+  };
   for(size_t i=0;i<facts.bindings.size();++i){
     if(cancelled && cancelled())return fail("cancelled");
     const auto& binding=facts.bindings[i];const auto& pair=facts.source->statePairs.at(binding.pair);
@@ -293,27 +306,26 @@ std::optional<NativeTradeView> BuildNativeTradeView(const EconomySnapshot& snaps
     }
     const bool scoped=filter.kind!=FreightViewKind::State || pair.source==filter.state || pair.destination==filter.state;
     const int direction=filter.kind==FreightViewKind::State?(pair.destination==filter.state?1:-1):0;
+    int64_t total=0,shown=0;
     for(const auto& amount:pair.goods){
-      if(!goods.count(amount.good))return fail("native trade good outside catalog");
+      auto good=goods.find(amount.good);
+      if(good==goods.end())return fail("native trade good outside catalog");
       if(!Add(result.marketQuantity,amount.valueFixed))return fail("native trade quantity overflow");
-      if(geometry)for(const auto& strip:geometry->strips)if(!Add(heat[strip.id],amount.valueFixed))return fail("native heat quantity overflow");
+      total+=amount.valueFixed;
       if(!scoped)continue;
-      if(!Add(result.scopeQuantity,amount.valueFixed) || !Add(totals[amount.good],amount.valueFixed) ||
+      if(!Add(result.scopeQuantity,amount.valueFixed) || !Add(good->second.quantity,amount.valueFixed) ||
          (geometry && !Add(result.scopeDrawable,amount.valueFixed)))return fail("native scope quantity overflow");
-      if(!Matches(*goods.at(amount.good),filter))continue;
+      if(!good->second.selected)continue;
       if(!Add(result.selectionQuantity,amount.valueFixed))return fail("native selection quantity overflow");
       if(filter.hoverGood>=0 && uint64_t(filter.hoverGood)!=amount.good)continue;
       if(filter.colorMode==FreightColorMode::Goods && filter.hoverGood<0)continue;
       if((filter.mapDirection && direction!=filter.mapDirection) || !transportMatches(true))continue;
       if(!Add(result.filteredQuantity,amount.valueFixed))return fail("native filtered quantity overflow");
-      if(geometry)for(const auto& strip:geometry->strips){
-        auto& segment=segments[{strip.id,direction}];segment.strip=strip.id;segment.direction=direction;
-        if(!Add(segment.quantity,amount.valueFixed))return fail("native segment quantity overflow");
-        // Absolute net is bounded by the checked positive total, so neither
-        // signed addition below can overflow its int64 original-unit range.
-        segment.netQuantity+=strip.forward?amount.valueFixed:-amount.valueFixed;
-      }
+      shown+=amount.valueFixed;
     }
+    // A peer's goods share one selected path. Visit it once after accounting for each good.
+    if(geometry)for(const auto& strip:geometry->strips)
+      if(!accumulate(strip.id,strip.forward,direction,total,shown))return fail("native heat quantity overflow");
   }
   if(facts.domestic){
     if(facts.domestic->seaEdges.size()!=facts.domestic->edges.size())return fail("domestic transport identity unavailable");
@@ -334,46 +346,47 @@ std::optional<NativeTradeView> BuildNativeTradeView(const EconomySnapshot& snaps
     for(const auto& shipment:facts.domestic->allocation.shipments){
       if(cancelled && cancelled())return fail("cancelled");
       if(shipment.market!=filter.market)continue;
-      if(shipment.quantity<=0 || shipment.quantity>INT64_MAX/100 || !goods.count(shipment.good))
+      auto good=goods.find(shipment.good);
+      if(shipment.quantity<=0 || shipment.quantity>INT64_MAX/100 || good==goods.end())
         return fail("invalid domestic allocated quantity");
       const int64_t quantity=shipment.quantity*100;
       if(!Add(result.marketQuantity,quantity) || !Add(result.domesticMarketQuantity,quantity))
         return fail("domestic market quantity overflow");
       const bool scoped=filter.kind!=FreightViewKind::State || shipment.source==filter.state || shipment.destination==filter.state;
       const int direction=filter.kind==FreightViewKind::State?(shipment.destination==filter.state?1:-1):0;
-      const bool selected=scoped && Matches(*goods.at(shipment.good),filter);
+      const bool selected=scoped && good->second.selected;
+      const bool hovered=selected && (filter.hoverGood<0 || uint64_t(filter.hoverGood)==shipment.good) &&
+          (filter.colorMode!=FreightColorMode::Goods || filter.hoverGood>=0) &&
+          (!filter.mapDirection || direction==filter.mapDirection);
       bool complete=!shipment.route.empty(),modeMatches=false;
       for(const auto& edge:shipment.route){
         if(edge.id>=facts.domestic->edges.size())return fail("invalid domestic allocated edge identity");
-        complete&=facts.domestic->edges[edge.id].complete;
-        modeMatches|=transportMatches(facts.domestic->seaEdges[edge.id]);
+        const auto& geometry=facts.domestic->edges[edge.id];
+        complete&=geometry.complete;
+        const bool shown=hovered && transportMatches(facts.domestic->seaEdges[edge.id]);
+        modeMatches|=shown;
+        for(const auto& strip:geometry.strips)
+          if(!accumulate(strip.id,strip.forward==edge.forward,direction,quantity,shown?quantity:0))
+            return fail("domestic heat quantity overflow");
       }
-      const bool hovered=selected && (filter.hoverGood<0 || uint64_t(filter.hoverGood)==shipment.good) &&
-          (filter.colorMode!=FreightColorMode::Goods || filter.hoverGood>=0) &&
-          (!filter.mapDirection || direction==filter.mapDirection) && modeMatches;
       if(scoped && (!Add(result.scopeQuantity,quantity) || !Add(result.domesticScopeQuantity,quantity) ||
-         (complete && !Add(result.scopeDrawable,quantity)) || !Add(totals[shipment.good],quantity)))return fail("domestic scope quantity overflow");
+         (complete && !Add(result.scopeDrawable,quantity)) || !Add(good->second.quantity,quantity)))return fail("domestic scope quantity overflow");
       if(selected && (!Add(result.selectionQuantity,quantity) || !Add(result.domesticSelectionQuantity,quantity)))
         return fail("domestic selection quantity overflow");
-      if(hovered && !Add(result.filteredQuantity,quantity))return fail("domestic filtered quantity overflow");
-      for(const auto& edge:shipment.route){
-        if(edge.id>=facts.domestic->edges.size())return fail("invalid domestic allocated edge identity");
-        for(const auto& strip:facts.domestic->edges[edge.id].strips){
-          if(!Add(heat[strip.id],quantity))return fail("domestic heat quantity overflow");
-          if(!hovered || !transportMatches(facts.domestic->seaEdges[edge.id]))continue;
-          auto& segment=segments[{strip.id,direction}];segment.strip=strip.id;segment.direction=direction;
-          if(!Add(segment.quantity,quantity))return fail("domestic segment quantity overflow");
-          segment.netQuantity+=(strip.forward==edge.forward)?quantity:-quantity;
-        }
-      }
+      if(modeMatches && !Add(result.filteredQuantity,quantity))return fail("domestic filtered quantity overflow");
     }
   }
-  for(const auto& [id,quantity]:heat)result.heatReference=std::max(result.heatReference,quantity);
-  for(const auto& [id,quantity]:totals)result.goods.push_back({id,quantity});
-  for(auto& [key,segment]:segments){
+  for(const auto& [id,row]:traffic){
+    result.heatReference=std::max(result.heatReference,row.heat);
+    for(const auto& segment:row.visible)if(segment.quantity)result.segments.push_back(segment);
+  }
+  std::sort(result.segments.begin(),result.segments.end(),[](const auto& a,const auto& b){
+    return a.strip==b.strip?a.direction<b.direction:a.strip<b.strip;
+  });
+  for(const auto& [id,good]:goods)result.goods.push_back({id,good.quantity});
+  for(auto& segment:result.segments){
     const double relative=result.heatReference>0?double(segment.quantity)/double(result.heatReference):0;
     segment.band=uint8_t(std::min(4u,unsigned(std::min(1.0,relative)*5)));
-    result.segments.push_back(segment);
   }
   if(error)error->clear();return result;
 }

@@ -160,47 +160,62 @@ inline BottleneckPassResult RunProgressiveBottleneck(
   constexpr double kEps = 1e-12;
   const size_t n = flows.size();
   BottleneckPassResult res{demandCaps, std::vector<bool>(n, false), std::vector<bool>(n, false)};
-  std::vector<bool> active(n, false);
+  struct Gate {
+    std::vector<std::pair<size_t, bool>> visits;
+    double total = 0.0, sea = 0.0;
+    double totalRem = 0.0, seaRem = 0.0;
+    bool seaStrictlySmaller = false, dirty = true;
+  };
+  // Keep state tie order and the original summation order within each state.
+  std::map<uint32_t, Gate> gates;
   for (size_t i = 0; i < n; ++i) {
+    if (!(demandCaps[i] > kEps)) continue;
     const auto& visits = transitPass ? flows[i].transitVisits : flows[i].endpointVisits;
-    active[i] = (demandCaps[i] > kEps && !visits.empty());
+    for (const auto& v : visits) gates[v.state].visits.emplace_back(i, v.usesSeaGate);
+  }
+  for (auto& [st, gate] : gates) {
+    gate.totalRem = budgets.totalRem[st];
+    gate.seaRem = budgets.seaRem[st];
+    gate.seaStrictlySmaller = budgets.seaStrictlySmaller[st];
   }
 
   while (true) {
-    std::map<uint32_t, double> totalDem, seaDem;
-    for (size_t i = 0; i < n; ++i) {
-      if (!active[i]) continue;
-      const auto& visits = transitPass ? flows[i].transitVisits : flows[i].endpointVisits;
-      for (const auto& v : visits) {
-        totalDem[v.state] += demandCaps[i];
-        if (v.usesSeaGate) seaDem[v.state] += demandCaps[i];
-      }
-    }
-
     double bestRatio = 1.0;
     uint32_t bestState = 0;
     bool bestIsSea = false;
     bool found = false;
 
-    for (const auto& [st, dem] : seaDem) {
+    for (auto& [st, gate] : gates) {
+      // Re-sum only affected states. Subtracting capped demand would change rounding.
+      if (gate.dirty) {
+        gate.total = gate.sea = 0.0;
+        for (const auto& [i, sea] : gate.visits) {
+          if (res.cappedByGate[i]) continue;
+          gate.total += demandCaps[i];
+          if (sea) gate.sea += demandCaps[i];
+        }
+        gate.dirty = false;
+      }
+      const double dem = gate.sea;
       if (dem <= kEps) continue;
-      const double rem = std::max(0.0, budgets.seaRem[st]);
+      const double rem = std::max(0.0, gate.seaRem);
       if (dem <= rem + kEps) continue;
       const double r = rem / dem;
       if (!found || r < bestRatio - kEps ||
-          (std::fabs(r - bestRatio) <= kEps && budgets.seaStrictlySmaller[st] && !bestIsSea)) {
+          (std::fabs(r - bestRatio) <= kEps && gate.seaStrictlySmaller && !bestIsSea)) {
         bestRatio = r;
         bestState = st;
         bestIsSea = true;
         found = true;
       }
     }
-    for (const auto& [st, dem] : totalDem) {
+    for (const auto& [st, gate] : gates) {
+      const double dem = gate.total;
       if (dem <= kEps) continue;
-      const double rem = std::max(0.0, budgets.totalRem[st]);
+      const double rem = std::max(0.0, gate.totalRem);
       if (dem <= rem + kEps) continue;
       const double r = rem / dem;
-      const bool beatsTie = !budgets.seaStrictlySmaller[st] && bestIsSea && bestState == st;
+      const bool beatsTie = !gate.seaStrictlySmaller && bestIsSea && bestState == st;
       if (!found || r < bestRatio - kEps || (std::fabs(r - bestRatio) <= kEps && beatsTie)) {
         bestRatio = r;
         bestState = st;
@@ -210,26 +225,17 @@ inline BottleneckPassResult RunProgressiveBottleneck(
     }
     if (!found) break;
 
-    for (size_t i = 0; i < n; ++i) {
-      if (!active[i]) continue;
+    for (const auto& [i, sea] : gates.at(bestState).visits) {
+      if (res.cappedByGate[i] || (bestIsSea && !sea)) continue;
       const auto& visits = transitPass ? flows[i].transitVisits : flows[i].endpointVisits;
-      bool touches = false;
-      for (const auto& v : visits) {
-        if (v.state == bestState && (!bestIsSea || v.usesSeaGate)) {
-          touches = true;
-          break;
-        }
-      }
-      if (!touches) continue;
       res.allocated[i] = demandCaps[i] * bestRatio;
       res.cappedByGate[i] = true;
       res.cappedBySea[i] = bestIsSea;
-      active[i] = false;
       for (const auto& v : visits) {
-        budgets.totalRem[v.state] = std::max(0.0, budgets.totalRem[v.state] - res.allocated[i]);
-        if (v.usesSeaGate) {
-          budgets.seaRem[v.state] = std::max(0.0, budgets.seaRem[v.state] - res.allocated[i]);
-        }
+        auto& gate = gates.at(v.state);
+        gate.dirty = true;
+        gate.totalRem = std::max(0.0, gate.totalRem - res.allocated[i]);
+        if (v.usesSeaGate) gate.seaRem = std::max(0.0, gate.seaRem - res.allocated[i]);
       }
     }
   }

@@ -130,6 +130,21 @@ int main(){
     Check(separated.Read(0x10000,&narrow,4) && separated.Read(0x10008,&narrow,4),"separated observations copied");
     reads.clear();Check(separated.Unchanged() && reads==std::vector<std::pair<uint64_t,size_t>>{{0x10000,4},{0x10008,4}},
         "validation never extends a read across unobserved bytes");
+    EconomyReadWindow many(reader);
+    for(size_t i=0;i<memory.size();++i)memory[i]=uint8_t(i+1);
+    for(size_t i=0;i<8192;++i){
+      const auto offset=(i*5)%8;
+      Check(many.Read(0x10000+(offset/4)*8+offset%4,&narrow,4),"record scattered overlapping ranges");
+    }
+    reads.clear();
+    Check(!many.Read(UINT64_MAX-1,&narrow,4) && !many.Read(0x10000,&narrow,64*1024*1024) && reads.empty(),
+        "address overflow and cumulative copy limit rejected before reading");
+    Check(many.Unchanged() && reads==std::vector<std::pair<uint64_t,size_t>>{{0x10000,7},{0x10008,7}},
+        "many reordered observations retain exact offsets and skip a single-byte gap");
+    ++memory[7];
+    Check(many.Unchanged(),"an unobserved mutation does not invalidate the window");
+    ++memory[14];
+    Check(!many.Unchanged(),"a mutation in the final observed byte invalidates the window");
   }
   Check(!ReadNativeStateObject([&](auto a,auto p,auto n){return f.Read(a,p,n);},Fixture::module,2049),
         "lower 24-bit slot cannot impersonate the full handle");

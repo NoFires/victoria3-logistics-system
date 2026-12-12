@@ -127,6 +127,10 @@ void TestUnknownInputsFailClosed() {
   std::vector<v3::StateEndpointDemand> d = {{1, 1, 0, 10}, {2, 1, 10, 0}};
   std::vector<v3::LogisticsCandidateFlow> seaFlow = {{1, 1, 2, 10.0, {{1, true}, {2, true}}}};
   CHECK(!v3::EvaluateLogisticsCapacity(p, {a, b}, d, seaFlow, &err).has_value());
+  seaFlow.front().visits = {{3, false}};
+  CHECK(!v3::EvaluateLogisticsCapacity(p, {a, b}, d, seaFlow, &err) && err == "flow visit references unknown state");
+  seaFlow.front().quantity = std::numeric_limits<double>::infinity();
+  CHECK(!v3::EvaluateLogisticsCapacity(p, {a, b}, d, seaFlow, &err) && err == "invalid flow quantity");
 
   // Invalid negative k1 or non-positive transportPerFreight
   auto badK1 = p; badK1.k1 = -1.0;
@@ -396,12 +400,36 @@ void TestDerivedMap48StateReplay() {
   }
 }
 
+void TestBottleneckRemainingDemand() {
+  // Subtracting the first flow from a running sum loses precision in the two small demands.
+  std::vector<v3::detail::NormalizedFlow> flows(5);
+  flows[0].endpointVisits = {{1, false}, {2, true}};
+  flows[1].endpointVisits = flows[2].endpointVisits = {{2, true}};
+  flows[3].endpointVisits = flows[4].endpointVisits = {{2, false}};
+  v3::detail::GateBudgets budgets{{{1, 0}, {2, 2.25}}, {{2, 0.45}}, {{2, true}}};
+  const std::vector<double> demands{1e8, 0.2, 0.7, 2.0, 1e-13};
+  const auto result = v3::detail::RunProgressiveBottleneck(flows, demands, false, budgets);
+  const double ratio = 0.45 / (0.2 + 0.7);
+  const double left = 2.25 - 0.2 * ratio - 0.7 * ratio;
+  CHECK(result.allocated == std::vector<double>({0, 0.2 * ratio, 0.7 * ratio, left, 1e-13}));
+  CHECK(result.cappedBySea == std::vector<bool>({false, true, true, false, false}));
+  CHECK(result.cappedByGate == std::vector<bool>({true, true, true, true, false}));
+  CHECK(v3::detail::RunProgressiveBottleneck(flows, demands, true, budgets).allocated == demands);
+
+  flows[3].transitVisits = {{2, true}};
+  budgets.totalRem[2] = budgets.seaRem[2] = 1;
+  budgets.seaStrictlySmaller[2] = false;
+  const auto tie = v3::detail::RunProgressiveBottleneck(flows, demands, true, budgets);
+  CHECK(tie.allocated[3] == 1 && tie.cappedByGate[3] && !tie.cappedBySea[3]);
+}
+
 } // namespace
 
 int main() {
   TestVanilla115Fixture_BState();
   TestInfrastructureUsageAndNegativeNet();
   TestUnknownInputsFailClosed();
+  TestBottleneckRemainingDemand();
   TestZeroTargetAndBidirectionalExporterLa();
   TestEndpointP1PriorityOverTransitP2();
   TestMultiGoodOrderIndependence();

@@ -13,40 +13,42 @@ class EconomyReadWindow {
  public:
   explicit EconomyReadWindow(GoodsMemoryReader reader):m_reader(std::move(reader)){}
   bool Read(uint64_t address,void* out,size_t size) {
-    if(!m_reader || !address || !size || size>UINT64_MAX-address || size>64*1024*1024-m_total ||
-       !m_reader(address,out,size))return false;
-    m_total+=size;m_copies.push_back({address,{(uint8_t*)out,(uint8_t*)out+size}});return true;
+    if(!m_reader || !address || !size || size>UINT64_MAX-address || size>kLimit-m_bytes.size() ||
+       m_copies.size()>=kLimit/sizeof(Copy) || !m_reader(address,out,size))return false;
+    const auto offset=uint32_t(m_bytes.size());
+    const auto* bytes=static_cast<const uint8_t*>(out);
+    m_bytes.insert(m_bytes.end(),bytes,bytes+size);
+    m_copies.push_back({address,offset,uint32_t(size)});
+    return true;
   }
   bool Unchanged() const {
-    std::vector<const Copy*> ordered;ordered.reserve(m_copies.size());
-    for(const auto& copy:m_copies)ordered.push_back(&copy);
-    std::sort(ordered.begin(),ordered.end(),[](const auto* a,const auto* b){return a->address<b->address;});
-    uint64_t address=0;std::vector<uint8_t> expected,after;
-    auto matches=[&]{
-      after.resize(expected.size());
-      return m_reader(address,after.data(),after.size()) && after==expected;
-    };
-    for(const auto* copy:ordered){
-      if(!expected.empty() && copy->address>address+expected.size()){
-        if(!matches())return false;
-        expected.clear();
+    auto ordered=m_copies;
+    std::sort(ordered.begin(),ordered.end(),[](const auto& a,const auto& b){return a.address<b.address;});
+    std::vector<uint8_t> after;
+    for(size_t first=0;first<ordered.size();){
+      const uint64_t address=ordered[first].address;
+      uint64_t end=address+ordered[first].size;
+      size_t next=first+1;
+      // Reread only contiguous observed bytes, then check every overlapping observation.
+      while(next<ordered.size() && ordered[next].address<=end){
+        end=std::max(end,ordered[next].address+ordered[next].size);
+        ++next;
       }
-      if(expected.empty()){address=copy->address;expected=copy->bytes;continue;}
-      const size_t offset=size_t(copy->address-address),overlap=std::min(expected.size()-offset,copy->bytes.size());
-      // Merge only agreeing observed bytes; never read through an unobserved gap.
-      if(!std::equal(copy->bytes.begin(),copy->bytes.begin()+overlap,expected.begin()+offset))return false;
-      if(overlap<copy->bytes.size()){
-        const size_t tail=copy->bytes.size()-overlap,start=expected.size();expected.resize(start+tail);
-        std::memcpy(expected.data()+start,copy->bytes.data()+overlap,tail);
+      after.resize(size_t(end-address));
+      if(!m_reader(address,after.data(),after.size()))return false;
+      for(;first<next;++first){
+        const auto& copy=ordered[first];
+        if(std::memcmp(after.data()+(copy.address-address),m_bytes.data()+copy.offset,copy.size))return false;
       }
     }
-    return !expected.empty() && matches();
+    return !ordered.empty();
   }
  private:
-  struct Copy {uint64_t address;std::vector<uint8_t> bytes;};
+  struct Copy {uint64_t address;uint32_t offset,size;};
+  static constexpr size_t kLimit=64*1024*1024; // Separate bounds for observed bytes and range metadata.
   GoodsMemoryReader m_reader;
   std::vector<Copy> m_copies;
-  size_t m_total=0;
+  std::vector<uint8_t> m_bytes;
 };
 // Exact typed lookup used by State.Get*. No native call or lifetime guarantee:
 // the address is local to the adapter's access window, never a worker input.
