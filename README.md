@@ -2,7 +2,7 @@
 
 维多利亚 3 货运可视化：在原版市场和地区面板查看模型分配，并沿地图真实运输样条显示货流。
 
-**开发中 · Windows x64 · 当前本机验证版本 Victoria 3 1.15.0**。本项目不是通用版本插件；其他游戏版本须重新验证 ABI。项目原有内部名称为 Ironroad，GitHub 仓库名为 `victoria3-logistics-system`。
+**开发中 · Windows x64 · 当前构建 Victoria 3 1.15.3**。本项目不是通用版本插件；其他游戏版本须重新验证 ABI。项目原有内部名称为 Ironroad，GitHub 仓库名为 `victoria3-logistics-system`。
 
 ## 已有功能
 
@@ -12,7 +12,9 @@
 - 原生 CArrow 地图线路、商品悬停与筛选、几何缓存及分帧上传；ImGui 仅调试，默认关闭。
 - `version.dll` 引导加载 `freight/freight.dll`，资源内嵌，无玩家 Python 或 launcher playset 前置要求。
 
-这些是已有实现及局部实测结果，不代表全部验收通过。近景海路高度修复已由用户确认；改图资源解析、铁路里程标定、可靠世界事件、新设备/不同存档、完整性能和最终验收仍待完成。最新权威状态见 [STATUS](docs/transport/STATUS.md)。
+经济改写默认关闭，建议仅在存档副本中试验。停用后价格影响缓存可能长期保留差异。市场面板打开“物流”，悬停接入度可查看供需、道路、铁路、海运与过境约束。州面板在“本地价格”中显示物流信息。当前支持原版界面，以及从本地目录加载、市场模板精确匹配的 GORA UI+ 1.4.9。
+
+[安装、卸载与经济选项](docs/DELIVERY.md) · [验收进度与限制](docs/transport/STATUS.md)
 
 ## 数据含义
 
@@ -45,6 +47,8 @@ powershell -ExecutionPolicy Bypass -File tools/test_debug_default.ps1
 powershell -ExecutionPolicy Bypass -File deploy.ps1
 powershell -ExecutionPolicy Bypass -File deploy.ps1 -Uninstall
 ```
+
+当前脚本默认选择 1.15.3，构建旧版需显式传入 `-Profile 1.15.1`。只做回归或试编可用 `-Offline`，产物与正式版分开。
 
 构建产物为 `dist/version.dll` 与 `dist/freight/freight.dll`。部署后配置、日志和缓存集中在 `binaries/freight/`；卸载保留这些用户文件。游戏运行时不强替 DLL。完整实机验证步骤见 [TEST_PROCEDURE](TEST_PROCEDURE.md)。
 

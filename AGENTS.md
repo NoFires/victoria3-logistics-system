@@ -88,7 +88,7 @@ powershell -ExecutionPolicy Bypass -File deploy.ps1 -Uninstall
 
 | 路径 | 说明 |
 |---|---|
-| `native/src` | 原生实现与二期经济改写模型；`game.cpp`/`offsets.h` 使用精确 1.15.1 版本门控 |
+| `native/src` | 原生实现与二期经济改写模型；`game.cpp`/`offsets.h` 使用精确版本门控，默认 1.15.3 |
 | `native/test` | 回归测试；新增测试必须接入 `native/build_tests.ps1` |
 | `data/` | 五份派生地图数据，参与 DLL 资源打包，**不可删** |
 | `native/assets`、`native/third_party` | GUI/shader 片段与 ImGui/MinHook，**不可删** |
@@ -99,11 +99,15 @@ powershell -ExecutionPolicy Bypass -File deploy.ps1 -Uninstall
 
 ## 5. 当前状态与恢复入口
 
-- **交付与本机**。R298 审计的 `dist` 为 R297 的 `1.15.1` 双 DLL（主体 `eafb15bc…`、引导 `32a1d87c…`）。首次检查时本机为 `1.15.3`，安装目录仅保留主体，当时的游戏会话未加载本项目。后续会话未检查。禁止直接复用旧版原生入口。
-- **验收边界**：`25 PASS / 2 PARTIAL` 是 1.15.1 历史记录。经济结算、同档重载及同构建缓存证据仍待补验，详见 [STATUS.md](docs/transport/STATUS.md)。第二版保持冻结。
+- **交付与本机**。R299 已在 1.15.3 安装引导 `32a1d87c…` 和主体 `f4fc0cae…`。不同版本不能复用原生入口。
+- **验收边界**。同档重载与 20 轮缓存已验证。价格恢复、长期经济、性能与设备生命周期仍有风险，详见 [STATUS.md](docs/transport/STATUS.md)。第二版保持冻结。
 - **恢复入口**：先读 [STATUS.md](docs/transport/STATUS.md) → [TASKS.md](docs/transport/TASKS.md) → [ECONOMY_DESIGN.md](ECONOMY_DESIGN.md)；交付信息见 [DELIVERY.md](docs/DELIVERY.md)。
 
 ## 6. 进度日志（精简保留当前里程碑，最新在上）
+
+### 2026-12-13 — R299 1.15.3 经济、回归与交付边界
+
+**1.15.3 经济实测**。独立存档双开 33 日，245 州价格影响变化，3 州新增买单，暂停时最高占销售总值 1.5182%，无新增超卖。双关后 12.25 日买单归零，50 日后仍有 100 州价格缓存存在差异，建议保持默认关闭。
 
 ### 2026-12-13 — R299 分离地图阶段与 Present 计时，复核同档重载
 

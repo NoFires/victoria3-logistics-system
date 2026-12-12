@@ -1,4 +1,4 @@
-# 交付说明（Victoria 3 1.15.1 — 含《物流改写》第一版 MVP）
+# 交付说明（Victoria 3 1.15.3，Windows x64）
 
 本文件是当前玩家交付物的唯一入口；实时状态、验收边界与性能指标见 [STATUS.md](transport/STATUS.md)、[ACCEPTANCE.md](transport/ACCEPTANCE.md)、[PERFORMANCE.md](transport/PERFORMANCE.md)，经济机制设计见 [ECONOMY_DESIGN.md](../ECONOMY_DESIGN.md)。
 
@@ -7,14 +7,17 @@
 | 文件 | SHA256 | 大小 | 说明 |
 |---|---|---:|---|
 | `dist/version.dll` | `32a1d87ce8ae310e05f12b70c4d4f3695847f818ca5ca577fceeff6eeeac63a0` | 781,109 B | 引导代理（`binaries\version.dll`，R297 静默硬错误模式） |
-| `dist/freight/freight.dll` | `eafb15bc7a3d18a88c2c28c92469c9be2ad475c76a0c4c5b75093d898f3bc381` | 55,159,225 B | 1.15.1 正式主体＋《物流改写》第一版 MVP（`binaries\freight\freight.dll`） |
-| 1.15.0 归档备份主体 | `27cefa0a5f601068360aa9be7d7fbadbeca5169b26a69d403a6b9372a1bdb7e0` | 52,197,771 B | `checkpoints\2026-11-13-r296-v1151\before\dist\freight\freight.dll` |
-| 早期回滚主体/引导 | `2028e03b…` / `c8020412…` | 50,025,206 B / 779,879 B | `checkpoints\2026-11-06-final-delivery\dist` |
+| `dist/freight/freight.dll` | `f4fc0cae4e49fafaae08b85e08773615b573e29088e6e68c78b904e94d55b942` | 55,349,751 B | 1.15.3 主体，含可选经济改写（`binaries\freight\freight.dll`） |
+| 本机目标 EXE | `e7fe351a1428a6fc402c3c3369e682671a3483c76cebc1969df50c84e8056a25` | 100,431,480 B | Victoria 3 1.15.3，仅用于核对，不随包分发 |
 
-- **目标 EXE**：Victoria 3 `1.15.1`（`100,221,048 B`，SHA256 `fb4ec0698afd3d3b1a785926d57bd5d68c95a4afd04b56f6bd45abd7a5672b15`）。未知 EXE 哈希自动停用全部原生钩子与经济写入。
+- **版本要求**。若 EXE 不匹配，请等待对应版本的适配。不要混装旧主体。前一版备份位于本机 `E:\Code\v3-analysis\checkpoints\2026-12-12-r299-logistics\before`。
 - **自包含布局**：`binaries\version.dll` + `binaries\freight\freight.dll`；配置 `freight.ini`、日志 `freight.log`/`loader.log`、缓存与可编辑 GUI/shader 资源均在 `binaries\freight\`，不依赖 playset、外部 Mod 或 Python。
 
-## 2. 构建、测试与部署
+## 2. 安装与卸载
+
+如果已有本版 `dist`，请关闭游戏，在仓库根目录执行 `powershell -ExecutionPolicy Bypass -File deploy.ps1`。正常启动游戏，在市场面板寻找“物流”。若页签缺失，先看 `binaries\freight\loader.log` 是否已加载主体，再用 `freight.log` 核对游戏版本、资源挂载和界面模板。卸载同样需要先关闭游戏，执行下方最后一条命令。
+
+以下包含开发者从源码构建及回归的命令。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File native\build.ps1          # 构建双 DLL
@@ -36,19 +39,13 @@ powershell -ExecutionPolicy Bypass -File deploy.ps1 -Uninstall     # 卸载并�
   - 筛选栏右侧显示本州 **`XX.X% (LA)`** 徽章（悬停查看本州道路/铁路/海门分账与五类未满足原因），商品表显示本州物流列并保持排序方向。
 - **受控经济写入开关（默认关闭，100% 原版只读）**：
   - 在 `binaries\freight\freight.ini`（或按 `Insert` 打开调试面板 Economy Rewrite 区）可配置：
-    - `economy_beta=0`（默认 `0` 只读；设为 `0.0–1.0` 时向 `state_market_access_price_impact` 注入抵消式 `delta`）
-    - `economy_settle=0`（默认 `0` 只读；设为 `1` 时向本地市场注入受控铁路 `transportation` 买单 `D_trans`，含 `<2%` 州产出与高价自动退守 3A 护栏）
-    - `economy_k1=20`、`economy_c_trans=0.05`（可按需调优；设 `economy_k1=0` 完全关闭免费基础运力）
-  - 置回 `0` 或执行 `deploy.ps1 -Uninstall` 后下一 tick 即刻自愈回逐字节原版，零存档残留；联机会话自动拒绝写入。
+    - `economy_beta=0` 关闭价格影响，开启时取值大于 0、至多 1。
+    - `economy_settle=0` 关闭运力结算，设为 1 后按可用余量增加本地铁路运力买单。额外买单价值必须严格低于州内建筑销售总值的 2%。缺少有效分母、价格或触发高价保护时会限制或停止买单。没有 3A 真实扣费。
+    - `economy_k1=20`、`economy_c_trans=0.05` 为默认换算参数。
+  - 两个开关分别生效。恢复只读请**同时关闭**，等待原版重算。手工编辑 ini 请在退出游戏后进行。联机或无法确认单机状态时禁止写入。**建议保持默认关闭，只用存档副本试验。** 本轮双关后 12.25 个游戏日额外运力买单已消失，50 日后仍有 100 州的价格影响缓存与原版修正不同。不能保证停用或卸载后立即恢复。
 
-## 4. 验收与性能摘要（同构建 `eafb15bc…`）
+## 4. 适用范围
 
-- **验收矩阵**：`A01–A27` 达 **PASS 25 / PARTIAL 2**（`A12`、`A24`），详见 [ACCEPTANCE.md](transport/ACCEPTANCE.md)。
-- **性能与缓存**：六臂三对 63 秒窗口 P95 增量 `+0.2821 / +0.3989 / +0.3171 ms`（≤2.0 ms），模拟速度降幅 `0.80% / 0.00% / 0.00%`（≤5.0%）；20 轮重开 `uploads=0 reused=206 pool=339 cpu_us=0 overrun_frames=0`、RSS 内存平台稳定。
-- **32.5 天经济收敛实测**：开启 `beta=1.0, settle=1` 连续模拟 32.5 天，`229` 州更新价格影响且越界州为 `0`；兰开夏等亏损铁路运力价从 `£15.08` 收敛至 `£30.00` 基准盈利价，超卖州恒为 `0`。
-
-## 5. 已知限制（不冒充通过）
-
-1. **海端 38 条 partial（G2 / A12）**：38 条海路因至少一端本州无 `portTransfers` 走同地区 peer 海锚回退，保留已知运量并显式标注 partial，不编造岸线。
-2. **生命周期剩余子项（G6 / A24）**：同档重载、缩放往返、最小化/恢复已通过；存档列表对话框行不响应外部注入，真实 GPU 设备丢失需硬件重置事件。
-3. **第三方 UI Mod 冲突**：`Gora UI +` 覆盖原版市场面板模板时“物流”页签不挂载；停用该 UI Mod 即恢复。
+- 国际货量取自 1.15.3 原版逐州出口明细。国内物流由模型分配。路线缺一端几何时只绘制可确认的片段，数量保留，不能按箭头长度反推货量。
+- 已验证原版与目录挂载、模板精确匹配的 GORA UI+ 1.4.9。玩家修改过界面文件时保留修改。其他 UI 覆盖、压缩包和不同模板组合可能缺少物流页。
+- 1.15.3 逐项结果见 [验收记录](transport/ACCEPTANCE.md)，地图间隔与模拟速度见 [性能记录](transport/PERFORMANCE.md)。旧版通过项不自动沿用。

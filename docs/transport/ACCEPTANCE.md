@@ -1,6 +1,10 @@
-# 验收矩阵 A01–A27（当前交付构建 `eafb15bc…`／`32a1d87c…`，Victoria 3 1.15.1）
+# 1.15.3 验收（R299，主体 f4fc0cae）
 
-当前正式交付构建 `dist/freight/freight.dll`（`eafb15bc7a3d18a88c2c28c92469c9be2ad475c76a0c4c5b75093d898f3bc381`，55,159,225 B）＋`dist/version.dll`（`32a1d87ce8ae310e05f12b70c4d4f3695847f818ca5ca577fceeff6eeeac63a0`，781,109 B，R297 静默硬错误模式），绑定 Victoria 3 `1.15.1`（`fb4ec069…`），与游戏安装目录逐字节一致。**"PASS"仅指本行所写已核实范围**，未验证子项如实保留 PARTIAL。
+原版独立桌面实测通过市场与州面板、线路切换、同档重载和 20 次缓存复用。A25 地图间隔超预算。跨档、真实设备恢复、缺岸线与经济停写后的价格恢复保留未通过。详见 [当前状态](STATUS.md)、[性能](PERFORMANCE.md) 和 [工作日志](WORKLOG.md)。
+
+## 历史验收矩阵 A01–A27（旧版交付构建 `eafb15bc…`／`32a1d87c…`，Victoria 3 1.15.1）
+
+历史交付构建 `dist/freight/freight.dll`（`eafb15bc7a3d18a88c2c28c92469c9be2ad475c76a0c4c5b75093d898f3bc381`，55,159,225 B）＋`dist/version.dll`（`32a1d87ce8ae310e05f12b70c4d4f3695847f818ca5ca577fceeff6eeeac63a0`，781,109 B，R297 静默硬错误模式），绑定 Victoria 3 `1.15.1`（`fb4ec069…`），与游戏安装目录逐字节一致。**"PASS"仅指本行所写已核实范围**，未验证子项如实保留 PARTIAL。
 
 | 编号 | 项目 | 结论 | 依据与边界（同构建 `eafb15bc…`） |
 |---|---|---|---|
