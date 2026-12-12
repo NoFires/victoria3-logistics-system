@@ -233,7 +233,7 @@ GuiVariableProbe ProbeGlobalStringMap(uint8_t* base) {
     probe.error = "no module base";
     return probe;
   }
-  if (!ReadMapObject(base + kRvaGlobalStringMap, &probe) && probe.error.empty())
+  if ((!kRvaGlobalStringMap || !ReadMapObject(base + kRvaGlobalStringMap, &probe)) && probe.error.empty())
     probe.error = "global string map unreadable";
   return probe;
 }

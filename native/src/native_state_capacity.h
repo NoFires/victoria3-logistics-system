@@ -1,4 +1,5 @@
 #pragma once
+#include "profile.h"
 #include "goods_catalog.h"
 #include "logistics_capacity.h"
 #include "native_economy.h"
@@ -14,7 +15,8 @@
 
 namespace v3 {
 
-inline constexpr uint64_t kStateOffModifierNode = 0x1950;
+inline constexpr uint64_t kStateOffModifierNode = ProfileValue(0x1950, 0x1928);
+inline constexpr uint64_t kStateOffLocalPrices = ProfileValue(0xA10, 0x9E8);
 
 struct NativeStateCapacitySnapshot {
   uint32_t state = 0;
@@ -155,7 +157,7 @@ inline StateCapacityInput ToStateCapacityInput(const NativeStateCapacitySnapshot
   return in;
 }
 
-// Read-only 1.15.1 adapter for Stage 2A/2B/3 state capacity inputs.
+// Read-only adapter for Stage 2A/2B/3 state capacity inputs.
 template <class Reader, class GoodsVec, class Current>
 inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeStateCapacities(
     const Reader& reader, uint64_t module, uint64_t world,
@@ -167,7 +169,7 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
     return std::nullopt;
   };
   const uint32_t goodCount = static_cast<uint32_t>(catalogGoods.size());
-  if (!module || module > UINT64_MAX - 0x05C80000ull || !world || states.empty() ||
+  if (!module || module > UINT64_MAX - ProfileValue(0x05C80000, 0x05CB0000) || !world || states.empty() ||
       states.size() > 65536 || !goodCount || goodCount > 128 || !current()) {
     return fail("missing state capacity identity");
   }
@@ -178,11 +180,11 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
   };
 
   uint16_t modPriceImpact = 0xFFFF, modInfraAdd = 0xFFFF, modInfraMult = 0xFFFF;
-  if (!field(module, 0x0540B430ull, modPriceImpact) ||
-      !field(module, 0x0540B38Cull, modInfraAdd) ||
-      !field(module, 0x0540B3C4ull, modInfraMult) ||
+  if (!field(module, ProfileValue(0x0540B430, 0x0543A3C4), modPriceImpact) ||
+      !field(module, ProfileValue(0x0540B38C, 0x0543A388), modInfraAdd) ||
+      !field(module, ProfileValue(0x0540B3C4, 0x0543A404), modInfraMult) ||
       modPriceImpact == 0xFFFF || modInfraAdd == 0xFFFF || modInfraMult == 0xFFFF) {
-    return fail("unreadable 1.15.1 modifier type handles");
+    return fail("unreadable modifier type handles");
   }
 
   uint32_t transGoodId = UINT32_MAX;
@@ -192,14 +194,14 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
 
   uint64_t bldgDb = 0, bldgEntries = 0;
   uint32_t bldgSlots = 0;
-  if (field(module, 0x05C7A4E8ull, bldgDb) && bldgDb) {
+  if (field(module, ProfileValue(0x05C7A4E8, 0x05CAC5B8), bldgDb) && bldgDb) {
     field(bldgDb, 0x20, bldgEntries);
     field(bldgDb, 0x2C, bldgSlots);
   }
 
   uint64_t bldgEconDb = 0, bldgEconMasks = 0, bldgEconChunks = 0;
   uint32_t bldgEconCount = 0;
-  if (field(module, 0x05C7AEC0ull, bldgEconDb) && bldgEconDb) {
+  if (field(module, ProfileValue(0x05C7AEC0, 0x05CACD38), bldgEconDb) && bldgEconDb) {
     field(bldgEconDb, 0x00, bldgEconMasks);
     field(bldgEconDb, 0x18, bldgEconCount);
     field(bldgEconDb, 0x80, bldgEconChunks);
@@ -255,9 +257,9 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
   auto readBldgSellGood = [&](uint32_t handle, uint32_t goodIdx) -> int64_t {
     const uint32_t slot = handle & 0xFFFFFFu;
     if (!bldgEconChunks || !bldgEconMasks || slot >= bldgEconCount || goodIdx >= goodCount) return 0;
-    uint64_t maskWord = 0;
-    if (!field(bldgEconMasks, uint64_t(slot >> 6) * 8ull, maskWord)) return 0;
-    if (!(maskWord & (uint64_t(1) << (slot & 0x3Fu)))) return 0;
+    uint32_t maskWord = 0;
+    if (!field(bldgEconMasks, uint64_t(slot >> 5) * 4ull, maskWord)) return 0;
+    if (!(maskWord & (uint32_t(1) << (slot & 0x1Fu)))) return 0;
     uint64_t chunkPtr = 0;
     if (!field(bldgEconChunks, uint64_t(slot >> 10) * 8ull, chunkPtr) || !chunkPtr) return 0;
     detail::GoodsValues sell;
@@ -285,8 +287,8 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
     if (!field(obj, 0x58, row.vanillaMarketAccessFixed) ||
         !field(obj, 0x60, cachedPriceImpactFixed) ||
         !field(obj, 0x68, row.seaAccessFactorFixed) ||
-        !field(obj, 0x1DC0, row.grossInfrastructureFixed) ||
-        !field(obj, 0x1DF0, row.infrastructureUsageFixed)) {
+        !field(obj, ProfileValue(0x1DC0, 0x1D98), row.grossInfrastructureFixed) ||
+        !field(obj, ProfileValue(0x1DF0, 0x1DC8), row.infrastructureUsageFixed)) {
       return fail("unreadable CState capacity scalars");
     }
 
@@ -319,7 +321,7 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
     const bool haveTotalSell = detail::ReadGoodsCounterValues(read, obj + 0xD0, goodCount, totalSell);
     // CState + 0x170 (smd + 0x158) = vanilla building + pop buy orders, unaffected by smd + 0x258 modifier buy orders.
     const bool haveVanillaBuy = detail::ReadGoodsCounterValues(read, obj + 0x170, goodCount, vanillaBuy);
-    const bool havePrices = detail::ReadGoodsCounterValues(read, obj + 0xA10, goodCount, localPrices);
+    const bool havePrices = detail::ReadGoodsCounterValues(read, obj + kStateOffLocalPrices, goodCount, localPrices);
     if (!haveBldgSell || !haveTotalSell || !haveVanillaBuy) return fail("unreadable CState building goods counters");
 
     if (havePrices && transGoodId < goodCount) {

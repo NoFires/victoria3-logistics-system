@@ -99,16 +99,18 @@ struct NativeRouteConnections {
   std::array<std::optional<uint64_t>,2> ports; // source/destination; known empty native link may be selected
 };
 inline std::optional<NativeRouteConnections> SelectNativeRouteConnections(const NativeWorldTradeSnapshot& trade,
-    const NativeSeaGeography& geography,uint32_t source,const NativeTradeDestination& destination,std::string* error=nullptr) {
+    const NativeSeaGeography& geography,uint32_t source,const NativeTradeDestination& destination,std::string* error=nullptr,
+    std::optional<uint32_t> selected={}) {
+  if(!selected)selected=destination.selected;
   auto fail=[&](const char* why)->std::optional<NativeRouteConnections>{if(error)*error=why;return {};};
-  auto sea=SelectNativeSeaConnections(trade,geography,destination,error);if(!sea)return {};
+  auto sea=SelectNativeSeaConnections(trade,geography,destination,error,selected);if(!sea)return {};
   NativeRouteConnections result;result.sea=std::move(*sea);
   if(destination.candidates.empty()){if(error)error->clear();return result;}
   const std::array<uint32_t,2> endpoints{{source,destination.state}};
   for(uint32_t id:endpoints)if(!geography.states.count(id) || !geography.stateHubs.count(id))
     return fail("native endpoint geography or hub eligibility unavailable");
   std::set<uint16_t> members;
-  for(const auto& range:destination.candidates[*destination.selected].provinces)
+  for(const auto& range:destination.candidates[*selected].provinces)
     for(uint32_t id=range.first;id<=range.last;++id)members.insert(uint16_t(id));
   //025E8450/8690 visit the original ordered set and its native adjacency.
   //025E7F00 score depends only on the endpoint's buildings, never on candidate

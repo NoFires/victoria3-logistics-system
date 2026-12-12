@@ -1,4 +1,5 @@
 #pragma once
+#include "profile.h"
 #include "native_economy.h"
 
 namespace v3 {
@@ -15,7 +16,7 @@ struct NativePortApproaches {
   std::vector<NativePortApproach> queries;
   bool operator==(const NativePortApproaches&)const=default;
 };
-// Exact 1.15.0 selected state -> current type-5 port access -> the physical sea
+// 1.15 selected state -> current type-5 port access -> the physical sea
 // side. Input metadata only: every eligible shore is kept, no port is chosen.
 // Reads the current travel network (world+0x5028 naval connections, +0x58),
 // the 1.15 province runtime table and the current province-template region.
@@ -23,7 +24,7 @@ template<class Reader,class Current>
 std::optional<NativePortApproaches> DecodeNativePortApproaches(const Reader& reader,uint64_t module,
     uint32_t state,uint16_t logicalProvince,const Current& current,std::string* error=nullptr) {
   auto fail=[&](const char* why)->std::optional<NativePortApproaches>{if(error)*error=why;return {};};
-  if(!reader || !module || module>UINT64_MAX-0x05c3ef90 || state==UINT32_MAX ||
+  if(!reader || !module || module>UINT64_MAX-ProfileValue(0x05c3ef90,0x05c70d70)-8 || state==UINT32_MAX ||
      !logicalProvince || logicalProvince==UINT16_MAX || !current())
     return fail("missing current port approach identity");
   EconomyReadWindow window(reader);
@@ -35,35 +36,37 @@ std::optional<NativePortApproaches> DecodeNativePortApproaches(const Reader& rea
   auto u16=[](const uint8_t* b,size_t at){uint16_t n=0;std::memcpy(&n,b+at,2);return n;};
   auto region=[&](uint64_t p,uint32_t& id,uint32_t& geo){
     uint64_t vt=0;uint8_t valid=0;
-    return field(p,0,vt) && vt==module+0x046e3410 && field(p,0x10,id) && id!=UINT32_MAX &&
+    return field(p,0,vt) && vt==module+kRvaStateRegionVtable && field(p,0x10,id) && id!=UINT32_MAX &&
         field(p,0x40,geo) && geo!=UINT32_MAX && field(p,0x44,valid) && valid==1;
   };
   const uint64_t object=ReadNativeStateObject(read,module,state);
   const auto market=object?DecodeNativeStateMarket(read,module,object,state):std::optional<uint32_t>{};
   uint64_t stateRegion=0;uint32_t stateDefinition=0,stateGeo=0;
-  if(!object || !market || !field(object,0xf10,stateRegion) ||
+  if(!object || !market || !field(object,kStateRegionOffset,stateRegion) ||
      !region(stateRegion,stateDefinition,stateGeo))return fail("invalid selected port state");
   uint64_t root=0,machine=0,world=0,type=0,provinces=0;
   uint32_t provinceCap=0,provinceCount=0;
-  if(!field(module,0x05c3ef90,root) || !field(root,0,type) || type!=module+0x04689518 ||
-     !field(root,0x608,machine) || !field(machine,0,type) || type!=module+0x04756690 ||
-     !field(machine,0x120,world) || !field(world,0,type) || type!=module+0x046b7e30 ||
+  if(!field(module,ProfileValue(0x05c3ef90,0x05c70d70),root) || !field(root,0,type) || type!=module+ProfileValue(0x04689518,0x046b16e8) ||
+     !field(root,0x608,machine) || !field(machine,0,type) || type!=module+ProfileValue(0x04756690,0x0476fd80) ||
+     !field(machine,0x120,world) || !field(world,0,type) || type!=module+ProfileValue(0x046b7e30,0x046e1030) ||
      !field(machine,0xb0,provinces) || !field(machine,0xb8,provinceCap) ||
      !field(machine,0xbc,provinceCount) || provinceCount>provinceCap || provinceCap>131072 ||
      !provinceCount || world>UINT64_MAX-0x5028)
     return fail("current travel/province manager unavailable");
   const uint64_t manager=world+0x5028;
-  if(!field(manager,0,type) || type!=module+0x046da8c0)return fail("invalid current travel network manager");
+  if(!field(manager,0,type) || type!=module+ProfileValue(0x046da8c0,0x046ff330))return fail("invalid current travel network manager");
   // Current province template array (1.15 CGraphicalMap template registry).
-  uint64_t templates=0,templateData=0;uint32_t templateCount=0;
-  if(!field(module,0x05c0e5f8,templates) || !field(templates,0x2a0,templateData) ||
-     !field(templates,0x2ac,templateCount) || !templateCount || templateCount>131072)
+  uint64_t templates=0,templateData=0;uint32_t templateCap=0,templateCount=0;
+  if(!field(module,ProfileValue(0x05c0e5f8,0x05c403d8),templates) ||
+     !field(templates,0,type) || type!=module+ProfileValue(0x046fde78,0x04726c40) ||
+     !field(templates,0x2a0,templateData) || !field(templates,0x2a8,templateCap) ||
+     !field(templates,0x2ac,templateCount) || !templateCount || templateCount>templateCap || templateCap>131072)
     return fail("current province template registry unavailable");
   auto provinceState=[&](uint16_t id)->std::optional<uint32_t>{
     if(!id || id>=provinceCount)return {};
     uint64_t provinceObject=0,vt=0;int32_t owner=-1;
     if(!field(provinces,uint64_t(id)*8,provinceObject) || !provinceObject ||
-       !field(provinceObject,0,vt) || vt!=module+0x046d4610 ||
+       !field(provinceObject,0,vt) || vt!=module+ProfileValue(0x046d4610,0x046fd0d0) ||
        !field(provinceObject,0x18,owner) || owner==-1)return {};
     return uint32_t(owner);
   };
@@ -71,7 +74,7 @@ std::optional<NativePortApproaches> DecodeNativePortApproaches(const Reader& rea
     if(!id || id>=templateCount)return false;
     uint64_t object=0,vt=0,seaRegion=0;
     if(!field(templateData,uint64_t(id)*8,object) || !object ||
-       !field(object,0,vt) || vt!=module+0x046d4838 ||
+       !field(object,0,vt) || vt!=module+ProfileValue(0x046d4838,0x046fd2f8) ||
        !field(object,0xc8,seaRegion) || !region(seaRegion,definition,geo))return false;
     return true;
   };

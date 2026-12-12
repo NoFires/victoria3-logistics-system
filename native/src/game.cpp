@@ -51,7 +51,11 @@ using FnSetPath = void(__fastcall*)(void*, ArrowPath*);
 using FnOne = void(__fastcall*)(void*);
 using FnSubmit = void(__fastcall*)(void*, void*);
 using FnAlloc = void*(__fastcall*)(void*, size_t, size_t);
+#ifdef FREIGHT_PROFILE_1153
+using FnSelectTradePath = uint64_t(__fastcall*)(uint64_t,uint32_t,uint32_t,uint64_t);
+#else
 using FnSelectTradePath = uint64_t(__fastcall*)(uint64_t,uint32_t,uint32_t);
+#endif
 using FnWorldMarketHub = uint32_t*(__fastcall*)(uint64_t,uint32_t*);
 
 }  // namespace
@@ -114,9 +118,14 @@ bool Game::Initialize(const std::wstring& exePath, std::string* error) {
   return true;
 }
 
-uint64_t Game::SelectTradePath(uint64_t worldMarket,uint32_t source,uint32_t destination) const {
+uint64_t Game::SelectTradePath(uint64_t worldMarket,uint32_t source,uint32_t destination,uint64_t country) const {
   if (!m_ready || !worldMarket || source==UINT32_MAX || destination==UINT32_MAX) return 0;
+#ifdef FREIGHT_PROFILE_1153
+  if (!country) return 0;
+  return Fn<FnSelectTradePath>(kRvaSelectTradePath)(worldMarket,source,destination,country);
+#else
   return Fn<FnSelectTradePath>(kRvaSelectTradePath)(worldMarket,source,destination);
+#endif
 }
 
 std::optional<uint32_t> Game::WorldMarketHub(uint64_t state) const {

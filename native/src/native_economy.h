@@ -1,4 +1,5 @@
 #pragma once
+#include "profile.h"
 #include "freight.h"
 #include "state_market.h"
 #include "state_region.h"
@@ -50,16 +51,16 @@ class EconomyReadWindow {
 // Exact typed lookup used by State.Get*. No native call or lifetime guarantee:
 // the address is local to the adapter's access window, never a worker input.
 inline uint64_t ReadNativeStateObject(const GoodsMemoryReader& read,uint64_t module,uint32_t id) {
-  if(!read || !module || module>UINT64_MAX-0x05c7a700 || id==UINT32_MAX)return 0;
+  if(!read || !module || module>UINT64_MAX-ProfileValue(0x05c7a700,0x05cadda8) || id==UINT32_MAX)return 0;
   auto field=[&](uint64_t p,uint64_t off,auto& value){
     return p && off<=UINT64_MAX-p && sizeof(value)<=UINT64_MAX-(p+off) &&
         read(p+off,&value,sizeof(value));
   };
   uint64_t db=0,entries=0,object=0,type=0;uint32_t slots=0,actual=UINT32_MAX;
-  if(!field(module,0x05c0dcb8,db) || !field(db,0x20,entries) || !field(db,0x2c,slots) ||
+  if(!field(module,kRvaStateDb,db) || !field(db,0x20,entries) || !field(db,0x2c,slots) ||
      slots>65536 || (id&0xffffff)>=slots ||
      !field(entries,8+uint64_t(id&0xffffff)*16,object) ||
-     !field(object,0,type) || type!=module+0x046e3868 || !field(object,8,actual) || actual!=id)return 0;
+     !field(object,0,type) || type!=module+kRvaStateVtable || !field(object,8,actual) || actual!=id)return 0;
   return object;
 }
 // region is a legacy derived-map index, never an engine definition/geo ID.
@@ -70,12 +71,12 @@ inline std::optional<std::vector<NativeStateEconomy>> DecodeNativeTradeStates(
     const GoodsMemoryReader& reader,uint64_t module,const std::function<bool()>& current,
     std::string* error=nullptr) {
   auto fail=[&](const char* why)->std::optional<std::vector<NativeStateEconomy>>{if(error)*error=why;return {};};
-  if(!reader || !module || module>UINT64_MAX-0x05c7a700 || !current || !current())
+  if(!reader || !module || module>UINT64_MAX-ProfileValue(0x05c7a700,0x05cadda8) || !current || !current())
     return fail("missing native state roster identity");
   EconomyReadWindow window(reader);
   GoodsMemoryReader read=[&](uint64_t a,void* p,size_t n){return window.Read(a,p,n);};
   uint64_t db=0,entries=0;uint32_t slots=0;
-  if(!read(module+0x05c0dcb8,&db,8) || !db || db>UINT64_MAX-0x30 ||
+  if(!read(module+kRvaStateDb,&db,8) || !db || db>UINT64_MAX-0x30 ||
      !read(db+0x20,&entries,8) || !read(db+0x2c,&slots,4) || !slots || slots>65536)
     return fail("invalid native state roster bounds");
   std::vector<uint64_t> roster(size_t(slots)*2);
@@ -95,8 +96,8 @@ inline std::optional<std::vector<NativeStateEconomy>> DecodeNativeTradeStates(
       // takes part in no market trade and is skipped, not given a fake market.
       // Every other failure still rejects the whole roster.
       uint8_t special=0;uint32_t specialId=UINT32_MAX,owner=UINT32_MAX;
-      if(!read(object+0x1258,&special,1) || special>1 || !read(object+0xb78,&specialId,4) ||
-         !read(object+0xed8,&owner,4) || (special && specialId!=UINT32_MAX) || owner!=UINT32_MAX)
+      if(!read(object+kStateOffSpecialMarket,&special,1) || special>1 || !read(object+kStateOffMarketArea,&specialId,4) ||
+         !read(object+kStateOffOwner,&owner,4) || (special && specialId!=UINT32_MAX) || owner!=UINT32_MAX)
         return fail("native state market unavailable");
       if(!current())return fail("native state roster retired");
       continue;
@@ -118,7 +119,7 @@ inline std::optional<NativeEconomyCopy> DecodeNativeEconomy(const GoodsMemoryRea
     uint64_t module,const std::unordered_map<std::string,uint32_t>& regions,uint32_t goodCount,
     const std::function<bool()>& current,std::string* error=nullptr) {
   auto fail=[&](const char* text)->std::optional<NativeEconomyCopy>{if(error)*error=text;return {};};
-  if(!reader || !module || module>UINT64_MAX-0x05c7a700 || regions.empty() ||
+  if(!reader || !module || module>UINT64_MAX-ProfileValue(0x05c7a700,0x05cadda8) || regions.empty() ||
      !goodCount || goodCount>128 || !current || !current())return fail("missing economy identity");
   struct Copy {uint64_t address;std::vector<uint8_t> bytes;};
   std::vector<Copy> copies;size_t total=0;
@@ -133,7 +134,7 @@ inline std::optional<NativeEconomyCopy> DecodeNativeEconomy(const GoodsMemoryRea
   auto u64=[](const auto& bytes,size_t at){uint64_t n=0;std::memcpy(&n,bytes.data()+at,8);return n;};
   auto u32=[](const auto& bytes,size_t at){uint32_t n=0;std::memcpy(&n,bytes.data()+at,4);return n;};
   uint64_t db=0,entries=0;uint32_t slots=0;
-  if(!field(module,0x05c0dcb8,db) || !field(db,0x20,entries) || !field(db,0x2c,slots) ||
+  if(!field(module,kRvaStateDb,db) || !field(db,0x20,entries) || !field(db,0x2c,slots) ||
      !slots || slots>65536)return fail("invalid state database bounds");
   std::vector<uint64_t> roster(size_t(slots)*2);
   if(!read(entries,roster.data(),roster.size()*8))return fail("unreadable state roster");

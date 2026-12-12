@@ -67,10 +67,13 @@ uint64_t HashNativeTrade(uint64_t hash, const NativeWorldTradeSnapshot& trade) {
       }
     }
   }
+  value(trade.hasGroupedExports);
   for (const auto* pairs : {&trade.statePairs, &trade.groupPairs}) {
     value(pairs->size());
     for (const auto* pair : ordered(*pairs, [](const auto& p) { return std::pair{p.source,p.destination}; })) {
       value(pair->source); value(pair->destination); value(pair->goods.size());
+      value(pair->selectedPath.has_value());
+      if (pair->selectedPath) value(*pair->selectedPath);
       for (const auto* amount : ordered(pair->goods, [](const auto& a) { return a.good; })) {
         value(amount->good); value(amount->valueFixed);
       }
@@ -164,6 +167,8 @@ uint64_t HashNativeTrade(uint64_t hash, const NativeWorldTradeSnapshot& trade) {
   value(trade.stateCapacities.size());
   for (const auto* cap : ordered(trade.stateCapacities, [](const auto& c) { return c.state; })) {
     value(cap->state);
+    value(cap->world);
+    value(cap->priceImpactModId);
     value(cap->grossInfrastructureFixed);
     value(cap->railInfrastructureFixed);
     value(cap->infrastructureUsageFixed);

@@ -23,7 +23,8 @@ struct NativeTradeGeometry {
 // original world-market renderer (025E8450 callers observed CShippingLane).
 inline std::optional<NativeTradeGeometry> BuildNativeTradeGeometry(const NativeWorldTradeSnapshot& trade,
     uint32_t source,const NativeTradeDestination& destination,std::string* error=nullptr,
-    const std::function<bool()>& cancelled={},bool allowPartialPort=false,bool seaOnly=false) {
+    const std::function<bool()>& cancelled={},bool allowPartialPort=false,bool seaOnly=false,
+    std::optional<uint32_t> selected={}) {
   auto fail=[&](const char* why)->std::optional<NativeTradeGeometry>{if(error)*error=why;return {};};
   if(cancelled && cancelled())return fail("cancelled");
   if(!trade.geometry || !trade.seaGeography)return fail("current native route geography unavailable");
@@ -41,7 +42,7 @@ inline std::optional<NativeTradeGeometry> BuildNativeTradeGeometry(const NativeW
     // splines as their own port edges, so a lane geometry built for the model
     // must stay sea-only and end at the same sea anchors its graph edge uses.
     // Native international route shapes still include the port splines.
-    auto sea=SelectNativeSeaConnections(trade,*trade.seaGeography,destination,error);
+    auto sea=SelectNativeSeaConnections(trade,*trade.seaGeography,destination,error,selected);
     if(!sea)return {};
     connections.sea=std::move(*sea);
     // A lane whose selected path stays inside one sea region has no sea spline;
@@ -96,7 +97,7 @@ inline std::optional<NativeTradeGeometry> BuildNativeTradeGeometry(const NativeW
       }
     }
   }else{
-    auto legacy=SelectNativeRouteConnections(trade,*trade.seaGeography,source,destination,error);
+    auto legacy=SelectNativeRouteConnections(trade,*trade.seaGeography,source,destination,error,selected);
     if(!legacy)return {};
     connections=std::move(*legacy);
     const auto& regions=trade.seaGeography->states;

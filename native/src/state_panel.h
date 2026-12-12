@@ -8,13 +8,11 @@ struct NativeStatePanelState {
   uint32_t state=UINT32_MAX;
   std::string tab, error;
 };
-// Exact 1.15.0 profile. Live R197: slot 14 is still states_panel, its vtable
-// moved to 0x4888F80, the handler bar is at +0xE8/+0xF0/+0xFC, and the open
-// history kind equals the panel slot (14). Reads owned copies, never getters.
+inline constexpr uint32_t kRvaStatePanelVtable=ProfileValue(0x04888f80,0x048b30f8);
+// The open history kind equals the panel slot (14). Read copies, never getters.
 inline NativeStatePanelState DecodeNativeStatePanel(const GoodsMemoryReader& reader,uint64_t module) {
   NativeStatePanelState result;
   auto fail=[](const char* why){return NativeStatePanelState{false,false,false,UINT32_MAX,{},why};};
-  constexpr uint32_t stateVtable=0x04888F80;
   if(!reader || !module || module>UINT64_MAX-kRvaInterfaceIdlerGlobal-8)
     return fail("invalid interface module or reader");
   struct Copy {uint64_t address;std::vector<uint8_t> bytes;};
@@ -59,7 +57,7 @@ inline NativeStatePanelState DecodeNativeStatePanel(const GoodsMemoryReader& rea
      !field(gfx,0x20,handler) || !type(handler,kRvaInterfaceHandlerVtable) ||
      !field(handler,0xe8,bar) || bar!=handler+0xe8 ||
      !field(handler,0xf0,panels) || !field(handler,0xfc,count) || count!=56 ||
-     !field(panels,14*8,panel) || !type(panel,stateVtable))return fail("state panel ownership unavailable");
+     !field(panels,14*8,panel) || !type(panel,kRvaStatePanelVtable))return fail("state panel ownership unavailable");
   std::string name;
   if(!text(panel,8,name) || name!="states_panel" || !text(panel,0x30,result.tab) ||
      !field(panel,0x70,result.state) || !field(bar,0x2c,historyCount) ||

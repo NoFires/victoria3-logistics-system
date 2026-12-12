@@ -43,6 +43,82 @@ std::shared_ptr<const LogisticsDocument> Await(LogisticsSession& session){
 }
 int main(){
   {
+    // Two importing countries share one destination hub. Only the first may use the direct strait.
+    auto input=Snapshot();
+    auto trade=std::make_shared<NativeWorldTradeSnapshot>(*input.nativeTrade);input.nativeTrade=trade;
+    trade->states[2].market=9;
+    trade->hasGroupedExports=false;trade->groupPairs.clear();
+    trade->statePairs={{100,200,{{1,100001}},0},{100,300,{{2,200003}},1}};
+    constexpr uint32_t strait=0x12000001;
+    auto& route=trade->groups[0].destinations[0];route.selected.reset();
+    route.candidates={{{{10,10},{12,12}},{strait},100000},{{{10,12}},{},300000}};
+    trade->straits={{strait,{10,12},{},0}};
+    auto sea=std::make_shared<NativeSeaGeography>(*trade->seaGeography);trade->seaGeography=sea;
+    sea->definitions={{0,{10,12}}};
+    sea->provinces={{10,{{310,3000},{11,12}}},{11,{{311,3001},{10,12}}},{12,{{312,3002},{10,11}}}};
+    constexpr uint32_t a=0x800064,b=0x800190,s=0x8493e0,m=s+100,t=m+100;
+    constexpr uint64_t portA=67,portB=131,direct=194,detourA=258,detourB=322;
+    const auto keyA=NativePortSplineKeys(3000,1)[0],keyB=NativePortSplineKeys(3002,4)[0];
+    auto network=std::make_shared<NativeSplineNetwork>();trade->geometry=network;
+    network->width=8192;network->height=3616;
+    network->points={{a,{1,1}},{s,{2,1}},{m,{3,3}},{t,{4,1}},{b,{5,1}}};
+    network->strips={{portA,{a,s}},{portB,{b,t}},{direct,{s,t}},{detourA,{s,m}},{detourB,{m,t}}};
+    network->connections={{keyA,{portA}},{keyB,{portB}},{NativeSeaSplineKeys(3000,3002)[0],{direct}},
+        {NativeSeaSplineKeys(3000,3001)[0],{detourA}},{NativeSeaSplineKeys(3001,3002)[0],{detourB}}};
+    auto domestic=std::make_shared<NativeDomesticSources>();trade->domestic=domestic;
+    domestic->portTransfers={{1,100,{a,s},keyA,true},{2,200,{b,t},keyB,true}};
+    FreightFilter market;market.market=7;FreightEngine engine({});
+    auto quantity=[](const auto& frame,uint64_t strip){
+      for(const auto& segment:frame->nativeView->segments)if(segment.strip==strip)return segment.quantity;
+      return int64_t(0);
+    };
+    Check(engine.SetSnapshot(input),"peer-specific trade enters the production engine");
+    auto frame=engine.Build(market);
+    Check(frame->nativeFacts && frame->nativeFacts->shapes.size()==2 && frame->nativeView && frame->ribbons.size()==5 &&
+        frame->nativeView->marketQuantity==300004 && frame->nativeView->scopeDrawable==300004 &&
+        quantity(frame,portA)==300004 && quantity(frame,portB)==300004 && quantity(frame,direct)==100001 &&
+        quantity(frame,detourA)==200003 && quantity(frame,detourB)==200003,
+        "shared hub keeps separate country choices and merges only the two shared port strips");
+    auto iron=market;iron.hoverGood=2;auto hover=engine.Build(iron);
+    Check(hover->nativeFacts==frame->nativeFacts && hover->nativeView && hover->ribbons.size()==4 &&
+        quantity(hover,direct)==0 && quantity(hover,detourB)==200003 && hover->nativeView->marketQuantity==300004,
+        "goods hover isolates the importing country's detour without changing the denominator");
+    auto changed=std::make_shared<NativeWorldTradeSnapshot>(*trade);auto next=input;next.nativeTrade=changed;
+    std::reverse(changed->statePairs.begin(),changed->statePairs.end());
+    Check(NativeTradeEquivalent(*trade,*changed) && engine.SetSnapshot(next) && engine.Build(market)->nativeView==frame->nativeView,
+        "reordering peers reuses the original view");
+    changed=std::make_shared<NativeWorldTradeSnapshot>(*trade);next.nativeTrade=changed;
+    changed->statePairs[1].selectedPath=0;
+    Check(!NativeTradeEquivalent(*trade,*changed) && engine.SetSnapshot(next),"changing one peer invalidates same-revision choices");
+    auto switched=engine.Build(market);
+    Check(switched->nativeFacts && switched->nativeFacts!=frame->nativeFacts && switched->nativeFacts->shapes.size()==1 &&
+        switched->nativeView && switched->ribbons.size()==3 && quantity(switched,direct)==300004 && quantity(switched,detourA)==0,
+        "peers choosing the same path share one refreshed shape");
+    auto reject=[&](auto alter,const char* why){
+      auto bad=std::make_shared<NativeWorldTradeSnapshot>(*trade);alter(*bad);auto invalid=input;invalid.nativeTrade=bad;
+      Check(!BuildNativeTradeFacts(invalid),why);
+    };
+    reject([](auto& t){t.groupPairs=t.statePairs;},"retired grouped table cannot accompany detailed-only exports");
+    reject([](auto& t){t.statePairs[0].goods[0].valueFixed=-1;},"detailed-only records still validate positive amounts");
+    reject([](auto& t){t.statePairs[1].goods={{1,INT64_MAX}};},"detailed-only exports still check summed hub overflow");
+    reject([](auto& t){t.statePairs[1].goods={{3,1}};},"detailed-only exports reject goods outside the captured catalog");
+    reject([](auto& t){t.statePairs[1].selectedPath=2;},"peer index outside the shared alternatives rejected");
+    reject([](auto& t){t.groups[0].destinations[0].selected=0;},"group and peer choices cannot conflict");
+    changed=std::make_shared<NativeWorldTradeSnapshot>(*trade);next.nativeTrade=changed;
+    changed->statePairs[1].selectedPath.reset();Check(engine.SetSnapshot(next),"unselected peer accepted");
+    auto unknown=engine.Build(market);
+    Check(unknown->nativeView && unknown->nativeView->scopeQuantity==300004 && unknown->nativeView->scopeDrawable==100001 &&
+        quantity(unknown,direct)==100001 && quantity(unknown,detourA)==0,"unknown peer path retains quantity without borrowing a route");
+    auto invalid=std::make_shared<NativeWorldTradeSnapshot>(*changed);next.nativeTrade=invalid;
+    invalid->statePairs[1].selectedPath=UINT32_MAX;
+    Check(!BuildNativeTradeFacts(next) && engine.SetSnapshot(next) && !engine.Build(market)->error.empty(),
+        "an invalid peer index must not hit the cached unselected path");
+    Check(engine.SetSnapshot(input) && engine.Build(market)->error.empty(),"a valid peer snapshot recovers after rejection");
+    auto legacy=std::make_shared<NativeWorldTradeSnapshot>(*trade);next.nativeTrade=legacy;legacy->hasGroupedExports=true;
+    Check(!NativeTradeEquivalent(*trade,*legacy) && engine.SetSnapshot(next) && !engine.Build(market)->error.empty(),
+        "a changed grouped-export contract cannot reuse cached detailed-only facts");
+  }
+  {
     auto snapshot=Snapshot();
     FreightFilter filter;filter.market=7;
     NativeTradeView view;view.world=snapshot.world;view.revision=snapshot.revision;

@@ -9,7 +9,7 @@ struct Memory {
   void Zero(uint64_t at,size_t n){for(size_t i=0;i<n;++i)bytes[at+i]=0;}
   bool Read(uint64_t at,void* out,size_t n){
     for(size_t i=0;i<n;++i){auto p=bytes.find(at+i);if(p==bytes.end())return false;((uint8_t*)out)[i]=p->second;}
-    if(at==0x10000000+0x05c3ef90 && mutate)Put<uint64_t>(at,0);
+    if(at==0x10000000+ProfileValue(0x05c3ef90,0x05c70d70) && mutate)Put<uint64_t>(at,0);
     return true;
   }
 };
@@ -24,27 +24,27 @@ int main(){
       strip=0x100000000,nstrip=0x100000001;
   constexpr uint32_t first=0xab000001,second=0xcd000002;
   Memory good;
-  good.Put<uint64_t>(base+0x05c0dcb8,db);good.Put<uint64_t>(db+0x20,entries);good.Put<uint32_t>(db+0x2c,3);
+  good.Put<uint64_t>(base+ProfileValue(0x05c0dcb8,0x05c3fa90),db);good.Put<uint64_t>(db+0x20,entries);good.Put<uint32_t>(db+0x2c,3);
   good.Zero(entries,48);good.Put<uint64_t>(entries+24,s0);good.Put<uint64_t>(entries+40,s1);
   for(auto [object,id]:{std::pair{s0,first},std::pair{s1,second}}){
-    good.Put<uint64_t>(object,base+0x046e3868);good.Put<uint32_t>(object+8,id);
+    good.Put<uint64_t>(object,base+ProfileValue(0x046e3868,0x0470d468));good.Put<uint32_t>(object+8,id);
     good.Zero(object+0x80,0x30);good.Zero(object+0xd0,0x30);
   }
   good.Put<uint64_t>(s0+0xd8,0x340000);good.Put<uint32_t>(s0+0xe0,2);good.Put<uint32_t>(s0+0xe4,2);
   good.Put<uint64_t>(s0+0xf0,1);good.Put<int64_t>(0x340000,1234500);good.Put<int64_t>(0x340008,-100);
   // Empty but valid shipping database: no lanes.
-  good.Put<uint64_t>(base+0x05c79f50,0x350000);good.Put<uint64_t>(0x350000,base+0x0473f300);
+  good.Put<uint64_t>(base+ProfileValue(0x05c79f50,0x05cac018),0x350000);good.Put<uint64_t>(0x350000,base+ProfileValue(0x0473f300,0x04758b30));
   good.Put<uint64_t>(0x350020,0x351000);good.Put<uint32_t>(0x35002c,0);good.Put<uint32_t>(0x35003c,0);
-  good.Put<uint64_t>(base+0x05c3ef90,root);good.Put<uint64_t>(root,base+0x04689518);
-  good.Put<uint64_t>(root+0x608,machine);good.Put<uint64_t>(machine,base+0x04756690);
-  good.Put<uint64_t>(machine+0x120,world);good.Put<uint64_t>(world,base+0x046b7e30);
+  good.Put<uint64_t>(base+ProfileValue(0x05c3ef90,0x05c70d70),root);good.Put<uint64_t>(root,base+ProfileValue(0x04689518,0x046b16e8));
+  good.Put<uint64_t>(root+0x608,machine);good.Put<uint64_t>(machine,base+ProfileValue(0x04756690,0x0476fd80));
+  good.Put<uint64_t>(machine+0x120,world);good.Put<uint64_t>(world,base+ProfileValue(0x046b7e30,0x046e1030));
   good.Put<uint64_t>(machine+0xb0,provinceTable);good.Put<uint32_t>(machine+0xb8,3);good.Put<uint32_t>(machine+0xbc,3);
   good.Put<uint64_t>(provinceTable+8,p0);good.Put<uint64_t>(provinceTable+16,p1);
   good.Zero(p0,0x28);good.Zero(p1,0x28);
-  good.Put<uint64_t>(p0,base+0x046d4610);good.Put<uint32_t>(p0+0x18,first);
-  good.Put<uint64_t>(p1,base+0x046d4610);good.Put<uint32_t>(p1+0x18,second);
+  good.Put<uint64_t>(p0,base+ProfileValue(0x046d4610,0x046fd0d0));good.Put<uint32_t>(p0+0x18,first);
+  good.Put<uint64_t>(p1,base+ProfileValue(0x046d4610,0x046fd0d0));good.Put<uint32_t>(p1+0x18,second);
   // NTravelNetwork manager and its land/naval containers.
-  good.Put<uint64_t>(world+0x5028,base+0x046da8c0);
+  good.Put<uint64_t>(world+0x5028,base+ProfileValue(0x046da8c0,0x046ff330));
   good.Put<uint64_t>(world+0x5028+0x10,landNodes);good.Put<uint32_t>(world+0x5028+0x18,2);good.Put<uint32_t>(world+0x5028+0x1c,0);
   good.Put<uint64_t>(world+0x5028+0x28,crow);good.Put<uint32_t>(world+0x5028+0x30,1);good.Put<uint32_t>(world+0x5028+0x34,1);
   good.Put<uint64_t>(world+0x5028+0x58,ncrow);good.Put<uint32_t>(world+0x5028+0x60,1);good.Put<uint32_t>(world+0x5028+0x64,1);
@@ -81,6 +81,49 @@ int main(){
       copy->portTransfers[0].spline==nkey,"port access binds the linked land province and both current anchors");
   Check(copy && copy->landHubs==std::map<uint32_t,std::vector<uint32_t>>{{first,{100}}},
       "primary land hub uses the current node role bit and exact control");
+  {
+    constexpr uint64_t lane=0x500000,countryDb=0x510000,countries=0x511000,country=0x520000,
+        ports=0x530000,straitDb=0x540000,straits=0x541000,strait=0x550000,definition=0x560000;
+    constexpr uint32_t laneId=0xab000000,countryId=0x12000000,straitId=0x34000000;
+    auto sea=good;
+    sea.Put<uint32_t>(0x35002c,1);sea.Put<uint32_t>(0x35003c,1);sea.Zero(0x351000,16);
+    sea.Put(0x351004,laneId);sea.Put(0x351008,lane);sea.Zero(lane,0x68);
+    sea.Put(lane,base+ProfileValue(0x0469dee0,0x046c6038));sea.Put(lane+8,laneId);
+    sea.Put(lane+0x10,base+ProfileValue(0x04689f88,0x046b21b8));sea.Put(lane+0x18,countryId);
+    sea.Put(lane+0x48,first);sea.Put(lane+0x4c,second);
+    sea.Put(base+ProfileValue(0x05c0c460,0x05c3e220),countryDb);
+    sea.Put(countryDb+0x20,countries);sea.Put<uint32_t>(countryDb+0x2c,1);sea.Put(countries+8,country);
+    sea.Put(country,base+ProfileValue(0x046b8c80,0x046e1f80));sea.Put(country+0x18,countryId);
+    sea.Zero(country+0x3a0,0x18);sea.Put(country+0x3a0,ports);sea.Put(ports,laneId);
+    sea.Put<uint32_t>(country+0x3a8,1);sea.Put<uint32_t>(country+0x3ac,1);
+    auto local=run(sea);
+    Check(local && local->shipping.lanes.size()==1 && local->shipping.lanes[0].id==laneId,
+        "a domestic shipping lane must be present in the current country's port roster");
+    auto stale=sea;stale.Put<uint32_t>(ports,0);
+    Check(!run(stale),"matching slot with obsolete lane generation rejected");
+    sea.Put(base+ProfileValue(0x05c7a300,0x05cac3d0),straitDb);
+    sea.Put(straitDb,base+ProfileValue(0x0474f3f8,0x04768ae8));sea.Put(straitDb+0x20,straits);
+    sea.Put<uint32_t>(straitDb+0x2c,1);sea.Put(straits+8,strait);
+    sea.Put(strait,base+ProfileValue(0x046f4288,0x0471cea8));sea.Put(strait+8,straitId);
+    sea.Put(strait+0x120,definition);sea.Put(strait+0x128,std::array<uint8_t,4>{1,0,0,1});
+    sea.Put(definition,base+ProfileValue(0x047ac5e8,0x047d5408));sea.Put<uint32_t>(definition+0x10,5);
+    sea.Put(definition+0x44,std::array<uint16_t,2>{10,20});sea.Put<uint8_t>(definition+0x4b,1);
+    NativeWorldTradeSnapshot trade;
+    trade.straits.push_back({straitId,{10,20},{},5,{1,0,0,1},1});
+    int calls=0;
+    auto access=[&](bool stable){calls=0;return DecodeDomesticStraitAccess(
+        [&](auto a,auto p,auto n){return sea.Read(a,p,n);},base,*local,trade,[&]{return sea.current;},
+        [&](uint64_t s,uint64_t c)->std::optional<bool>{
+          Check(s==strait && c==country,"only the current strait and country reach the callback");
+          return ++calls==1 || stable;
+        });};
+    auto allowed=access(true);
+    Check(allowed && allowed->at(countryId)==std::vector<uint32_t>{straitId} && calls==2,
+        "passage check uses the same 1.15 strait layout as world trade");
+    Check(!access(false) && calls==2,"a changed passage decision rejects the copy");
+    sea.Put<uint8_t>(strait+0x128,0);
+    Check(!access(true) && !calls,"stale controls rejected before the passage callback");
+  }
   {
     auto direct=good;
     direct.Put<uint64_t>(cdef+0x20,UINT64_MAX);direct.Put<int64_t>(cdef+0x18,700000);

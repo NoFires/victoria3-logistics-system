@@ -1,4 +1,5 @@
 #pragma once
+#include "profile.h"
 #include "logistics_capacity.h"
 #include "native_state_capacity.h"
 #include <algorithm>
@@ -49,16 +50,19 @@ struct StateEconomyWriteEntry {
 
 inline int64_t LiveTransportOrderFixed(const GoodsMemoryReader& read, uint64_t state, uint32_t count,
                                        uint32_t good, const StateEconomyWriteEntry& order) {
-  if (!read || !state || state > UINT64_MAX - 0xA40 || good >= count ||
+  if (!read || !state || state > UINT64_MAX - (kStateOffLocalPrices + 0x30) || good >= count ||
       count > 128 || order.settledTransportFixed <= 0) return 0;
-  detail::GoodsValues sell, buy, buildingSell, prices;
+  // After native rebuild, +0x80 includes +0x170 plus modifier and other buy orders.
+  detail::GoodsValues sell, buy, totalBuy, buildingSell, prices;
   if (!detail::ReadGoodsCounterValues(read, state + 0xD0, count, sell) ||
       !detail::ReadGoodsCounterValues(read, state + 0x170, count, buy) ||
-      sell[good] <= buy[good] ||
+      !detail::ReadGoodsCounterValues(read, state + 0x80, count, totalBuy)) return 0;
+  const auto reserved = std::max(buy[good], totalBuy[good]);
+  if (sell[good] <= reserved ||
       !detail::ReadGoodsCounterValues(read, state + 0x1D0, count, buildingSell) ||
-      !detail::ReadGoodsCounterValues(read, state + 0xA10, count, prices)) return 0;
+      !detail::ReadGoodsCounterValues(read, state + kStateOffLocalPrices, count, prices)) return 0;
   const auto sales = detail::BuildingSalesFixed(buildingSell, prices, count);
-  return std::min(sell[good] - buy[good], LimitTransportOrderFixed(
+  return std::min(sell[good] - reserved, LimitTransportOrderFixed(
       order.settledTransportFixed, order.transitTransportFixed, sales, prices[good]));
 }
 
@@ -116,8 +120,7 @@ inline int64_t ApplyControlledPriceImpactFixed(
   return int64_t(std::clamp<__int128>(__int128(rawModifierSumFixed) + entry.priceDeltaFixed, lo, 100000));
 }
 
-// Validates that `stateMarketData` (`CState + 0x18`) belongs to a live `CState` in `expectedNativeWorld`
-// and that the session is single-player (`[root + 0x608] + 0x148 == 0`, verified at 0xda7987 in 1.15).
+// Validate the live CState, world and session before either controlled write.
 inline bool ValidateLiveStateMarketWriteTarget(
     const GoodsMemoryReader& read, uint64_t module, uint64_t expectedNativeWorld,
     uint64_t stateMarketData, uint32_t* outStateId) {
@@ -127,17 +130,23 @@ inline bool ValidateLiveStateMarketWriteTarget(
   };
   uint64_t root = 0, rootVt = 0, machine = 0, world = 0;
   uint32_t phase = 0;
-  uint8_t isMultiplayer = 1;
-  if (!field(module, 0x05C3EF90ull, root) || !field(root, 0, rootVt) || rootVt != module + 0x04689518ull ||
+  uint8_t machineFlag = 1;
+  if (!field(module, ProfileValue(0x05C3EF90, 0x05C70D70), root) || !field(root, 0, rootVt) ||
+      rootVt != module + ProfileValue(0x04689518, 0x046B16E8) ||
       !field(root, 0x588, phase) || phase != 4 ||
       !field(root, 0x608, machine) || !field(machine, 0x120, world) || world != expectedNativeWorld ||
-      !field(machine, 0x148, isMultiplayer) || isMultiplayer != 0) {
+      !field(machine, 0x148, machineFlag) || machineFlag != 0) {
     return false;
   }
+#if defined(FREIGHT_PROFILE_1153)
+  // GameIsMultiplayer (RVA 0x2038B70) tests the entire DWORD in 1.15.3.
+  uint32_t multiplayer = 1;
+  if (!field(module, 0x05C9D6D0, multiplayer) || multiplayer != 0) return false;
+#endif
   const uint64_t stateObj = stateMarketData - 0x18;
   uint64_t stateVt = 0;
   uint32_t stateId = UINT32_MAX;
-  if (!field(stateObj, 0, stateVt) || stateVt != module + 0x046E3868ull ||
+  if (!field(stateObj, 0, stateVt) || stateVt != module + kRvaStateVtable ||
       !field(stateObj, 8, stateId) || stateId == UINT32_MAX) {
     return false;
   }

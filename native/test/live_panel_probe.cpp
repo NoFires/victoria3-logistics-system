@@ -7,51 +7,37 @@
 // replays the exact production decode against the live process and prints the
 // raw field values so the gate can be corrected against evidence.
 //
-// It opens the process with PROCESS_VM_READ only: no writes, no getters, no
-// debugger attach, no pause. Nothing here ships in the DLL.
+// Usage: live_panel_probe --pid <decimal PID>. Link util.cpp for SHA-256.
+// VM read and identity query only. No enumeration of other processes.
 
 #include <windows.h>
-#include <tlhelp32.h>
+#include <psapi.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
+#include <iterator>
 #include <string>
 #include <vector>
 
 #include "market_panel.h"
 #include "state_panel.h"
+#include "util.h"
 
 namespace {
 
 HANDLE g_process = nullptr;
 
 bool ReadMemory(uint64_t address, void* out, size_t size) {
-  if (!g_process || !address || !size) return false;
+  if (!g_process || !address || !size || size > UINT64_MAX - address) return false;
   SIZE_T got = 0;
   if (!ReadProcessMemory(g_process, reinterpret_cast<LPCVOID>(address), out, size, &got)) return false;
   return got == size;
 }
 
-uint64_t FindModuleBase(DWORD pid, const wchar_t* name) {
-  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-  if (snap == INVALID_HANDLE_VALUE) return 0;
-  MODULEENTRY32W entry{};
-  entry.dwSize = sizeof(entry);
-  uint64_t base = 0;
-  if (Module32FirstW(snap, &entry)) {
-    do {
-      if (_wcsicmp(entry.szModule, name) == 0) {
-        base = reinterpret_cast<uint64_t>(entry.modBaseAddr);
-        break;
-      }
-    } while (Module32NextW(snap, &entry));
-  }
-  CloseHandle(snap);
-  return base;
-}
-
-// Same MSVC small-string layout the production headers accept.
+#ifndef FREIGHT_PROFILE_1153
+// Historical 1.15.1 exploratory diagnostics, only for callers supplying snapshot IDs.
 bool ReadMsvcString(uint64_t object, uint64_t offset, std::string& out) {
   unsigned char bytes[32] = {};
   if (!ReadMemory(object + offset, bytes, sizeof(bytes))) return false;
@@ -114,14 +100,10 @@ bool VtableMatches(uint64_t object, uint64_t module, uint32_t rva, const char* l
   return vtable == expected;
 }
 
-}  // namespace
-
-int wmain(int argc, wchar_t** argv) {
-  // Optional argv[2]: comma/space separated simulation market ids from the DLL log
-  // ("real economy market ids:"). Used to search the GUI market object for the link.
+void InspectLegacyMarkets(uint64_t module, const wchar_t* ids) {
   std::vector<uint32_t> snapshotMarkets;
-  if (argc > 2) {
-    const std::wstring raw(argv[2]);
+  if (ids) {
+    const std::wstring raw(ids);
     std::wstring current;
     for (wchar_t c : raw) {
       if (c == L',' || c == L' ' || c == L'\t') {
@@ -137,43 +119,6 @@ int wmain(int argc, wchar_t** argv) {
     std::sort(snapshotMarkets.begin(), snapshotMarkets.end());
     std::printf("snapshot market ids supplied: %zu\n", snapshotMarkets.size());
   }
-  DWORD pid = 0;
-  if (argc > 1) pid = static_cast<DWORD>(_wtoi(argv[1]));
-  if (!pid) {
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) {
-      std::printf("FAIL: cannot enumerate processes\n");
-      return 1;
-    }
-    PROCESSENTRY32W entry{};
-    entry.dwSize = sizeof(entry);
-    if (Process32FirstW(snap, &entry)) {
-      do {
-        if (_wcsicmp(entry.szExeFile, L"victoria3.exe") == 0) {
-          pid = entry.th32ProcessID;
-          break;
-        }
-      } while (Process32NextW(snap, &entry));
-    }
-    CloseHandle(snap);
-  }
-  if (!pid) {
-    std::printf("FAIL: victoria3.exe is not running\n");
-    return 1;
-  }
-
-  g_process = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid);
-  if (!g_process) {
-    std::printf("FAIL: OpenProcess(%lu) error %lu\n", pid, GetLastError());
-    return 1;
-  }
-  const uint64_t module = FindModuleBase(pid, L"victoria3.exe");
-  std::printf("pid=%lu module_base=0x%016llx\n", pid, static_cast<unsigned long long>(module));
-  if (!module) {
-    std::printf("FAIL: victoria3.exe module base not found\n");
-    return 1;
-  }
-
   // --- raw chain, values printed before any judgement -----------------------
   std::printf("\n[1] interface idler\n");
   uint64_t idler = 0;
@@ -185,7 +130,7 @@ int wmain(int argc, wchar_t** argv) {
   uint64_t machine = 0;
   ReadMemory(idler + 0x18, &machine, sizeof(machine));
   std::printf("\n[2] machine (idler+0x18) = 0x%016llx\n", static_cast<unsigned long long>(machine));
-  VtableMatches(machine, module, 0, "machine vtable(raw)");
+  ShowField<uint64_t>(machine, 0, "machine vtable(raw)");
 
   std::printf("\n[3] phase candidate around machine+0x588\n");
   for (uint64_t offset = 0x560; offset <= 0x5B0; offset += 4) {
@@ -201,8 +146,9 @@ int wmain(int argc, wchar_t** argv) {
 
   int32_t phase = 0;
   ReadMemory(machine + 0x588, &phase, sizeof(phase));
-  std::printf("\n[4] gfx/handler chain (walked regardless of the phase gate)\n");
-  uint64_t gfx = 0, handler = 0, bar = 0, panels = 0;
+  if (phase != 4) return;
+  std::printf("\n[4] gfx/handler chain\n");
+  uint64_t gfx = 0, handler = 0, panels = 0;
   int32_t panelCount = 0;
   ReadMemory(idler + 0x10, &gfx, sizeof(gfx));
   std::printf("  gfx (idler+0x10)       = 0x%016llx\n", static_cast<unsigned long long>(gfx));
@@ -211,15 +157,16 @@ int wmain(int argc, wchar_t** argv) {
   std::printf("  handler (gfx+0x20)     = 0x%016llx\n", static_cast<unsigned long long>(handler));
   VtableMatches(handler, module, v3::kRvaInterfaceHandlerVtable, "handler vtable");
   uint64_t barSelf = 0;
-  ReadMemory(handler + 0xd8, &barSelf, sizeof(barSelf));
-  std::printf("  bar self (handler+d8)  = 0x%016llx  expected 0x%016llx  %s\n",
+  ReadMemory(handler + 0xe8, &barSelf, sizeof(barSelf));
+  std::printf("  bar self (handler+e8)  = 0x%016llx  expected 0x%016llx  %s\n",
               static_cast<unsigned long long>(barSelf),
-              static_cast<unsigned long long>(handler + 0xd8),
-              barSelf == handler + 0xd8 ? "MATCH" : "MISMATCH");
-  ReadMemory(handler + 0xe0, &panels, sizeof(panels));
-  ReadMemory(handler + 0xec, &panelCount, sizeof(panelCount));
-  std::printf("  panels (handler+e0)    = 0x%016llx\n", static_cast<unsigned long long>(panels));
-  std::printf("  panel count (ec)       = %d   (production expects 56)\n", panelCount);
+              static_cast<unsigned long long>(handler + 0xe8),
+              barSelf == handler + 0xe8 ? "MATCH" : "MISMATCH");
+  ReadMemory(handler + 0xf0, &panels, sizeof(panels));
+  ReadMemory(handler + 0xfc, &panelCount, sizeof(panelCount));
+  std::printf("  panels (handler+f0)    = 0x%016llx\n", static_cast<unsigned long long>(panels));
+  std::printf("  panel count (fc)       = %d   (production expects 56)\n", panelCount);
+  if (barSelf != handler + 0xe8 || !panels || panelCount != 56) return;
 
   std::printf("\n[5] panel table: vtable identity + panel name per slot\n");
   for (int index = 0; index < panelCount && index < 64; ++index) {
@@ -229,15 +176,15 @@ int wmain(int argc, wchar_t** argv) {
     if (!panel || !ReadMemory(panel, &vtable, sizeof(vtable))) continue;
     uint32_t rva = 0;
     bool known = false;
-    if (vtable >= module && vtable - module <= 0x800000) {
+    if (vtable >= module && vtable - module <= UINT32_MAX) {
       rva = static_cast<uint32_t>(vtable - module);
-      known = rva == v3::kRvaMarketPanelVtable || rva == 0x04888F80;
+      known = rva == v3::kRvaMarketPanelVtable || rva == v3::kRvaStatePanelVtable;
     }
     if (!known && index != 9 && index != 14) continue;
     std::printf("  slot %2d panel=0x%016llx vtable_rva=0x%08X%s%s\n", index,
                 static_cast<unsigned long long>(panel), rva,
                 rva == v3::kRvaMarketPanelVtable ? "  [market_panel]" : "",
-                rva == 0x04888F80 ? "  [states_panel]" : "");
+                rva == v3::kRvaStatePanelVtable ? "  [states_panel]" : "");
     std::string name;
     if (ReadMsvcString(panel, 8, name)) std::printf("        name=\"%s\"\n", name.c_str());
     std::string tab;
@@ -696,10 +643,34 @@ int wmain(int argc, wchar_t** argv) {
     }
   }
 
-  // --- production decoders, unchanged --------------------------------------
-  const v3::GoodsMemoryReader reader = [](uint64_t address, void* out, size_t size) {
-    return ReadMemory(address, out, size);
-  };  const v3::NativeMarketPanelState market = v3::DecodeNativeMarketPanel(reader, module);
+}
+#endif
+
+int CheckPanels(DWORD pid, const wchar_t* ids) {
+  wchar_t image[32768]{};
+  DWORD length = std::size(image);
+  const auto name = QueryFullProcessImageNameW(g_process, 0, image, &length) ? std::wcsrchr(image, L'\\') : nullptr;
+  if (!name || _wcsicmp(name + 1, L"victoria3.exe")) {
+    std::printf("FAIL: PID %lu is not a confirmed victoria3.exe\n", pid);
+    return 1;
+  }
+  const auto sha = v3::Sha256File(image, nullptr);
+  if (sha != v3::kExpectedExeSha256) {
+    std::printf("FAIL: PID %lu EXE hash mismatch for %s\n", pid, v3::kGameVersion);
+    return 1;
+  }
+  HMODULE mainModule = nullptr;
+  DWORD needed = 0;
+  if (!K32EnumProcessModules(g_process, &mainModule, sizeof(mainModule), &needed) ||
+      needed < sizeof(mainModule) || !mainModule) {
+    std::printf("FAIL: PID %lu main module not found\n", pid);
+    return 1;
+  }
+  const auto module = reinterpret_cast<uint64_t>(mainModule);
+  std::printf("pid=%lu profile=%s sha256=%s module=0x%llx\n", pid, v3::kGameVersion, sha.c_str(),
+              static_cast<unsigned long long>(module));
+  const v3::GoodsMemoryReader reader = ReadMemory;
+  const auto market = v3::DecodeNativeMarketPanel(reader, module);
   std::printf("\n[6] DecodeNativeMarketPanel\n");
   std::printf("  available=%d ingame=%d marketOpen=%d market=%u tab=\"%s\" error=\"%s\" visible=%s\n",
               static_cast<int>(market.available), static_cast<int>(market.ingame),
@@ -713,7 +684,67 @@ int wmain(int argc, wchar_t** argv) {
               static_cast<int>(state.available), static_cast<int>(state.ingame),
               static_cast<int>(state.stateOpen), state.state, state.tab.c_str(), state.error.c_str());
 
-  std::printf("\nphase(machine+0x588)=%d\n", phase);
-  CloseHandle(g_process);
+  if (!market.available || !state.available || market.ingame != state.ingame ||
+      (market.marketOpen && state.stateOpen)) {
+    std::printf("FAIL: panel chain unavailable or changed between decoders\n");
+    return 1;
+  }
+  uint64_t idler = 0, machine = 0;
+  int32_t phase = -1;
+  if (!ReadMemory(module + v3::kRvaInterfaceIdlerGlobal, &idler, sizeof(idler)) || !idler ||
+      !ReadMemory(idler + 0x18, &machine, sizeof(machine)) || !machine ||
+      !ReadMemory(machine + 0x588, &phase, sizeof(phase)) || (phase == 4) != market.ingame) {
+    std::printf("FAIL: gameplay phase changed or unreadable\n");
+    return 1;
+  }
+  std::printf("phase=%d\n", phase);
+  if (!market.ingame) {
+    std::printf("NOT_READY: outside gameplay, no panel validation\n");
+    return 2;
+  }
+  if (market.marketOpen && market.tab == "ironroad_logistics" && !market.visibleGoods) {
+    std::printf("NOT_READY: native goods rows unavailable\n");
+    return 2;
+  }
+  if (market.visibleGoods) {
+    std::printf("visible goods IDs:");
+    for (auto id : *market.visibleGoods) std::printf(" %u", id);
+    std::printf("\n");
+  }
+#ifndef FREIGHT_PROFILE_1153
+  if (ids) InspectLegacyMarkets(module, ids);
+#endif
+  std::printf("PASS: in-game market and state panel identities, names, tabs and history\n");
   return 0;
+}
+}  // namespace
+
+int wmain(int argc, wchar_t** argv) {
+  const wchar_t* number = nullptr;
+  const wchar_t* ids = nullptr;
+  if (argc == 3 && std::wcscmp(argv[1], L"--pid") == 0) number = argv[2];
+#ifndef FREIGHT_PROFILE_1153
+  else if (argc == 2 || argc == 3) {
+    number = argv[1];
+    if (argc == 3) ids = argv[2];
+  }
+#endif
+  uint64_t pid = 0;
+  if (number) for (const wchar_t* p = number; *p; ++p) {
+    if (*p < L'0' || *p > L'9') { pid = 0; break; }
+    pid = pid * 10 + (*p - L'0');
+    if (pid > UINT32_MAX) break;
+  }
+  if (!pid || pid > UINT32_MAX) {
+    std::printf("Usage: live_panel_probe --pid <decimal PID>\n");
+    return 3;
+  }
+  g_process = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, DWORD(pid));
+  if (!g_process) {
+    std::printf("FAIL: OpenProcess(%lu) error %lu\n", DWORD(pid), GetLastError());
+    return 1;
+  }
+  const int result = CheckPanels(DWORD(pid), ids);
+  CloseHandle(g_process);
+  return result;
 }

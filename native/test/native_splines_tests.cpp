@@ -16,8 +16,8 @@ struct Fixture {
     Zero(at,0x28);Put(at+8,data);Put(at+0x10,count);Put(at+0x14,mask);
   }
   Fixture(){
-    Put(module+0x05c13e20,graphics);Put(graphics,module+0x048f2ac0);Put(graphics+0x2c0,database);
-    Put(module+0x05c0e5f8,templates);Put(templates,module+0x046fde78);Put(templates+0x240,pixels);
+    Put(module+v3::ProfileValue(0x05c13e20,0x05c45c00),graphics);Put(graphics,module+v3::ProfileValue(0x048f2ac0,0x0491d4c8));Put(graphics+0x2c0,database);
+    Put(module+v3::ProfileValue(0x05c0e5f8,0x05c403d8),templates);Put(templates,module+v3::ProfileValue(0x046fde78,0x04726c40));Put(templates+0x240,pixels);
     Put(pixels+0x50,uint32_t(300));Put(pixels+0x54,uint32_t(200));
     Map(database,points,4,7);Map(database+0x28,strips,2,1);Map(database+0x50,connections,1,1);
     Zero(points,8*0x1c);Zero(strips,2*0x30);Zero(connections,2*0x38);
@@ -72,6 +72,8 @@ int main(){
   test([](auto& m){m.template Put<uint64_t>(Fixture::graphics,1);},"wrong graphics type rejected");
   test([](auto& m){m.template Put<uint64_t>(Fixture::graphics+0x2c0,UINT64_MAX-8);},"database pointer overflow rejected");
   test([](auto& m){m.template Put<uint64_t>(Fixture::templates,1);},"wrong current map type rejected");
+  test([](auto& m){m.template Put<uint64_t>(Fixture::templates,Fixture::module+v3::ProfileValue(0x04726c40,0x046fde78));},
+      "current graphics cannot use a template map from another build");
   test([](auto& m){m.template Put<uint32_t>(Fixture::pixels+0x54,0);},"missing current map dimensions rejected");
   test([](auto& m){m.template Put<uint32_t>(Fixture::database+0x14,6);},"non power-of-two point buckets rejected");
   test([](auto& m){m.template Put<uint32_t>(Fixture::database+0x10,5);},"point active count mismatch rejected");
@@ -91,7 +93,7 @@ int main(){
     m.template Put<uint32_t>(Fixture::database+0x60,2);},"duplicate full native connection rejected");
   test([](auto& m){m.bytes.erase(Fixture::controls);},"unreadable native controls rejected");
   test([](auto& m){m.template Put<uint32_t>(Fixture::database+0x60,0);},"unloaded native connection geometry unavailable");
-  for(auto address:{Fixture::module+0x05c13e20,Fixture::graphics+0x2c0,Fixture::templates+0x240,Fixture::pixels+0x54,
+  for(auto address:{Fixture::module+v3::ProfileValue(0x05c13e20,0x05c45c00),Fixture::graphics+0x2c0,Fixture::templates+0x240,Fixture::pixels+0x54,
       Fixture::database,Fixture::points,Fixture::strips,Fixture::connections,Fixture::controls,Fixture::segments})
     test([&](auto& m){m.mutate=address;},"mutation in any input rejects the combined native geometry copy");
   f.bytes=original;f.mutate=0;f.reads=0;int checks=0;

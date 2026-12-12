@@ -37,6 +37,7 @@ struct Scope {
   std::shared_ptr<const NativeLogisticsSortValues> values;
 };
 thread_local const Scope* active=nullptr;
+constexpr auto kMarketSortOffset=ProfileValue(0x198,0x1c0);
 bool Read(uintptr_t address,void* value,size_t size){
   SIZE_T copied=0;
   return address>=0x10000 && size<=UINTPTR_MAX-address &&
@@ -58,10 +59,10 @@ bool CustomKey(const SsoKey* source){
 }
 bool Owner(uintptr_t sorter,Scope& scope){
   uintptr_t type=0;const auto base=reinterpret_cast<uintptr_t>(module);
-  if(sorter>=0x198 && Read(sorter-0x198,type) && type==base+kRvaGuiMarketVtable){
-    scope.kind=FreightViewKind::Market;return Read(sorter-0x198+0x10,scope.id) && scope.id!=UINT32_MAX;
+  if(sorter>=kMarketSortOffset && Read(sorter-kMarketSortOffset,type) && type==base+kRvaGuiMarketVtable){
+    scope.kind=FreightViewKind::Market;return Read(sorter-kMarketSortOffset+0x10,scope.id) && scope.id!=UINT32_MAX;
   }
-  if(sorter>=0xd8 && Read(sorter-0xd8,type) && type==base+0x04888f80){
+  if(sorter>=0xd8 && Read(sorter-0xd8,type) && type==base+kRvaStatePanelVtable){
     scope.kind=FreightViewKind::State;return Read(sorter-0xd8+0x70,scope.id) && scope.id!=UINT32_MAX;
   }
   return false;
@@ -102,7 +103,7 @@ uintptr_t CurrentSorter(const NativeLogisticsSortValues& values){
       if(!Read(entries+i*8,object) || !Read(object,type) || type!=base+kRvaGuiMarketVtable || !Read(object+0x10,id))return 0;
       if(id==values.market){if(match)return 0;match=object;}
     }
-    return match?match+0x198:0;
+    return match?match+kMarketSortOffset:0;
   }
   const auto panel=DecodeNativeStatePanel(reader,base);
   if(!panel.available || !panel.stateOpen || panel.state!=values.state || panel.tab!="local_goods")return 0;
@@ -126,7 +127,7 @@ bool Alias(void* sorter,const SsoKey* key){
   const SsoKey balance("balance");
   auto* value=static_cast<uint8_t*>(findSort(registry,&balance));uintptr_t object=0,table=0,copy=0;
   if(!value || !Read(reinterpret_cast<uintptr_t>(value)+0x38,object) || !Read(object,table) ||
-      table!=reinterpret_cast<uintptr_t>(module)+0x047ddc60 || !Read(table,copy))return false;
+      table!=reinterpret_cast<uintptr_t>(module)+ProfileValue(0x047ddc60,0x04806e78) || !Read(table,copy))return false;
   // Native std::function cloning/registration owns every allocator and release.
   struct Function {
     alignas(8) std::array<uintptr_t,8> data{};
@@ -192,16 +193,17 @@ bool InstallNativeLogisticsSort(uint8_t* base,std::string* error){
   if(!base || !Game::Instance().Ready() || Game::Instance().Base()!=base)return fail("native sort profile unavailable");
   struct Entry {uint32_t rva;unsigned char bytes[12];};
   static constexpr Entry entries[]={
-      {0x019eb5f0,{0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x48,0x89}},
-      {0x019eb880,{0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x57,0x48}},
-      {0x019eef50,{0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x4c,0x89}},
-      {0x019f9110,{0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x57,0x41}},
-      {0x02026020,{0x48,0x89,0x5c,0x24,0x20,0x56,0x57,0x41,0x56,0x48,0x83,0xec}},
-      {0x02024ca0,{0x48,0x89,0x5c,0x24,0x18,0x48,0x89,0x6c,0x24,0x20,0x56,0x57}}};
+      {ProfileValue(0x019eb5f0,0x01a03f30),{0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x48,0x89}},
+      {ProfileValue(0x019eb880,0x01a041c0),{0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x57,0x48}},
+      {ProfileValue(0x019eef50,0x01a07890),{0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x4c,0x89}},
+      {ProfileValue(0x019f9110,0x01a11a50),{0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x57,0x41}},
+      {ProfileValue(0x02026020,0x0203fc50),{0x48,0x89,0x5c,0x24,0x20,0x56,0x57,0x41,0x56,0x48,0x83,0xec}},
+      {ProfileValue(0x02024ca0,0x0203e8d0),{0x48,0x89,0x5c,0x24,0x18,0x48,0x89,0x6c,0x24,0x20,0x56,0x57}}};
   for(const auto& entry:entries)if(std::memcmp(base+entry.rva,entry.bytes,sizeof(entry.bytes)))return fail("native sort entry signature mismatch");
-  module=base;findSort=reinterpret_cast<Find>(base+0x019f9110);registerSort=reinterpret_cast<Register>(base+0x019eef50);
-  refreshSort=reinterpret_cast<Refresh>(base+0x019eb880);
-  void* targets[]={base+0x019eb5f0,base+0x02026020,base+0x02024ca0};
+  const auto& [selector,refresh,registration,lookup,marketQuantity,stateQuantity]=entries;
+  module=base;findSort=reinterpret_cast<Find>(base+lookup.rva);registerSort=reinterpret_cast<Register>(base+registration.rva);
+  refreshSort=reinterpret_cast<Refresh>(base+refresh.rva);
+  void* targets[]={base+selector.rva,base+marketQuantity.rva,base+stateQuantity.rva};
   void* thunks[]={reinterpret_cast<void*>(&SortThunk),reinterpret_cast<void*>(&MarketQuantity),reinterpret_cast<void*>(&StateQuantity)};
   void** originals[]={reinterpret_cast<void**>(&originalSort),reinterpret_cast<void**>(&originalMarketQuantity),reinterpret_cast<void**>(&originalStateQuantity)};
   size_t created=0;

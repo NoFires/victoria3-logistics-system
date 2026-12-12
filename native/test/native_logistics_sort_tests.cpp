@@ -94,7 +94,15 @@ int main(){
   alignas(8) std::array<uint8_t,0x230> market{};
   auto put=[&](size_t offset,const auto& value){std::memcpy(market.data()+offset,&value,sizeof(value));};
   put(0,uintptr_t(module)+kRvaGuiMarketVtable);put(0x10,uint32_t(0));
-  auto* currentSorter=market.data()+0x198;put(0x198,uintptr_t(&vector));
+  constexpr auto marketOffset=ProfileValue(0x198,0x1c0);
+  auto* currentSorter=market.data()+marketOffset;put(marketOffset,uintptr_t(&vector));
+  Scope owner{};
+  Check(!Owner(uintptr_t(market.data())+ProfileValue(0x1c0,0x198),owner),"reject another build's market sort offset");
+  alignas(8) std::array<uint8_t,0x230> state{};
+  const auto stateType=uintptr_t(module)+ProfileValue(0x04888f80,0x048b30f8);
+  std::memcpy(state.data(),&stateType,sizeof(stateType));
+  Check(Owner(uintptr_t(state.data())+0xd8,owner) && owner.kind==FreightViewKind::State && owner.id==0,
+      "state sorter uses the current build's panel identity");
   std::memcpy(currentSorter+8,&work,sizeof(work));
   static unsigned refreshes=0;refreshSort=+[](void*){++refreshes;};
   Check(RefreshCurrentSorter(uintptr_t(currentSorter),current.values) && refreshes==1,

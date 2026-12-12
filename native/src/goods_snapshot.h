@@ -22,8 +22,8 @@ inline GoodsCatalog DecodeThreadGoodsCatalog(const GoodsMemoryReader& reader,
   auto context=[&](Context& c){
     uint32_t initialized=0; uint8_t active=0;
     if(!read(tlsArray,&c.storage,8) || !c.storage || c.storage>UINT64_MAX-0x86d0 ||
-       !read(c.storage+0x8680,&initialized,4) || !(initialized&1) ||
-       !read(c.storage+0x86c8,&c.token,8))return false;
+       !read(c.storage+v3::ProfileValue(0x8680,0x86b0),&initialized,4) || !(initialized&1) ||
+       !read(c.storage+v3::ProfileValue(0x86c8,0x86f8),&c.token,8))return false;
     const uint32_t index=uint32_t(c.token);
     if(index>=16)return false;
     uint64_t slot=moduleBase+kRvaGoodsDatabaseSlots+16*index;

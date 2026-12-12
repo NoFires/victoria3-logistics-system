@@ -5,19 +5,17 @@ this verifies ABI/ownership and native ordering, not a live GUI access window.
 """
 import argparse
 import ctypes as c
-import hashlib
+from native_profile import verified_profile
 from pathlib import Path
-import re
 import struct
 from ironpe import PE
 
 
-def run(exe):
-    root = Path(__file__).resolve().parents[1]
-    expected = re.search(r'kExpectedExeSha256\s*=\s*"([0-9a-f]{64})"',
-                         (root / 'native/src/offsets.h').read_text('utf-8')).group(1)
-    assert hashlib.sha256(exe.read_bytes()).hexdigest() == expected, 'unsupported native sort executable'
+def run(exe, version='1.15.1'):
     pe = PE(exe)
+    verified_profile(pe.data, version)
+    def entry(old, new):
+        return new if version == '1.15.3' else old
     kernel = c.WinDLL('kernel32', use_last_error=True)
     kernel.VirtualAlloc.argtypes = [c.c_void_p, c.c_size_t, c.c_uint32, c.c_uint32]
     kernel.VirtualAlloc.restype = c.c_void_p
@@ -77,8 +75,8 @@ def run(exe):
 
     clone_type = c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p)
     destroy_type = c.WINFUNCTYPE(None, c.c_void_p, c.c_ubyte)
-    clone = clone_type(base + 0x1a23250)
-    destroy = destroy_type(base + 0x9f2680)
+    clone = clone_type(base + entry(0x1a23250, 0x1a3bb90))
+    destroy = destroy_type(base + entry(0x9f2680, 0x9fc530))
 
     def insert(table, result, hashed, key, unused, function):
         if table != 0x12345050 or hashed != 0x13579:
@@ -107,40 +105,40 @@ def run(exe):
         refresh_events.append(('notify', sorter))
 
     try:
-        for rva in [0x19eb880, 0x19eef50, 0x1a23250, 0x1a23190, 0x9f2680, 0x1a1c210, 0x234db70]:
+        for rva in [entry(0x19eb880, 0x1a041c0), entry(0x19eef50, 0x1a07890), entry(0x1a23250, 0x1a3bb90), entry(0x1a23190, 0x1a3bad0), entry(0x9f2680, 0x9fc530), entry(0x1a1c210, 0x1a34b50), entry(0x234db70, 0x236f190)]:
             native(rva)
-        for rva, size in [(0x21063b0, 14), (0x2106390, 26), (0x27014e0, 14),
-                          (0x7be460, 32), (0x1a26bf0, 10), (0x1a26c20, 10)]:
+        for rva, size in [(entry(0x21063b0, 0x2120610), 14), (entry(0x2106390, 0x21205f0), 26), (entry(0x27014e0, 0x2724a30), 14),
+                          (entry(0x7be460, 0x7c2460), 32), (entry(0x1a26bf0, 0x1a3f530), 10), (entry(0x1a26c20, 0x1a3f560), 10)]:
             native(rva, size)
-        for table in [0x47ddc60, 0x4829e00, 0x4888f00, 0x47dab00, 0x47dbd20]:
+        for table in [entry(0x47ddc60, 0x4806e78), entry(0x4829e00, 0x4853188), entry(0x4888f00, 0x48b3020), entry(0x47dab00, 0x4803cd8), entry(0x47dbd20, 0x4804e10)]:
             commit(table, 40)
             for index in range(5):
                 put(base + table + index * 8, 'Q', base + pe.u64(table + index * 8) - pe.base)
-        stub(0x43d95c0, c.WINFUNCTYPE(c.c_void_p, c.c_size_t), allocate)
-        stub(0x43d94b0, c.WINFUNCTYPE(None, c.c_void_p), release)
-        stub(0x3e806f0, c.WINFUNCTYPE(c.c_uint32, c.c_void_p, c.c_void_p, c.c_uint32),
+        stub(entry(0x43d95c0, 0x4400340), c.WINFUNCTYPE(c.c_void_p, c.c_size_t), allocate)
+        stub(entry(0x43d94b0, 0x4400230), c.WINFUNCTYPE(None, c.c_void_p), release)
+        stub(entry(0x3e806f0, 0x3ea7470), c.WINFUNCTYPE(c.c_uint32, c.c_void_p, c.c_void_p, c.c_uint32),
              lambda unused, text, size: 0x13579)
-        stub(0x1a25a70, c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p, c.c_uint32,
+        stub(entry(0x1a25a70, 0x1a3e3b0), c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p, c.c_uint32,
                                      c.c_void_p, c.c_void_p, c.c_void_p), insert)
-        for rva in [0x2026020, 0x2024ca0]:
+        for rva in [entry(0x2026020, 0x203fc50), entry(0x2024ca0, 0x203e8d0)]:
             stub(rva, c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p), numeric)
-        stub(0x1a190e0, c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p),
+        stub(entry(0x1a190e0, 0x1a31a20), c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p),
              lambda table, key: c.addressof(direction))
-        stub(0x1a253e0, c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p, c.c_uint32,
+        stub(entry(0x1a253e0, 0x1a3dd20), c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p, c.c_uint32,
                                      c.c_void_p, c.c_void_p, c.c_void_p), refresh_direction)
-        stub(0x19eb5f0, c.WINFUNCTYPE(None, c.c_void_p, c.c_void_p), refresh_select)
-        stub(0x19f91f0, c.WINFUNCTYPE(None, c.c_void_p), refresh_notify)
+        stub(entry(0x19eb5f0, 0x1a03f30), c.WINFUNCTYPE(None, c.c_void_p, c.c_void_p), refresh_select)
+        stub(entry(0x19f91f0, 0x1a11b30), c.WINFUNCTYPE(None, c.c_void_p), refresh_notify)
         for page in pages:
             previous = c.c_uint32()
             assert kernel.VirtualProtect(base + page, 0x1000, 0x20, c.byref(previous))
         assert kernel.FlushInstructionCache(kernel.GetCurrentProcess(), base, 0x4900000)
-        register = c.WINFUNCTYPE(None, c.c_void_p, c.c_void_p, c.c_void_p)(base + 0x19eef50)
-        sort = c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p, c.c_void_p)(base + 0x1a1c210)
+        register = c.WINFUNCTYPE(None, c.c_void_p, c.c_void_p, c.c_void_p)(base + entry(0x19eef50, 0x1a07890))
+        sort = c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p, c.c_void_p)(base + entry(0x1a1c210, 0x1a34b50))
         cases = 0
-        for getter_table in [0x4829e00, 0x4888f00]:
+        for getter_table in [entry(0x4829e00, 0x4853188), entry(0x4888f00, 0x48b3020)]:
             source = c.create_string_buffer(80)
             owner = c.addressof(source)
-            put(owner, 'Q', base + 0x47ddc60)
+            put(owner, 'Q', base + entry(0x47ddc60, 0x4806e78))
             put(owner + 8, 'Q', base + getter_table)
             put(owner + 64, 'Q', owner + 8)
             put(owner + 72, 'I', 1)
@@ -181,7 +179,7 @@ def run(exe):
                 destroy(retained, 1)
                 assert retained in freed
                 del registry[key]
-        refresh = c.WINFUNCTYPE(None, c.c_void_p)(base + 0x19eb880)
+        refresh = c.WINFUNCTYPE(None, c.c_void_p)(base + entry(0x19eb880, 0x1a041c0))
         for heap in [False, True]:
             sorter = c.create_string_buffer(80)
             address = c.addressof(sorter)
@@ -211,4 +209,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--exe', type=Path, default=Path(
         r'C:\Program Files (x86)\Steam\steamapps\common\Victoria 3\binaries\victoria3.exe'))
-    run(parser.parse_args().exe)
+    parser.add_argument('--profile', choices=('1.15.1', '1.15.3'), default='1.15.3')
+    args = parser.parse_args()
+    run(args.exe, args.profile)

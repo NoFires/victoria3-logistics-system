@@ -1,4 +1,5 @@
 #include "native_shipping.h"
+#include "profile.h"
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -16,13 +17,13 @@ struct Memory {
 };
 int main(){
   constexpr uint64_t base=0x10000000,db=0x10000,entries=0x20000,lane=0x40000,ranges=0x50000;
-  Memory good;good.Put<uint64_t>(base+0x05c79f50,db);good.Zero(db,0x40);
-  good.Put<uint64_t>(db,base+0x0473f300);good.Put<uint64_t>(db+0x20,entries);
+  Memory good;good.Put<uint64_t>(base+v3::ProfileValue(0x05c79f50,0x05cac018),db);good.Zero(db,0x40);
+  good.Put<uint64_t>(db,base+v3::ProfileValue(0x0473f300,0x04758b30));good.Put<uint64_t>(db+0x20,entries);
   good.Put<uint32_t>(db+0x2c,2050);good.Put<uint32_t>(db+0x3c,1);good.Zero(entries,2050*16);
   good.Put<uint64_t>(entries+2049*16+8,lane);good.Zero(lane,0x68);
   good.Put<uint32_t>(entries+2049*16+4,0xab000000);
-  good.Put<uint64_t>(lane,base+0x0469dee0);good.Put<uint32_t>(lane+8,0xab000801);
-  good.Put<uint64_t>(lane+0x10,base+0x04689f88);good.Put<uint32_t>(lane+0x18,0);
+  good.Put<uint64_t>(lane,base+v3::ProfileValue(0x0469dee0,0x046c6038));good.Put<uint32_t>(lane+8,0xab000801);
+  good.Put<uint64_t>(lane+0x10,base+v3::ProfileValue(0x04689f88,0x046b21b8));good.Put<uint32_t>(lane+0x18,0);
   good.Put<uint32_t>(lane+0x1c,1);good.Put<uint16_t>(lane+0x20,0x61);
   good.Put<uint32_t>(lane+0x28,0xcd000000);good.Put<uint64_t>(lane+0x30,ranges);
   good.Put<uint32_t>(lane+0x38,2);good.Put<uint32_t>(lane+0x3c,2);
@@ -52,6 +53,8 @@ int main(){
       "shipping generation uses the original exact epoch word");
   test([&](auto& m){m.template Put<uint32_t>(lane+8,UINT32_MAX);},"invalid native handle rejected");
   test([&](auto& m){m.template Put<uint64_t>(lane,base+0x0442c328);},"null object primary type rejected");
+  test([&](auto& m){m.template Put<uint64_t>(lane,base+v3::ProfileValue(0x046c6038,0x0469dee0));},
+      "lane from another build rejected even with current secondary type");
   test([&](auto& m){m.template Put<uint64_t>(lane+0x10,base);},"secondary type must match exact class");
   test([&](auto& m){m.template Put<uint32_t>(lane+0x1c,2);},"uninitialized lane kind rejected");
   test([&](auto& m){m.template Put<uint16_t>(lane+0x20,0x65);},"legacy treaty reference type rejected");
@@ -69,7 +72,7 @@ int main(){
   test([&](auto& m){m.template Put<std::array<uint16_t,2>>(ranges+4,{5,0});},"unordered ranges rejected");
   test([&](auto& m){m.template Put<uint64_t>(lane+0x30,UINT64_MAX-2);},"range address overflow rejected");
   test([&](auto& m){m.bytes.erase(ranges);},"unreadable range rejected");
-  for(auto address:{base+0x05c79f50,db,entries,entries+2049*16+4,lane,ranges})
+  for(auto address:{base+v3::ProfileValue(0x05c79f50,0x05cac018),db,entries,entries+2049*16+4,lane,ranges})
     test([&](auto& m){m.mutate=address;},"any observed input mutation rejected");
   test([&](auto& m){m.current=false;},"retired request rejected");
   auto port=good;port.Put<uint32_t>(lane+0x1c,0);port.Put<uint16_t>(lane+0x20,0);

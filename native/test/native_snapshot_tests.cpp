@@ -107,7 +107,7 @@ int main(){
         "a later real destruction after address reuse retires the later object lifetime too");
   }
   std::string why;unsigned reads=0;
-  const auto forbidden=[](uint64_t,uint32_t,uint32_t){Check(false,"retired or unleased source cannot invoke native selector");return uint64_t(0);};
+  const auto forbidden=[](uint64_t,uint32_t,uint32_t,uint64_t){Check(false,"retired or unleased source cannot invoke native selector");return uint64_t(0);};
   const auto forbiddenAccess=[](uint64_t,uint64_t)->std::optional<bool>{Check(false,"retired or unleased source cannot invoke strait access");return {};};
   {
     auto batch=std::make_shared<NativeLaneAccessBatch>();batch->scope={1,2,7};
@@ -185,11 +185,11 @@ int main(){
     GoodsMemoryReader memory=[&](uint64_t at,void* out,size_t n){
       for(size_t i=0;i<n;++i){auto f=bytes.find(at+i);if(f==bytes.end())return false;((uint8_t*)out)[i]=f->second;}return true;
     };
-    put(tlsArray,tls);put(tls+0x5b60,uint8_t(1));put(tls+0x53c,uint32_t(1));
-    put(module+0x054368a8,uint32_t(2));put(module+0x05436898,uint32_t(0));
-    put(module+0x05c3ef38,idler);put(idler,module+0x046839a8);put(idler+0x20,uint8_t(1));
-    put(module+0x05c3ef90,root);put(root,module+0x04689518);put(root+0x588,uint32_t(4));put(root+0x608,machine);
-    put(machine+8,uint32_t(59883360));put(machine+0x120,world);put(module+0x05c0dcb8,db);
+    put(tlsArray,tls);put(tls+v3::ProfileValue(0x5b60,0x5b70),uint8_t(1));put(tls+0x53c,uint32_t(1));
+    put(module+v3::ProfileValue(0x054368a8,0x054658c8),uint32_t(2));put(module+v3::ProfileValue(0x05436898,0x054658b8),uint32_t(0));
+    put(module+v3::ProfileValue(0x05c3ef38,0x05c70d28),idler);put(idler,module+v3::ProfileValue(0x046839a8,0x046abb70));put(idler+0x20,uint8_t(1));
+    put(module+v3::ProfileValue(0x05c3ef90,0x05c70d70),root);put(root,module+v3::ProfileValue(0x04689518,0x046b16e8));put(root+0x588,uint32_t(4));put(root+0x608,machine);
+    put(machine+8,uint32_t(59883360));put(machine+0x120,world);put(module+v3::ProfileValue(0x05c0dcb8,0x05c3fa90),db);
     // A formal native request needs no embedded map/rail graph. Even its access
     // rejection must be reached without those former prerequisites.
     auto valid=bytes;auto request=*a;
@@ -198,11 +198,11 @@ int main(){
           why=="outside completed command scope","selector cannot run outside the verified completed-command access scope");
     };
     rejected(kRvaCommandScopeReturn+1);
-    for(auto [at,value]:{std::pair{tls+0x53c,uint32_t(0)},std::pair{module+0x054368a8,uint32_t(1)},
-                       std::pair{module+0x05436898,uint32_t(1)},std::pair{root+0x588,uint32_t(3)}}){
+    for(auto [at,value]:{std::pair{tls+0x53c,uint32_t(0)},std::pair{module+v3::ProfileValue(0x054368a8,0x054658c8),uint32_t(1)},
+                       std::pair{module+v3::ProfileValue(0x05436898,0x054658b8),uint32_t(1)},std::pair{root+0x588,uint32_t(3)}}){
       put(at,value);rejected(kRvaCommandScopeReturn);bytes=valid;
     }
-    put(tls+0x5b60,uint8_t(0));rejected(kRvaCommandScopeReturn);bytes=valid;
+    put(tls+v3::ProfileValue(0x5b60,0x5b70),uint8_t(0));rejected(kRvaCommandScopeReturn);bytes=valid;
   }
   std::puts("PASS: completed command gate, owned snapshot mailbox and stale/world rejection");
 }

@@ -1,25 +1,32 @@
 """Exact 1.15 native hub getter in a synthetic process-local world.
 
-No executable loading, game process, attach or game memory writes. DA2500,
-D9F9C0 and both typed lookups execute original bytes; only distance scoring is
+No executable loading, game process, attach or game memory writes. The getter,
+fallback and both typed lookups execute original bytes; only distance scoring is
 an explicit fixture service. This does not prove the actual game's lease or
 its distance/basin/cold scoring.
 """
 import argparse
 import ctypes as c
-import hashlib
+from native_profile import verified_profile
 from pathlib import Path
 import re
 import struct
 
 
-def run(exe):
+def run(exe, version='1.15.1'):
     data = exe.read_bytes()
-    profile = (Path(__file__).resolve().parents[1] / 'native/src/offsets.h').read_text('utf-8')
-    expected = re.search(r'kExpectedExeSha256\s*=\s*"([0-9a-f]{64})"', profile).group(1)
-    assert hashlib.sha256(data).hexdigest() == expected, 'unsupported executable; no native bytes executed'
+    expected, profile = verified_profile(data, version)
+    updated = version == '1.15.3'
+    yes, no = (0x683330, 0x67bfd0) if updated else (0x67f1f0, 0x677e90)
+    fallback, area_lookup, state_lookup, distance = (
+        (0xdba2c0, 0xd2f040, 0x735760, 0x10408c0) if updated else
+        (0xdab4c0, 0xd22500, 0x731560, 0x102e880))
+    area_slot, state_slot, null_area_slot, null_state_slot = (
+        (0x5cadda8, 0x5c3fa90, 0x5c3f1b8, 0x5ca9008) if updated else
+        (0x5c7bf40, 0x5c0dcb8, 0x5c0d410, 0x5c771d0))
+    area_field, nearest_field, selected_field = (0xb50, 0xb54, 0xf20) if updated else (0xb78, 0xb7c, 0xf48)
     getter = int(re.search(r'kRvaWorldMarketHub\s*=\s*(0x[0-9a-fA-F]+)', profile).group(1), 16)
-    assert getter == 0xdae000
+    assert getter == (0xdbce00 if updated else 0xdae000)
     pe = struct.unpack_from('<I', data, 0x3c)[0]
     machine, sections = struct.unpack_from('<HH', data, pe + 4)
     assert machine == 0x8664
@@ -33,8 +40,8 @@ def run(exe):
         raise AssertionError('native code outside file sections')
 
     assert code(getter, 8) == bytes.fromhex('48895c241048896c')
-    assert code(0x67f1f0, 3) == bytes.fromhex('b001c3')
-    assert code(0x677e90, 3) == bytes.fromhex('32c0c3')
+    assert code(yes, 3) == bytes.fromhex('b001c3')
+    assert code(no, 3) == bytes.fromhex('32c0c3')
     kernel = c.WinDLL('kernel32', use_last_error=True)
     kernel.VirtualAlloc.argtypes = [c.c_void_p, c.c_size_t, c.c_uint32, c.c_uint32]
     kernel.VirtualAlloc.restype = c.c_void_p
@@ -57,8 +64,8 @@ def run(exe):
         commit(rva, len(raw))
         c.memmove(base + rva, raw, len(raw))
 
-    functions = [(getter, 0xd0), (0xdab4c0, 0xa9), (0xd22500, 0xb2),
-                 (0x731560, 0xb2), (0x67f1f0, 3), (0x677e90, 3)]
+    functions = [(getter, 0xd0), (fallback, 0xa9), (area_lookup, 0xb2),
+                 (state_lookup, 0xb2), (yes, 3), (no, 3)]
     code_pages = set()
     try:
         for rva, size in functions:
@@ -73,24 +80,24 @@ def run(exe):
         null_area, null_state, hubs = fixture + 0x700, fixture + 0x800, fixture + 0x900
         objects = {0: fixture + 0x1000, 0xab000002: fixture + 0x3000, 0x7f000003: fixture + 0x5000}
         source = objects[0]
-        put(0x5c7bf40, '<Q', base + area_db)
-        put(0x5c0dcb8, '<Q', base + state_db)
-        put(0x5c0d410, '<Q', base + null_area)
-        put(0x5c771d0, '<Q', base + null_state)
+        put(area_slot, '<Q', base + area_db)
+        put(state_slot, '<Q', base + state_db)
+        put(null_area_slot, '<Q', base + null_area)
+        put(null_state_slot, '<Q', base + null_state)
         put(area_db + 0x20, '<Q', base + area_entries)
         put(area_db + 0x2c, '<I', 1)
         put(area_entries + 4, '<IQ', 0, base + area)
         put(state_db + 0x20, '<Q', base + state_entries)
         put(state_db + 0x2c, '<I', 4)
-        put(true_vt + 8, '<Q', base + 0x67f1f0)
-        put(false_vt + 8, '<Q', base + 0x677e90)
+        put(true_vt + 8, '<Q', base + yes)
+        put(false_vt + 8, '<Q', base + no)
         put(null_state, '<Q', base + false_vt)
         put(null_state + 8, '<I', 0xffffffff)
         for identity, obj in objects.items():
             put(state_entries + (identity & 0xffffff) * 16 + 4, '<IQ', identity & 0xff000000, base + obj)
             put(obj, '<Q', base + true_vt)
             put(obj + 8, '<I', identity)
-            put(obj + 0xb78, '<I', 0)
+            put(obj + area_field, '<I', 0)
         put(area + 0x60, '<QII', base + hubs, 16, 0)
         metric_calls, costs = [], {}
         Metric = c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p, c.c_void_p)
@@ -103,9 +110,9 @@ def run(exe):
             return out
 
         stub = b'\x48\xb8' + struct.pack('<Q', c.cast(metric, c.c_void_p).value) + b'\xff\xe0'
-        commit(0x102e880, len(stub))
-        c.memmove(base + 0x102e880, stub, len(stub))
-        code_pages.add(0x102e000)
+        commit(distance, len(stub))
+        c.memmove(base + distance, stub, len(stub))
+        code_pages.add(distance & ~4095)
         for page in code_pages:
             old = c.c_uint32()
             assert kernel.VirtualProtect(base + page, 4096, 0x20, c.byref(old))
@@ -122,9 +129,9 @@ def run(exe):
             put(area + 0x6c, '<I', len(active))
             if active:
                 put(hubs, '<' + 'I' * len(active), *active)
-            put(source + 0xb78, '<I', area_id)
-            put(source + 0xf48, '<I', selected)
-            put(source + 0xb7c, '<I', nearest)
+            put(source + area_field, '<I', area_id)
+            put(source + selected_field, '<I', selected)
+            put(source + nearest_field, '<I', nearest)
             put(state_entries + 2 * 16 + 4, '<I', 0xac000000 if stale_generation else 0xab000000)
             before = c.string_at(base + fixture, 0x40000)
             result = c.c_uint32(0xdeadbeef)
@@ -155,4 +162,6 @@ def run(exe):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--exe', type=Path, default=Path(r'C:\Program Files (x86)\Steam\steamapps\common\Victoria 3\binaries\victoria3.exe'))
-    run(parser.parse_args().exe)
+    parser.add_argument('--profile', choices=('1.15.1', '1.15.3'), default='1.15.3')
+    args = parser.parse_args()
+    run(args.exe, args.profile)

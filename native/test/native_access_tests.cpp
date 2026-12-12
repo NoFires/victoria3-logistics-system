@@ -18,23 +18,23 @@ int main(){
   auto covers=[](uint64_t at,size_t n,uint64_t field,size_t width){
     return at<=field && field-at<=n && width<=n-(field-at);
   };
-  put(tlsArray,tls);put(tls+0x5b60,uint8_t(1));put(tls+0x53c,uint32_t(0));
-  put(module+0x054368a8,uint32_t(2));put(module+0x05436898,uint32_t(0));
-  put(module+0x05c3ef38,idler);put(idler,module+0x046839a8);put(idler+0x20,uint8_t(1));
-  put(module+0x05c3ef90,root);put(root,module+0x04689518);put(root+0x588,uint32_t(4));put(root+0x608,machine);
-  put(machine+8,uint32_t(59883360));put(machine+0x120,world);put(module+0x05c0dcb8,db);
+  put(tlsArray,tls);put(tls+v3::ProfileValue(0x5b60,0x5b70),uint8_t(1));put(tls+0x53c,uint32_t(0));
+  put(module+v3::ProfileValue(0x054368a8,0x054658c8),uint32_t(2));put(module+v3::ProfileValue(0x05436898,0x054658b8),uint32_t(0));
+  put(module+v3::ProfileValue(0x05c3ef38,0x05c70d28),idler);put(idler,module+v3::ProfileValue(0x046839a8,0x046abb70));put(idler+0x20,uint8_t(1));
+  put(module+v3::ProfileValue(0x05c3ef90,0x05c70d70),root);put(root,module+v3::ProfileValue(0x04689518,0x046b16e8));put(root+0x588,uint32_t(4));put(root+0x608,machine);
+  put(machine+8,uint32_t(59883360));put(machine+0x120,world);put(module+v3::ProfileValue(0x05c0dcb8,0x05c3fa90),db);
   auto decode=[&]{return ObserveNativeAccess(read,module,tlsArray);};
   auto original=bytes;auto s=decode();
   Check(s && s->access==2 && s->owns==1 && s->context==0 && s->date==59883360 &&
         s->machine==machine && s->world==world && s->stateDb==db,"copies native access and world identities");
-  for(uint32_t access=0;access<=3;++access){put(module+0x054368a8,access);Check(bool(decode()),"all native modes observed without granting permission");}
-  put(module+0x054368a8,uint32_t(4));Check(!decode(),"unknown access rejected");bytes=original;
-  put(module+0x05436898,uint32_t(2));Check(!decode(),"unknown hidden mode rejected");bytes=original;
-  put(tls+0x5b60,uint8_t(2));Check(!decode(),"invalid thread ownership rejected");bytes=original;
+  for(uint32_t access=0;access<=3;++access){put(module+v3::ProfileValue(0x054368a8,0x054658c8),access);Check(bool(decode()),"all native modes observed without granting permission");}
+  put(module+v3::ProfileValue(0x054368a8,0x054658c8),uint32_t(4));Check(!decode(),"unknown access rejected");bytes=original;
+  put(module+v3::ProfileValue(0x05436898,0x054658b8),uint32_t(2));Check(!decode(),"unknown hidden mode rejected");bytes=original;
+  put(tls+v3::ProfileValue(0x5b60,0x5b70),uint8_t(2));Check(!decode(),"invalid thread ownership rejected");bytes=original;
   put(idler+0x20,uint8_t(2));Check(!decode(),"invalid paused state rejected");bytes=original;
   put(root,module+0x04430808);Check(!decode(),"wrong application type rejected");bytes=original;
   put(machine+0x120,uint64_t(0));Check(!decode(),"missing world rejected");bytes=original;
-  put(module+0x05c0dcb8,uint64_t(0));Check(!decode(),"missing state database rejected");bytes=original;
+  put(module+v3::ProfileValue(0x05c0dcb8,0x05c3fa90),uint64_t(0));Check(!decode(),"missing state database rejected");bytes=original;
   for(const auto& [address,value]:original){bytes=original;bytes.erase(address);Check(!decode(),"every unreadable field rejected");}
   bytes=original;put(tlsArray,UINT64_MAX);Check(!decode(),"TLS address overflow rejected");
   Check(!ObserveNativeAccess(read,UINT64_MAX,tlsArray),"module overflow rejected");

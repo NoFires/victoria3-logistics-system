@@ -1,5 +1,6 @@
 #pragma once
 #include "native_economy.h"
+#include "profile.h"
 #include "native_shipping.h"
 #include "native_state_capacity.h"
 #include <algorithm>
@@ -7,6 +8,10 @@
 #include <set>
 
 namespace v3 {
+inline constexpr uint32_t kRvaTradeStraitDatabase=ProfileValue(0x05c7a300,0x05cac3d0);
+inline constexpr uint32_t kRvaTradeStraitDatabaseVtable=ProfileValue(0x0474f3f8,0x04768ae8);
+inline constexpr uint32_t kRvaTradeStraitVtable=ProfileValue(0x046f4288,0x0471cea8);
+inline constexpr uint32_t kRvaTradeStraitDefinitionVtable=ProfileValue(0x047ac5e8,0x047d5408);
 struct NativeTradePath {
   std::vector<NativeProvinceRange> provinces;
   std::vector<uint32_t> straits;
@@ -33,6 +38,7 @@ struct NativeStateTradePair {
   // Preserve 1e5 quantities; totals/merchant marine/treaty terms are not these
   // detailed records. No assumption about the common subobject's +8 ID.
   std::vector<NativeTradeAmount> goods;
+  std::optional<uint32_t> selectedPath; // 1.15.3 route choice belongs to the trading peer
 };
 struct NativeTradeStrait {
   uint32_t id=0;
@@ -98,10 +104,10 @@ struct NativeWorldTradeSnapshot {
   std::map<uint32_t,uint32_t> centers;
   std::vector<NativeTradeGroup> groups;
   std::vector<NativeStateTradePair> statePairs;
-  // Original sea-region panel013BF240 queries source-member+8B8 counters with
-  // destination representatives. Raw peers may also exist outside the current
-  // route cache: preserve full handles, never remap them by numeric similarity.
+  // Independent counters on 1.15.1 only. Preserve raw peer handles even
+  // when the route cache has no matching representative.
   std::vector<NativeStateTradePair> groupPairs;
+  bool hasGroupedExports=true; // CState +0x8c0 was repurposed in 1.15.3
   std::vector<NativeTradeStrait> straits;
   std::shared_ptr<const NativeSplineNetwork> geometry;
   std::shared_ptr<const NativeSeaGeography> seaGeography;
@@ -111,7 +117,9 @@ struct NativeWorldTradeSnapshot {
   std::map<uint32_t,double> previousLa;
 };
 
-// Exact 1.15.0 cached world-market paths and detailed state trade records.
+using NativeTradeSelector=std::function<uint64_t(uint64_t,uint32_t,uint32_t,uint64_t)>;
+
+// Exact 1.15.x cached world-market paths and detailed state trade records.
 // Caller owns the verified native access scope. No allocation solver or
 // geometry inference runs here. Optional adapter-only callbacks invoke the
 // verified original full path getter and per-state hub getter while the caller
@@ -121,10 +129,10 @@ struct NativeWorldTradeSnapshot {
 template<class Reader,class Current>
 std::optional<NativeWorldTradeSnapshot> DecodeNativeWorldTrade(const Reader& reader,uint64_t module,
     const std::vector<NativeStateEconomy>& states,uint32_t goodCount,const Current& current,
-    const std::function<uint64_t(uint64_t,uint32_t,uint32_t)>& select={},std::string* error=nullptr,
+    const NativeTradeSelector& select={},std::string* error=nullptr,
     const std::function<std::optional<uint32_t>(uint64_t)>& selectHub={}) {
   auto fail=[&](const char* why)->std::optional<NativeWorldTradeSnapshot>{if(error)*error=why;return {};};
-  if(!current() || !module || module>UINT64_MAX-0x05c7bf40 || states.empty() ||
+  if(!current() || !module || module>UINT64_MAX-ProfileValue(0x05c7bf40,0x05cadda8) || states.empty() ||
      states.size()>65536 || !goodCount || goodCount>128)return fail("missing current world trade identity");
   EconomyReadWindow window(reader);
   GoodsMemoryReader read=[&](uint64_t a,void* p,size_t n){return window.Read(a,p,n);};
@@ -137,26 +145,29 @@ std::optional<NativeWorldTradeSnapshot> DecodeNativeWorldTrade(const Reader& rea
     const auto object=ReadNativeStateObject(read,module,state.id);
     if(!object || object>UINT64_MAX-0x8c0 || !objects.emplace(state.id,object).second)return fail("invalid world trade state roster");
   }
+  constexpr size_t groupStride=ProfileValue(0x48,0x70);
+  constexpr bool perCountry=ProfileValue(0,1);
   NativeWorldTradeSnapshot result;
+  result.hasGroupedExports=!perCountry;
   result.states=states;
   if(selectHub){
     // Original per-state current world-market hub, not the market area's old
     // scalar center. DA2500 checks the area's active hub list first, then the
     // state's selected and nearest cache entries, then its native fallback.
     uint64_t areaDb=0,areaEntries=0;uint32_t areaSlots=0;
-    if(!field(module,0x05c7bf40,areaDb) || !field(areaDb,0x20,areaEntries) ||
+    if(!field(module,ProfileValue(0x05c7bf40,0x05cadda8),areaDb) || !field(areaDb,0x20,areaEntries) ||
        !field(areaDb,0x2c,areaSlots) || areaSlots>65536)return fail("invalid current trade area database");
     std::map<uint32_t,std::vector<uint32_t>> areaHubs;
     for(const auto& state:states){
       uint32_t areaId=UINT32_MAX,center=UINT32_MAX;
-      if(!field(objects.at(state.id),0xb78,areaId))return fail("unreadable current state trade area");
+      if(!field(objects.at(state.id),ProfileValue(0xb78,0xb50),areaId))return fail("unreadable current state trade area");
       if(areaId!=UINT32_MAX){
         auto found=areaHubs.find(areaId);
         if(found==areaHubs.end()){
           uint64_t area=0,type=0;uint32_t id=UINT32_MAX,generation=0;
           if((areaId&0xffffff)>=areaSlots || !field(areaEntries,uint64_t(areaId&0xffffff)*16+8,area) ||
              !field(areaEntries,uint64_t(areaId&0xffffff)*16+4,generation) || generation!=(areaId&0xff000000) ||
-             !field(area,0,type) || type!=module+0x046a01d8 || !field(area,8,id) || id!=areaId ||
+             !field(area,0,type) || type!=module+ProfileValue(0x046a01d8,0x046c8390) || !field(area,8,id) || id!=areaId ||
              area>UINT64_MAX-0x78)return fail("invalid current trade area identity");
           std::array<uint8_t,0x18> header{};
           if(!read(area+0x60,header.data(),header.size()) || u32(header,12)>u32(header,8) || u32(header,8)>65536)
@@ -171,7 +182,7 @@ std::optional<NativeWorldTradeSnapshot> DecodeNativeWorldTrade(const Reader& rea
         auto active=[&](uint32_t hub){return std::find(hubs.begin(),hubs.end(),hub)!=hubs.end();};
         uint32_t selected=UINT32_MAX,nearest=UINT32_MAX,cached=UINT32_MAX;
         if(!hubs.empty()){
-          if(!field(objects.at(state.id),0xf48,selected) || !field(objects.at(state.id),0xb7c,nearest))
+          if(!field(objects.at(state.id),ProfileValue(0xf48,0xf20),selected) || !field(objects.at(state.id),ProfileValue(0xb7c,0xb54),nearest))
             return fail("unreadable current per-state world hubs");
           if(active(selected))cached=selected;
           else if(active(nearest))cached=nearest;
@@ -194,7 +205,7 @@ std::optional<NativeWorldTradeSnapshot> DecodeNativeWorldTrade(const Reader& rea
   // Without the hub getter the trade group anchor is the representative state
   // the old center pointed at; the copied roster remains the diagnostic source.
   uint64_t db=0,type=0,entries=0;uint32_t slots=0,active=0;
-  if(!field(module,0x05c7a300,db) || !field(db,0,type) || type!=module+0x0474f3f8 ||
+  if(!field(module,kRvaTradeStraitDatabase,db) || !field(db,0,type) || type!=module+kRvaTradeStraitDatabaseVtable ||
      !field(db,0x20,entries) || !field(db,0x2c,slots) || !field(db,0x3c,active) ||
      slots>4096 || active>slots)return fail("invalid current strait database");
   std::vector<uint64_t> straitRoster(size_t(slots)*2);
@@ -204,8 +215,8 @@ std::optional<NativeWorldTradeSnapshot> DecodeNativeWorldTrade(const Reader& rea
     const uint64_t object=straitRoster[size_t(slot)*2+1];if(!object)continue;
     std::array<uint8_t,0x130> row{};std::array<uint8_t,0x4c> definition{};
     if(!seenObjects.insert(object).second || !read(object,row.data(),row.size()) ||
-       u64(row,0)!=module+0x046f4288 || u32(row,8)==UINT32_MAX || (u32(row,8)&0xffffff)!=slot ||
-       !read(u64(row,0x120),definition.data(),definition.size()) || u64(definition,0)!=module+0x047ac5e8 || u32(definition,0x10)==UINT32_MAX ||
+       u64(row,0)!=module+kRvaTradeStraitVtable || u32(row,8)==UINT32_MAX || (u32(row,8)&0xffffff)!=slot ||
+       !read(u64(row,0x120),definition.data(),definition.size()) || u64(definition,0)!=module+kRvaTradeStraitDefinitionVtable || u32(definition,0x10)==UINT32_MAX ||
        !u16(definition,0x44) || u16(definition,0x44)==UINT16_MAX || !u16(definition,0x46) ||
        u16(definition,0x46)==UINT16_MAX || u16(definition,0x44)==u16(definition,0x46) || row[0x12c]>3 || row[0x12d]>3)
       return fail("invalid current strait type, handle or endpoints");
@@ -215,7 +226,7 @@ std::optional<NativeWorldTradeSnapshot> DecodeNativeWorldTrade(const Reader& rea
   }
   if(result.straits.size()!=active)return fail("current strait active count mismatch");
   uint64_t root=0,machine=0,world=0;
-  if(!field(module,0x05c3ef90,root) || !field(root,0x608,machine) || !field(machine,0x120,world) ||
+  if(!field(module,ProfileValue(0x05c3ef90,0x05c70d70),root) || !field(root,0x608,machine) || !field(machine,0x120,world) ||
      !world || world>UINT64_MAX-0x8b0)return fail("current world trade source unavailable");
   // Read only live buckets. Native empty maps may use shared sentinel storage;
   // a known zero count does not authorize reading unused bucket pointers.
@@ -235,8 +246,8 @@ std::optional<NativeWorldTradeSnapshot> DecodeNativeWorldTrade(const Reader& rea
   std::array<uint8_t,0x18> groupHeader{};
   if(!read(world+0x870,groupHeader.data(),groupHeader.size()) || u32(groupHeader,12)>u32(groupHeader,8) ||
      u32(groupHeader,8)>4096)return fail("invalid world trade group bounds");
-  std::vector<std::array<uint8_t,0x48>> groups(u32(groupHeader,12));
-  if(!groups.empty() && !read(u64(groupHeader,0),groups.data(),groups.size()*0x48))return fail("unreadable world trade groups");
+  std::vector<std::array<uint8_t,groupStride>> groups(u32(groupHeader,12));
+  if(!groups.empty() && !read(u64(groupHeader,0),groups.data(),groups.size()*groupStride))return fail("unreadable world trade groups");
   std::unordered_set<uint32_t> anchors,members;
   for(const auto& row:groups){
     NativeTradeGroup group;group.anchor=u32(row,0);
@@ -265,14 +276,17 @@ std::optional<NativeWorldTradeSnapshot> DecodeNativeWorldTrade(const Reader& rea
   for(size_t i=0;i<lookup.size();i+=0x18)if(lookup[i+4]){
     const uint64_t pointer=u64(lookup,i+0x10),begin=u64(groupHeader,0);
     const uint32_t key=u32(lookup,i+8);
-    if(pointer<begin || (pointer-begin)%0x48 || (pointer-begin)/0x48>=groups.size() ||
-       result.groups[(pointer-begin)/0x48].anchor!=key || !indexed.insert(key).second)
+    if(pointer<begin || (pointer-begin)%groupStride || (pointer-begin)/groupStride>=groups.size() ||
+       result.groups[(pointer-begin)/groupStride].anchor!=key || !indexed.insert(key).second)
       return fail("current trade group lookup differs from copied roster");
   }
   if(indexed.size()!=groups.size())return fail("incomplete current trade group lookup");
+  // Pointers stay inside the capture scope. Only the validated path index leaves it.
+  struct Alternatives { uint64_t begin; uint32_t count; };
+  std::map<std::pair<uint32_t,uint32_t>,Alternatives> alternatives;
   for(size_t i=0;i<groups.size();++i){
     std::vector<uint8_t> rows;uint64_t table=0;
-    const uint64_t address=u64(groupHeader,0)+i*0x48+0x20;
+    const uint64_t address=u64(groupHeader,0)+i*groupStride+0x20;
     if(!buckets(address,0x28,rows,table))return fail("invalid world trade destination table");
     std::unordered_set<uint32_t> destinations;
     for(size_t j=0;j<rows.size();j+=0x28){
@@ -305,12 +319,14 @@ std::optional<NativeWorldTradeSnapshot> DecodeNativeWorldTrade(const Reader& rea
       // The original selector returns the sole path directly, and uses its
       // current native cost comparison only when there are alternatives.
       if(count==1)dest.selected=0;
-      else if(count && select){
+      else if(count && select && perCountry){
+        alternatives.emplace(std::pair{result.groups[i].anchor,dest.state},Alternatives{u64(rows,j+0x10),count});
+      }else if(count && select){
         if(!current())return fail("retired before native path selection");
         // Original full getter: (current world object, source anchor, destination).
         // It performs the current group/candidate lookup and original cost rules.
         const uint64_t begin=u64(rows,j+0x10);
-        const uint64_t chosen=select(world+0x4e0,result.groups[i].anchor,dest.state);
+        const uint64_t chosen=select(world+0x4e0,result.groups[i].anchor,dest.state,0);
         if(chosen<begin || (chosen-begin)%0x38 || (chosen-begin)/0x38>=count)
           return fail("native selector returned a path outside its current alternatives");
         dest.selected=uint32_t((chosen-begin)/0x38);
@@ -318,7 +334,7 @@ std::optional<NativeWorldTradeSnapshot> DecodeNativeWorldTrade(const Reader& rea
       result.groups[i].destinations.push_back(std::move(dest));
     }
   }
-  for(const auto& state:states)for(unsigned grouped=0;grouped<2;++grouped){
+  for(const auto& state:states)for(unsigned grouped=0;grouped<(perCountry?1:2);++grouped){
     std::vector<uint8_t> rows;uint64_t table=0;
     if(!buckets(objects.at(state.id)+(grouped?0x8c0:0x898),0x60,rows,table))return fail("invalid state trade table");
     std::unordered_set<uint32_t> peers;
@@ -329,7 +345,7 @@ std::optional<NativeWorldTradeSnapshot> DecodeNativeWorldTrade(const Reader& rea
         return fail("unknown or duplicate state trade peer");
       const uint64_t data=u64(rows,j+0x18),mask0=u64(rows,j+0x30),mask1=u64(rows,j+0x38);
       const uint32_t cap=u32(rows,j+0x20),count=u32(rows,j+0x24);
-      if(u64(rows,j+0x10)!=module+0x046859f0 || count>cap || cap>128 || (count && count!=goodCount))
+      if(u64(rows,j+0x10)!=module+ProfileValue(0x046859f0,0x046adbb8) || count>cap || cap>128 || (count && count!=goodCount))
         return fail("invalid state trade goods counter");
       const std::array<uint64_t,2> masks{{mask0,mask1}};
       for(uint32_t good=goodCount;good<128;++good)if(masks[good/64]&(uint64_t(1)<<(good%64)))
@@ -342,6 +358,37 @@ std::optional<NativeWorldTradeSnapshot> DecodeNativeWorldTrade(const Reader& rea
         if(values[good])pair.goods.push_back({good,values[good]});
       }
       (grouped?result.groupPairs:result.statePairs).push_back(std::move(pair));
+    }
+  }
+  if(!alternatives.empty()){
+    uint64_t countryDb=0,countryEntries=0;
+    uint32_t slots=0;
+    if(!field(module,0x05c3e220,countryDb) || !field(countryDb,0x20,countryEntries) ||
+       !field(countryDb,0x2c,slots) || !countryEntries || slots>1000000)
+      return fail("invalid current trading country database");
+    std::map<std::tuple<uint32_t,uint32_t,uint32_t>,uint32_t> choices;
+    for(auto& pair:result.statePairs){
+      if(pair.goods.empty())continue;
+      const auto from=result.centers.at(pair.source),to=result.centers.at(pair.destination);
+      auto found=alternatives.find({from,to});
+      if(found==alternatives.end())continue;
+      uint32_t owner=UINT32_MAX,generation=0,actual=UINT32_MAX;
+      uint64_t country=0,type=0;
+      if(!field(objects.at(pair.destination),0xeb0,owner) || owner==UINT32_MAX || (owner&0xffffff)>=slots)
+        return fail("unavailable trade peer owner");
+      const uint64_t offset=uint64_t(owner&0xffffff)*16;
+      if(!field(countryEntries,offset+4,generation) || generation!=(owner&0xff000000) ||
+         !field(countryEntries,offset+8,country) || !field(country,0,type) || type!=module+0x046e1f80 ||
+         !field(country,0x18,actual) || actual!=owner || !current())return fail("stale trading country");
+      auto [choice,added]=choices.try_emplace({from,to,owner},0);
+      if(added){
+        const auto [begin,count]=found->second;
+        const uint64_t chosen=select(world+0x4e0,from,to,country);
+        if(chosen<begin || (chosen-begin)%0x38 || (chosen-begin)/0x38>=count)
+          return fail("country path outside its current alternatives");
+        choice->second=uint32_t((chosen-begin)/0x38);
+      }
+      pair.selectedPath=choice->second;
     }
   }
   if(!window.Unchanged())return fail("world trade changed during copy");

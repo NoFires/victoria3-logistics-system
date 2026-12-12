@@ -14,8 +14,7 @@ struct NativeMarketPanelState {
   // while the snapshot groups states by `state+0x48`. R84 live evidence showed
   // panel market 0 ("British market") absent from the snapshot's 52 ids, so the
   // two spaces are NOT interchangeable. This carries the candidate simulation id
-  // the GUI market object holds at +0x374; nothing may authorise a view from it
-  // until the mapping is verified.
+  // at +0x374 on 1.15.1 only. In 1.15.3 this falls inside a string.
   uint32_t simulationMarket=UINT32_MAX;
 };
 
@@ -26,6 +25,9 @@ struct NativeMarketPanelState {
 inline bool ReadGuiMarketSimulationCandidate(const GoodsMemoryReader& reader,uint64_t module,
                                              uint32_t guiMarket,uint32_t& candidate) {
   candidate=UINT32_MAX;
+#if defined(FREIGHT_PROFILE_1153)
+  return false;
+#else
   if(!reader || !module || module>UINT64_MAX-kRvaGuiMarketRegistry-8 || guiMarket==UINT32_MAX)
     return false;
   uint64_t registry=0,entries=0;
@@ -51,8 +53,9 @@ inline bool ReadGuiMarketSimulationCandidate(const GoodsMemoryReader& reader,uin
   if(!match)return false;
   if(!reader(match+0x374,&candidate,sizeof(candidate)))return false;
   return true;
+#endif
 }
-// Exact 1.15.0 profile, copied on the existing UI timer thread. No engine
+// Copied on the existing UI timer thread. No engine
 // functions, RTTI casts, GUI effects or retained pointers. Closed-state chain
 // was observed live in R73; open/tab transitions still need DLL acceptance.
 inline NativeMarketPanelState DecodeNativeMarketPanel(const GoodsMemoryReader& reader,

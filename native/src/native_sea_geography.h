@@ -1,4 +1,5 @@
 #pragma once
+#include "profile.h"
 #include "native_world_trade.h"
 #include "native_splines.h"
 #include <algorithm>
@@ -26,7 +27,7 @@ std::optional<NativeSeaGeography> DecodeNativeSeaGeography(const Reader& reader,
     const std::vector<NativeStateEconomy>& states,const NativeWorldTradeSnapshot& trade,const Current& current,
     std::string* error=nullptr) {
   auto fail=[&](const char* why)->std::optional<NativeSeaGeography>{if(error)*error=why;return {};};
-  if(!module || module>UINT64_MAX-0x05c7a308 || !tlsArray || states.empty() || states.size()>65536 || !current())
+  if(!module || module>UINT64_MAX-kRvaTradeStraitDatabase-8 || !tlsArray || states.empty() || states.size()>65536 || !current())
     return fail("missing current sea geography identity");
   EconomyReadWindow window(reader);
   GoodsMemoryReader read=[&](uint64_t a,void* p,size_t n){return window.Read(a,p,n);};
@@ -35,11 +36,11 @@ std::optional<NativeSeaGeography> DecodeNativeSeaGeography(const Reader& reader,
   auto u32=[](const auto& bytes,size_t at){uint32_t n=0;std::memcpy(&n,bytes.data()+at,4);return n;};
   auto u16=[](const auto& bytes,size_t at){uint16_t n=0;std::memcpy(&n,bytes.data()+at,2);return n;};
   uint64_t tls=0,token=0,database=0,type=0,objects=0;uint32_t initialized=0,cap=0,count=0;uint8_t active=0;
-  if(!field(tlsArray,0,tls) || !field(tls,0x8680,initialized) || !(initialized&1) ||
-     !field(tls,0x86c8,token) || uint32_t(token)>=16 ||
-     !field(module,0x0542cd58+16*uint32_t(token),database) ||
-     !field(module,0x0542cd60+16*uint32_t(token),active) || active!=1 ||
-     !field(database,0,type) || type!=module+0x0468bf98 || !field(database,0x80,objects) ||
+  if(!field(tlsArray,0,tls) || !field(tls,ProfileValue(0x8680,0x86b0),initialized) || !(initialized&1) ||
+     !field(tls,ProfileValue(0x86c8,0x86f8),token) || uint32_t(token)>=16 ||
+     !field(module,ProfileValue(0x0542cd58,0x0545bd78)+16*uint32_t(token),database) ||
+     !field(module,ProfileValue(0x0542cd60,0x0545bd80)+16*uint32_t(token),active) || active!=1 ||
+     !field(database,0,type) || type!=module+ProfileValue(0x0468bf98,0x046b4168) || !field(database,0x80,objects) ||
      !field(database,0x88,cap) || !field(database,0x8c,count) || count>cap || cap>4096)
     return fail("current strait definition context unavailable");
   std::vector<uint64_t> roster(count);
@@ -47,7 +48,7 @@ std::optional<NativeSeaGeography> DecodeNativeSeaGeography(const Reader& reader,
   NativeSeaGeography result;std::set<uint16_t> wanted;std::set<uint64_t> seen;
   for(uint32_t id=0;id<count;++id){
     std::array<uint8_t,0x48> row{};
-    if(!seen.insert(roster[id]).second || !read(roster[id],row.data(),row.size()) || u64(row,0)!=module+0x047ac5e8 ||
+    if(!seen.insert(roster[id]).second || !read(roster[id],row.data(),row.size()) || u64(row,0)!=module+kRvaTradeStraitDefinitionVtable ||
        u32(row,0x10)!=id || !u16(row,0x44) || u16(row,0x44)==UINT16_MAX || !u16(row,0x46) ||
        u16(row,0x46)==UINT16_MAX || u16(row,0x44)==u16(row,0x46))return fail("invalid current strait definition");
     result.definitions.push_back({id,{u16(row,0x44),u16(row,0x46)}});
@@ -71,7 +72,7 @@ std::optional<NativeSeaGeography> DecodeNativeSeaGeography(const Reader& reader,
       }
     }
   uint64_t map=0,provinces=0;
-  if(!field(module,0x05c0e5f8,map) || !field(map,0,type) || type!=module+0x046fde78 ||
+  if(!field(module,ProfileValue(0x05c0e5f8,0x05c403d8),map) || !field(map,0,type) || type!=module+ProfileValue(0x046fde78,0x04726c40) ||
      !field(map,0x2a0,provinces) || !field(map,0x2a8,cap) || !field(map,0x2ac,count) ||
      !count || count>65535 || count>cap || cap>131072)return fail("current province map unavailable");
   roster.resize(count);
@@ -80,14 +81,14 @@ std::optional<NativeSeaGeography> DecodeNativeSeaGeography(const Reader& reader,
   auto region=[&](uint64_t object)->std::optional<NativeSeaRegion>{
     if(auto found=regions.find(object);found!=regions.end())return found->second;
     std::array<uint8_t,0x48> row{};
-    if(!read(object,row.data(),row.size()) || u64(row,0)!=module+0x046e3410 ||
+    if(!read(object,row.data(),row.size()) || u64(row,0)!=module+kRvaStateRegionVtable ||
        u32(row,0x10)==UINT32_MAX || row[0x44]!=1 || u32(row,0x40)==UINT32_MAX)return {};
     NativeSeaRegion copy{u32(row,0x10),u32(row,0x40)};regions.emplace(object,copy);return copy;
   };
   seen.clear();
   for(uint16_t id:wanted){
     if(id>=roster.size() || !seen.insert(roster[id]).second || !field(roster[id],0,type) ||
-       type!=module+0x046d4838)return fail("unknown native sea province");
+       type!=module+ProfileValue(0x046d4838,0x046fd2f8))return fail("unknown native sea province");
     uint64_t definition=0;
     if(!field(roster[id],0xc8,definition))return fail("unreadable native sea region");
     auto identity=region(definition);if(!identity)return fail("invalid native sea region identity");
@@ -105,7 +106,7 @@ std::optional<NativeSeaGeography> DecodeNativeSeaGeography(const Reader& reader,
   }
   for(const auto& state:states){
     const auto object=ReadNativeStateObject(read,module,state.id);uint64_t definition=0;
-    if(!object || !field(object,0xf10,definition))return fail("unavailable native state region");
+    if(!object || !field(object,kStateRegionOffset,definition))return fail("unavailable native state region");
     auto identity=region(definition);
     if(!identity || !result.states.emplace(state.id,*identity).second)return fail("invalid or duplicate native state geography");
   }
@@ -127,14 +128,16 @@ struct NativeSeaConnections {
   uint32_t blockedStraitAdjacencies=0;
 };
 inline std::optional<NativeSeaConnections> SelectNativeSeaConnections(const NativeWorldTradeSnapshot& trade,
-    const NativeSeaGeography& geography,const NativeTradeDestination& destination,std::string* error=nullptr) {
+    const NativeSeaGeography& geography,const NativeTradeDestination& destination,std::string* error=nullptr,
+    std::optional<uint32_t> selected={}) {
   auto fail=[&](const char* why)->std::optional<NativeSeaConnections>{if(error)*error=why;return {};};
   if(!trade.geometry)return fail("current native spline geometry unavailable");
   NativeSeaConnections result;
-  if(destination.selected && *destination.selected>=destination.candidates.size())return fail("native selected index out of bounds");
+  if(!selected)selected=destination.selected;
+  if(selected && *selected>=destination.candidates.size())return fail("native selected index out of bounds");
   if(destination.candidates.empty()){if(error)error->clear();return result;}
-  if(!destination.selected || *destination.selected>=destination.candidates.size())return fail("native route not selected");
-  const auto& path=destination.candidates[*destination.selected];
+  if(!selected)return fail("native route not selected");
+  const auto& path=destination.candidates[*selected];
   auto pair=[](uint16_t a,uint16_t b){return (uint32_t(std::min(a,b))<<16)|std::max(a,b);};
   std::set<uint32_t> governed,permitted;
   for(size_t id=0;id<geography.definitions.size();++id){

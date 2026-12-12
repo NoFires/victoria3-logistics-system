@@ -15,7 +15,7 @@ struct NativeTradeBinding {
 };
 // Original 1.15 trade generation uses each state's current DA2500 hub, not the
 // market area's old scalar center. Aggregate detailed0x898 exports by current
-// destination hub and require exact agreement with independent0x8C0.
+// destination hub. Only 1.15.1 has independent grouped exports at +0x8C0.
 // Old group membership never substitutes for a missing current route. This
 // establishes quantity/path association, not port endpoints or travel order.
 inline std::optional<std::vector<NativeTradeBinding>> BindNativeTradeRoutes(
@@ -69,11 +69,19 @@ inline std::optional<std::vector<NativeTradeBinding>> BindNativeTradeRoutes(
           const auto route=destinations[group->second].find(destination);
           if(route!=destinations[group->second].end())binding.route=route->second;
         }
+        if(pair.selectedPath){
+          if(!binding.route || !binding.sourceGroup)return fail("peer selection without current route");
+          const auto& route=trade.groups[*binding.sourceGroup].destinations[*binding.route];
+          if(*pair.selectedPath>=route.candidates.size() || route.selected)
+            return fail("invalid or conflicting peer selection");
+        }
         result.push_back(binding);
       }
     }
   }
-  if(detailed!=grouped)return fail("native detailed and grouped exports differ");
+  if(trade.hasGroupedExports){
+    if(detailed!=grouped)return fail("native detailed and grouped exports differ");
+  }else if(!trade.groupPairs.empty())return fail("unexpected retired grouped exports");
   if(error)error->clear();return result;
 }
 } // namespace v3

@@ -30,19 +30,20 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
   auto bindings=BindNativeTradeRoutes(*snapshot.nativeTrade,error);if(!bindings)return {};
   NativeTradeFacts result;result.world=snapshot.world;result.revision=snapshot.revision;
   result.source=snapshot.nativeTrade;result.bindings=std::move(*bindings);
-  std::map<std::pair<size_t,size_t>,size_t> shapes;
+  std::map<std::tuple<size_t,size_t,std::optional<uint32_t>>,size_t> shapes;
   for(const auto& binding:result.bindings){
     if(cancelled && cancelled())return fail("cancelled");
     for(const auto& amount:result.source->statePairs[binding.pair].goods)
       if(!goods.count(amount.good))return fail("native trade good outside catalog");
     std::optional<size_t> shape;
     if(binding.sourceGroup && binding.route){
-      const auto key=std::pair{*binding.sourceGroup,*binding.route};
+      const auto selected=result.source->statePairs[binding.pair].selectedPath;
+      const auto key=std::tuple{*binding.sourceGroup,*binding.route,selected};
       auto found=shapes.find(key);
       if(found==shapes.end()){
-        const auto& destination=result.source->groups[key.first].destinations[key.second];
+        const auto& destination=result.source->groups[*binding.sourceGroup].destinations[*binding.route];
         NativeTradeShape value;
-        value.geometry=BuildNativeTradeGeometry(*result.source,binding.sourceCenter,destination,&value.unavailable,cancelled);
+        value.geometry=BuildNativeTradeGeometry(*result.source,binding.sourceCenter,destination,&value.unavailable,cancelled,false,false,selected);
         if(value.unavailable=="cancelled")return fail("cancelled");
         found=shapes.emplace(key,result.shapes.size()).first;result.shapes.push_back(std::move(value));
       }

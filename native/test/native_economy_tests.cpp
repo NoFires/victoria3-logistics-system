@@ -1,3 +1,4 @@
+#include "profile.h"
 #include "native_economy.h"
 #include <cstdio>
 #include <cstdlib>
@@ -20,20 +21,20 @@ struct Fixture {
     Zero(data,16);Put(data+good*8,value);
   }
   Fixture(){
-    Put(module+0x05c0dcb8,db);Put(db+0x20,entries);Put(db+0x2c,uint32_t(2050));
+    Put(module+ProfileValue(0x05c0dcb8,0x05c3fa90),db);Put(db+0x20,entries);Put(db+0x2c,uint32_t(2050));
     Zero(entries,2050*16);Put(entries+8,first);Put(entries+2049*16+8,last);
-    Zero(region,0x38);Put(region,module+0x046e3410);Put(region+0x10,uint32_t(99));
+    Zero(region,0x38);Put(region,module+ProfileValue(0x046e3410,0x0470cfa0));Put(region+0x10,uint32_t(99));
     const char key[]="STATE_TEST";for(size_t i=0;i<sizeof(key);++i)bytes[region+0x18+i]=key[i];
     Put(region+0x28,uint64_t(sizeof(key)-1));Put(region+0x30,uint64_t(15));
-    Put(module+0x05c0c460,countryDb);Put(countryDb+0x20,countryDb+0x100);
+    Put(module+ProfileValue(0x05c0c460,0x05c3e220),countryDb);Put(countryDb+0x20,countryDb+0x100);
     Put(countryDb+0x2c,uint32_t(1));Put(countryDb+0x108,country);
-    Put(country,module+0x046b8c80);Put(country+0x18,uint32_t(0));Put(country+0xaf4,uint32_t(0));
-    Put(module+0x05c7a6e0,marketDb);Put(marketDb+0x20,marketDb+0x100);
+    Put(country,module+ProfileValue(0x046b8c80,0x046e1f80));Put(country+0x18,uint32_t(0));Put(country+ProfileValue(0xaf4,0xb1c),uint32_t(0));
+    Put(module+ProfileValue(0x05c7a6e0,0x05cac7b8),marketDb);Put(marketDb+0x20,marketDb+0x100);
     Put(marketDb+0x2c,uint32_t(1));Put(marketDb+0x108,market);
-    Put(market,module+0x046fbcf8);Put(market+8,uint32_t(0));
+    Put(market,module+ProfileValue(0x046fbcf8,0x04724b18));Put(market+8,uint32_t(0));
     for(auto [state,id]:{std::pair{first,uint32_t(0)},std::pair{last,lastId}}){
-      Put(state,module+0x046e3868);Put(state+8,id);Put(state+0xf10,region);
-      Put(state+0x1258,uint8_t(0));Put(state+0xb78,UINT32_MAX);Put(state+0xed8,uint32_t(0));
+      Put(state,module+ProfileValue(0x046e3868,0x0470d468));Put(state+8,id);Put(state+ProfileValue(0xf10,0xee8),region);
+      Put(state+ProfileValue(0x1258,0x1230),uint8_t(0));Put(state+ProfileValue(0xb78,0xb50),UINT32_MAX);Put(state+ProfileValue(0xed8,0xeb0),uint32_t(0));
     }
     Counter(first,0xd0,0xb0000,300123,0);Counter(first,0x80,0xb1000,100099,1);
     Counter(last,0xd0,0xb2000,0,0);Counter(last,0x80,0xb3000,250050,0);
@@ -57,15 +58,15 @@ int main(){
         states->front().region==UINT32_MAX && states->back().region==UINT32_MAX && states->back().market==0,
         "native roster preserves full runtime handles and explicit market zero without inventing derived-map IDs");
     {
-      Fixture skip=f;skip.Put(Fixture::last+0xed8,uint32_t(UINT32_MAX));
+      Fixture skip=f;skip.Put(Fixture::last+ProfileValue(0xed8,0xeb0),uint32_t(UINT32_MAX));
       auto unowned=skip.TradeStates();
       Check(unowned && unowned->size()==1 && unowned->front().id==0,
           "unowned state without a market area is skipped instead of inventing a market");
-      Fixture broken=f;broken.Put(Fixture::last+0xed8,uint32_t(UINT32_MAX));
-      broken.Put(Fixture::last+0x1258,uint8_t(1));broken.Put(Fixture::last+0xb78,uint32_t(5));
+      Fixture broken=f;broken.Put(Fixture::last+ProfileValue(0xed8,0xeb0),uint32_t(UINT32_MAX));
+      broken.Put(Fixture::last+ProfileValue(0x1258,0x1230),uint8_t(1));broken.Put(Fixture::last+ProfileValue(0xb78,0xb50),uint32_t(5));
       Check(!broken.TradeStates(),
           "an unreadable special market area still rejects the roster instead of skipping");
-      Fixture owned=f;owned.Put(Fixture::last+0xed8,uint32_t(1));
+      Fixture owned=f;owned.Put(Fixture::last+ProfileValue(0xed8,0xeb0),uint32_t(1));
       Check(!owned.TradeStates(),"an invalid owned country still rejects the roster");
     }
     auto oldRegions=f.regions;f.regions.clear();
@@ -82,7 +83,7 @@ int main(){
     f.bytes=original;
     for(auto [at,value]:{std::pair{Fixture::db+0x2c,uint32_t(65537)},
                        std::pair{Fixture::last+8,uint32_t(0xab000800)},
-                       std::pair{Fixture::country+0xaf4,UINT32_MAX}}){
+                       std::pair{Fixture::country+ProfileValue(0xaf4,0xb1c),UINT32_MAX}}){
       f.Put(at,value);Check(!f.TradeStates(),"native roster still rejects bounds, recycled full handles and unavailable markets");f.bytes=original;
     }
     f.Put(Fixture::entries+16+8,Fixture::first);Check(!f.TradeStates(),"duplicate native state cannot be silently coalesced");f.bytes=original;
@@ -138,8 +139,8 @@ int main(){
   f.Put(Fixture::last+8,uint32_t(0xab000800));reject("wrong slot rejected");
   f.Put(Fixture::last,uint64_t(1));reject("wrong state type rejected instead of choosing a candidate");
   f.Put(Fixture::entries+16+8,Fixture::first);reject("duplicate state object rejected");
-  f.Put(Fixture::first+0xf10,uint64_t(0));reject("missing region unavailable");
-  f.Put(Fixture::country+0xaf4,UINT32_MAX);reject("missing market unavailable");
+  f.Put(Fixture::first+ProfileValue(0xf10,0xee8),uint64_t(0));reject("missing region unavailable");
+  f.Put(Fixture::country+ProfileValue(0xaf4,0xb1c),UINT32_MAX);reject("missing market unavailable");
   f.Put(Fixture::first+0xd0+0x14,uint32_t(3));reject("counter size outside catalog rejected");
   f.Put(Fixture::first+0xd0+0x10,uint32_t(1));reject("counter capacity violation rejected");
   f.Put(Fixture::first+0xd0+0x28,uint64_t(1));reject("mask outside catalog rejected");

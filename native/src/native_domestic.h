@@ -1,4 +1,5 @@
 #pragma once
+#include "profile.h"
 #include "native_world_trade.h"
 #include "native_splines.h"
 
@@ -11,14 +12,14 @@ std::optional<std::map<uint32_t,std::vector<uint32_t>>> DecodeDomesticStraitAcce
     const Reader& reader,uint64_t module,const NativeDomesticSources& domestic,
     const NativeWorldTradeSnapshot& trade,const Current& current,const Select& select,std::string* error=nullptr) {
   auto fail=[&](const char* why)->std::optional<std::map<uint32_t,std::vector<uint32_t>>>{if(error)*error=why;return {};};
-  if(!module || module>UINT64_MAX-0x059667f8 || !current())return fail("missing current domestic access scope");
+  if(!module || module>UINT64_MAX-kRvaTradeStraitDatabase-8 || !current())return fail("missing current domestic access scope");
   EconomyReadWindow window(reader);
   auto read=[&](uint64_t a,void* p,size_t n){return window.Read(a,p,n);};
   auto field=[&](uint64_t p,uint64_t off,auto& value){return p && off<=UINT64_MAX-p && read(p+off,&value,sizeof(value));};
   uint64_t countriesDb=0,countries=0,straitsDb=0,straits=0,type=0;uint32_t countrySlots=0,straitSlots=0;
-  if(!field(module,0x05964e20,countriesDb) || !field(countriesDb,0x20,countries) ||
+  if(!field(module,ProfileValue(0x05c0c460,0x05c3e220),countriesDb) || !field(countriesDb,0x20,countries) ||
      !field(countriesDb,0x2c,countrySlots) || countrySlots>65536 ||
-     !field(module,0x059667f8,straitsDb) || !field(straitsDb,0,type) || type!=module+0x04439720 ||
+     !field(module,kRvaTradeStraitDatabase,straitsDb) || !field(straitsDb,0,type) || type!=module+kRvaTradeStraitDatabaseVtable ||
      !field(straitsDb,0x20,straits) || !field(straitsDb,0x2c,straitSlots) || straitSlots>4096)
     return fail("invalid domestic access databases");
   std::map<uint32_t,uint64_t> countryObjects,straitObjects;
@@ -27,7 +28,7 @@ std::optional<std::map<uint32_t,std::vector<uint32_t>>> DecodeDomesticStraitAcce
     if(countryObjects.count(lane.country))continue;
     uint64_t object=0;uint32_t id=UINT32_MAX;
     if((lane.country&0xffffff)>=countrySlots || !field(countries,8+uint64_t(lane.country&0xffffff)*16,object) ||
-       !field(object,0,type) || type!=module+0x04494cb8 || !field(object,0x18,id) || id!=lane.country)
+       !field(object,0,type) || type!=module+ProfileValue(0x046b8c80,0x046e1f80) || !field(object,0x18,id) || id!=lane.country)
       return fail("stale domestic access country");
     countryObjects.emplace(id,object);
   }
@@ -35,10 +36,10 @@ std::optional<std::map<uint32_t,std::vector<uint32_t>>> DecodeDomesticStraitAcce
     uint64_t object=0,definition=0;uint32_t id=UINT32_MAX,definitionId=UINT32_MAX;
     std::array<uint16_t,2> sea{};std::array<uint8_t,4> controls{};uint8_t marker=0;
     if(item.id==UINT32_MAX || (item.id&0xffffff)>=straitSlots ||
-       !field(straits,8+uint64_t(item.id&0xffffff)*16,object) || !field(object,0,type) || type!=module+0x04490548 ||
-       !field(object,8,id) || id!=item.id || !field(object,0xa0,definition) ||
-       !field(definition,0,type) || type!=module+0x044f85a0 || !field(definition,0x10,definitionId) ||
-       !field(definition,0x44,sea) || !field(definition,0x4b,marker) || !field(object,0xa8,controls) ||
+       !field(straits,8+uint64_t(item.id&0xffffff)*16,object) || !field(object,0,type) || type!=module+kRvaTradeStraitVtable ||
+       !field(object,8,id) || id!=item.id || !field(object,0x120,definition) ||
+       !field(definition,0,type) || type!=module+kRvaTradeStraitDefinitionVtable || !field(definition,0x10,definitionId) ||
+       !field(definition,0x44,sea) || !field(definition,0x4b,marker) || !field(object,0x128,controls) ||
        definitionId!=item.definition || sea!=item.seaProvinces || controls!=item.accessControls || marker!=item.canalDefinition ||
        !straitObjects.emplace(id,object).second)return fail("stale domestic access strait");
   }
@@ -79,7 +80,7 @@ std::optional<NativeDomesticSources> DecodeNativeDomesticSources(const Reader& r
     const std::vector<NativeStateEconomy>& states,uint32_t goodCount,const NativeSplineNetwork& network,
     const Current& current,std::string* error=nullptr) {
   auto fail=[&](const char* why)->std::optional<NativeDomesticSources>{if(error)*error=why;return {};};
-  if(!module || module>UINT64_MAX-0x05c3ef98 || states.empty() || states.size()>65536 ||
+  if(!module || module>UINT64_MAX-ProfileValue(0x05c3ef90,0x05c70d70)-8 || states.empty() || states.size()>65536 ||
      !goodCount || goodCount>128 || !current())return fail("missing current domestic source identity");
   EconomyReadWindow window(reader);
   GoodsMemoryReader read=[&](uint64_t a,void* p,size_t n){return window.Read(a,p,n);};
@@ -126,9 +127,9 @@ std::optional<NativeDomesticSources> DecodeNativeDomesticSources(const Reader& r
     auto found=references.find(lane.country);
     if(found==references.end()){
       uint64_t db=0,entries=0,country=0,type=0;uint32_t slots=0,id=UINT32_MAX;
-      if(!field(module,0x05c0c460,db) || !field(db,0x20,entries) || !field(db,0x2c,slots) || slots>65536 ||
+      if(!field(module,ProfileValue(0x05c0c460,0x05c3e220),db) || !field(db,0x20,entries) || !field(db,0x2c,slots) || slots>65536 ||
          (lane.country&0xffffff)>=slots || !field(entries,8+uint64_t(lane.country&0xffffff)*16,country) ||
-         !field(country,0,type) || type!=module+0x046b8c80 || !field(country,0x18,id) || id!=lane.country)
+         !field(country,0,type) || type!=module+ProfileValue(0x046b8c80,0x046e1f80) || !field(country,0x18,id) || id!=lane.country)
         return fail("domestic lane country is not current");
       std::array<uint8_t,0x18> header{};
       if(country>UINT64_MAX-0x3b8 || !read(country+0x3a0,header.data(),header.size()) ||
@@ -144,15 +145,15 @@ std::optional<NativeDomesticSources> DecodeNativeDomesticSources(const Reader& r
   }
   uint64_t root=0,machine=0,world=0,manager=0,type=0,provinces=0;
   uint32_t provinceCap=0,provinceCount=0;
-  if(!field(module,0x05c3ef90,root) || !field(root,0,type) || type!=module+0x04689518 ||
-     !field(root,0x608,machine) || !field(machine,0,type) || type!=module+0x04756690 ||
-     !field(machine,0x120,world) || !field(world,0,type) || type!=module+0x046b7e30 ||
+  if(!field(module,ProfileValue(0x05c3ef90,0x05c70d70),root) || !field(root,0,type) || type!=module+ProfileValue(0x04689518,0x046b16e8) ||
+     !field(root,0x608,machine) || !field(machine,0,type) || type!=module+ProfileValue(0x04756690,0x0476fd80) ||
+     !field(machine,0x120,world) || !field(world,0,type) || type!=module+ProfileValue(0x046b7e30,0x046e1030) ||
      !field(machine,0xb0,provinces) || !field(machine,0xb8,provinceCap) ||
      !field(machine,0xbc,provinceCount) || provinceCount>provinceCap || provinceCap>131072 ||
      !provinceCount || world>UINT64_MAX-0x5028)
     return fail("current domestic travel/province manager unavailable");
   manager=world+0x5028;
-  if(!field(manager,0,type) || type!=module+0x046da8c0)return fail("invalid current travel network manager");
+  if(!field(manager,0,type) || type!=module+ProfileValue(0x046da8c0,0x046ff330))return fail("invalid current travel network manager");
   std::map<uint16_t,uint32_t> provinceStates;
   auto provinceState=[&](uint16_t id)->std::optional<uint32_t>{
     if(!id || id>=provinceCount)return {};
@@ -162,7 +163,7 @@ std::optional<NativeDomesticSources> DecodeNativeDomesticSources(const Reader& r
     }
     uint64_t object=0,vt=0;int32_t state=-1;
     if(!field(provinces,uint64_t(id)*8,object) || !object || !field(object,0,vt) ||
-       vt!=module+0x046d4610 || !field(object,0x18,state) || state==-1 ||
+       vt!=module+ProfileValue(0x046d4610,0x046fd0d0) || !field(object,0x18,state) || state==-1 ||
        !markets.count(uint32_t(state))){provinceStates.emplace(id,UINT32_MAX);return {};}
     provinceStates.emplace(id,uint32_t(state));
     return uint32_t(state);

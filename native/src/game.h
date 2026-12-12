@@ -50,7 +50,7 @@ class Game {
 
   // Adapter only: CopyNativeSnapshot already owns the native access scope and
   // validates the original live vector/strait handles before this read-only call.
-  uint64_t SelectTradePath(uint64_t worldMarket,uint32_t source,uint32_t destination) const;
+  uint64_t SelectTradePath(uint64_t worldMarket,uint32_t source,uint32_t destination,uint64_t country) const;
   std::optional<uint32_t> WorldMarketHub(uint64_t state) const;
 
   void* ResolveArrowType(const char* name, std::string* error);

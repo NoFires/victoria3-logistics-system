@@ -6,17 +6,17 @@ fixture stubs; this does not prove a game access lease. Other unrelated reserved
 """
 import argparse
 import ctypes as c
-import hashlib
+from native_profile import verified_profile
 from pathlib import Path
-import re
 import struct
 
 
-def run(exe):
+def run(exe, version='1.15.1'):
     data = exe.read_bytes()
-    profile = (Path(__file__).resolve().parents[1] / 'native/src/offsets.h').read_text('utf-8')
-    expected = re.search(r'kExpectedExeSha256\s*=\s*"([0-9a-f]{64})"', profile).group(1)
-    assert hashlib.sha256(data).hexdigest() == expected, 'unsupported executable; no native bytes executed'
+    expected, profile = verified_profile(data, version)
+    updated = version == '1.15.3'
+    getter = 0xd1b040 if updated else 0xd0f140
+    assert f'0x{getter:08X}' in profile
     pe = struct.unpack_from('<I', data, 0x3c)[0]
     machine, sections = struct.unpack_from('<HH', data, pe + 4)
     optional_size = struct.unpack_from('<H', data, pe + 20)[0]
@@ -50,33 +50,59 @@ def run(exe):
         c.memmove(address, raw, len(raw))
 
     try:
-        for rva, start, size in [(0xb0c000, 0xb0cf60, 0xb2), (0xd06000, 0xd06a90, 0x8fb),
-                                 (0xd0f000, 0xd0f140, 0x2a8)]:
-            commit(rva, 0x2000)
-            c.memmove(base + start, code(start, size), size)
+        # 1.15.3 adds a country argument, owner-specific cached routes and toll exemptions.
+        # The original cost, cached selection and tariff code run against synthetic country objects.
+        if updated:
+            functions = [(0xb189d0, 0xb2), (0xd11c30, 0x948), (getter, 0x580),
+                         (0xf3e090, 0x232), (0x735ba0, 0xb2), (0x683330, 3)]
+            services = [(0xc965e0, '4889c8c3'),            # province token
+                        (0xf3c090, '0fb70289014889c8c3'),  # distinct owners
+                        (0xf3c440, '8b41183b42180f94c0c3')]  # exempt same owner
+            strait_slot = 0x5cac3d0
+            jitter_slot = 0x5c41028
+            constants = {0x5c41030: 100000000, 0x5c41008: 25000, 0x5c41038: 5000,
+                         jitter_slot: 0, 0x5c454f0: 0, 0x5c454e0: 5000,
+                         0x5c454d0: 10000, 0x5c454c8: 20000}
+        else:
+            functions = [(0xb0cf60, 0xb2), (0xd06a90, 0x8fb), (getter, 0x2a8)]
+            services = [(0xc8b140, '4889c8c3'), (0xf2b2e0, 'c701000000004889c8c3')]
+            strait_slot = 0x5c7a300
+            jitter_slot = 0x5c0f1b8
+            constants = {0x5c0f1c0: 100000000, 0x5c0f198: 25000, 0x5c0f1c8: 5000,
+                         jitter_slot: 0, 0x5c13348: 0, 0x5c13328: 5000,
+                         0x5c13310: 10000, 0x5c13308: 20000}
+        blocks = [(address, code(address, size)) for address, size in functions]
+        blocks.extend((address, bytes.fromhex(raw)) for address, raw in services)
+        pages = {page for start, raw in blocks
+                 for page in range(start & ~4095, start + len(raw), 4096)}
+        for page in pages:
+            commit(page, 4096)
+        for address, raw in blocks:
+            c.memmove(base + address, raw, len(raw))
+        for page in pages:
             previous = c.c_uint32()
-            assert kernel.VirtualProtect(base + rva, 0x2000, 0x20, c.byref(previous))
-            assert kernel.FlushInstructionCache(kernel.GetCurrentProcess(), base + rva, 0x2000)
-        # Fixture services return the passed province token and a valid owner.
-        for rva, stub in [(0xc8b000, bytes.fromhex('4889c8c3')),
-                          (0xf2b000, bytes.fromhex('c701000000004889c8c3'))]:
-            commit(rva, 0x1000)
-            target = rva + (0x140 if rva == 0xc8b000 else 0x2e0)
-            c.memmove(base + target, stub, len(stub))
-            previous = c.c_uint32()
-            assert kernel.VirtualProtect(base + rva, 0x1000, 0x20, c.byref(previous))
-            assert kernel.FlushInstructionCache(kernel.GetCurrentProcess(), base + rva, 0x1000)
-        for rva in [0x5c0f000, 0x5c13000, 0x5c7a000]:
-            commit(rva, 0x1000)
-        constants = {0x5c0f1c0: 100000000, 0x5c0f198: 25000, 0x5c0f1c8: 5000,
-                     0x5c0f1b8: 0, 0x5c13348: 0, 0x5c13328: 5000,
-                     0x5c13310: 10000, 0x5c13308: 20000}
+            assert kernel.VirtualProtect(base + page, 4096, 0x20, c.byref(previous))
+            assert kernel.FlushInstructionCache(kernel.GetCurrentProcess(), base + page, 4096)
+        for page in {address & ~4095 for address in [*constants, strait_slot]}:
+            commit(page, 4096)
+        countries = []
+        if updated:
+            commit(0x5c3e000, 4096)
+            directory = c.create_string_buffer(0x40)
+            records = c.create_string_buffer(48)
+            vtable = (c.c_uint64 * 2)(0, base + 0x683330)
+            countries = [c.create_string_buffer(0x30) for _ in range(3)]
+            put(base + 0x5c3e220, 'Q', c.addressof(directory))
+            put(c.addressof(directory) + 0x20, 'QII', c.addressof(records), 3, 3)
+            for index, country in enumerate(countries):
+                put(c.addressof(records) + index * 16 + 8, 'Q', c.addressof(country))
+                put(c.addressof(country) + 0x10, 'QI', c.addressof(vtable), index)
         for rva, value in constants.items():
             put(base + rva, 'q', value)
         database = c.create_string_buffer(0x40)
         entries = c.create_string_buffer(32)
         objects = [c.create_string_buffer(0x130) for _ in range(2)]
-        put(base + 0x5c7a300, 'Q', c.addressof(database))
+        put(base + strait_slot, 'Q', c.addressof(database))
         put(c.addressof(database) + 0x20, 'Q', c.addressof(entries))
         put(c.addressof(database) + 0x2c, 'I', 2)
         ids = [0, 0x7f000001]
@@ -88,7 +114,8 @@ def run(exe):
         for obj, definition in zip(objects, definitions):
             put(c.addressof(obj) + 0x120, 'Q', c.addressof(definition))
             put(c.addressof(definition) + 0x40, 'HH', 1, 2)
-        select = c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_uint32, c.c_uint32)(base + 0xd0f140)
+        extra = [c.c_void_p] if updated else []
+        select = c.WINFUNCTYPE(c.c_void_p, c.c_void_p, c.c_uint32, c.c_uint32, *extra)(base + getter)
 
         def hash_id(value):
             result = 0x811c9dc5
@@ -98,14 +125,14 @@ def run(exe):
 
         cases = 0
 
-        def exercise(distances, passages, modes, expected_index, endpoints=(0, 0xab000801), jitter=0):
+        def exercise(distances, passages, modes, expected_index, endpoints=(0, 0xab000801), jitter=0, trader=0, cached=None):
             nonlocal cases
             paths = c.create_string_buffer(len(distances) * 0x38)
             vector = c.create_string_buffer(0x18)
-            put(base + 0x5c0f1b8, 'q', jitter)
+            put(base + jitter_slot, 'q', jitter)
             market = c.create_string_buffer(0x320)
             groups = c.create_string_buffer(4 * 0x18)
-            group = c.create_string_buffer(0x48)
+            group = c.create_string_buffer(0x70 if updated else 0x48)
             destinations = c.create_string_buffer(4 * 0x28)
             source, destination = endpoints
             put(c.addressof(market) + 0x300, 'Q', c.addressof(groups))
@@ -132,9 +159,24 @@ def run(exe):
             put(c.addressof(vector), 'QII', c.addressof(paths), len(distances), len(distances))
             put(at + 0x10, 'QII', c.addressof(paths), len(distances), len(distances))
             watched = [database, entries, *objects, *definitions, market, groups, group, destinations, paths, vector, *lists]
+            args = []
+            if updated:
+                args.append(c.addressof(countries[trader]))
+                cache = c.create_string_buffer(4 * 0x28)
+                put(c.addressof(group) + 0x50, 'Q', c.addressof(cache))
+                put(c.addressof(group) + 0x5c, 'I', 1)
+                watched.extend([directory, records, vtable, *countries, cache])
+                if cached is not None:
+                    value = c.create_string_buffer(16)
+                    put(c.addressof(value), 'II', *cached)
+                    row = c.addressof(cache) + (hash_id(destination) & 1) * 0x28
+                    put(row + 4, 'B', 1)
+                    put(row + 8, 'I', destination)
+                    put(row + 0x10, 'QII', c.addressof(value), 1, 1)
+                    watched.append(value)
             before = [bytes(value) for value in watched]
             constant_before = [c.string_at(base + rva, 8) for rva in constants]
-            chosen = select(c.addressof(market), source, destination)
+            chosen = select(c.addressof(market), source, destination, *args)
             assert chosen == c.addressof(paths) + expected_index * 0x38, (distances, passages, modes, expected_index)
             assert [bytes(value) for value in watched] == before, 'selector modified borrowed input'
             assert [c.string_at(base + rva, 8) for rva in constants] == constant_before, 'selector modified costs'
@@ -157,6 +199,13 @@ def run(exe):
         # Changing the same current strait can reverse the selected native path.
         exercise([100000000, 400000000], [[1], []], [(0, 0), (0, 0)], 0)
         exercise([100000000, 400000000], [[1], []], [(0, 0), (3, 3)], 1)
+        if updated:
+            # Only the first shore charges a toll. Trader 1 is exempt, trader 2 still pays.
+            exercise([100000000, 400000000], [[1], []], [(0, 0), (3, 0)], 1, trader=2)
+            exercise([100000000, 400000000], [[1], []], [(0, 0), (3, 0)], 0, trader=1)
+            for trader, choice, expected_index in [(0, 1, 1), (1, 1, 0), (0, 2, 0)]:
+                exercise([100000000, 400000000], [[], []], [(0, 0)] * 2, expected_index,
+                         trader=trader, cached=(0, choice))
         # Independent oracle for the newly added endpoint-seeded tie jitter.
         for source, destination in [(0, 1), (0xab000801, 0x12000002), (1, 0)]:
             a, b = hash_id(source), hash_id(destination)
@@ -179,4 +228,6 @@ def run(exe):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--exe', type=Path, default=Path(r'C:\Program Files (x86)\Steam\steamapps\common\Victoria 3\binaries\victoria3.exe'))
-    run(parser.parse_args().exe)
+    parser.add_argument('--profile', choices=('1.15.1', '1.15.3'), default='1.15.3')
+    args = parser.parse_args()
+    run(args.exe, args.profile)

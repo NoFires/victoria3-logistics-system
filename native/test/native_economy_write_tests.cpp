@@ -1,3 +1,4 @@
+#include "profile.h"
 #include "native_economy_write.h"
 #include <cstdio>
 #include <cstdlib>
@@ -126,26 +127,41 @@ int main() {
   };
   StateEconomyWriteEntry order{};
   order.settledTransportFixed = 2500000;
+  constexpr uint32_t localPrices = ProfileValue(0xA10, 0x9E8);
   counter(0xD0, 0, 5000000);
+  counter(0x80, 0, 1000000);
   counter(0x170, 0, 1000000);
   counter(0x1D0, 100000000, 0);
-  counter(0xA10, 4000000, 3000000);
+  counter(localPrices, 4000000, 3000000);
   auto live = [&] { return LiveTransportOrderFixed(read, stateObj, 2, 1, order); };
   CHECK(live() == 2500000);
+  // Native modifiers and other orders already occupy part or all of the 50 offered.
+  counter(0x80, 0, 4500000);
+  CHECK(live() == 500000);
+  counter(0x80, 0, 5000000);
+  CHECK(live() == 0);
+  counter(0x80, 0, 5000001);
+  CHECK(live() == 0);
+  mem.erase(stateObj + 0x80);
+  CHECK(live() == 0);
+  put(stateObj + 0x80, std::array<uint8_t, 0x30>{});
+  put(stateObj + 0x170, std::array<uint8_t, 0x30>{});
+  CHECK(live() == 2500000);
+  counter(0x80, 0, 1000000);
   counter(0x170, 0, 4999999);
   CHECK(live() == 1);
   counter(0x170, 0, 1000000);
-  counter(0xA10, 3750000, 3000000);
+  counter(localPrices, 3750000, 3000000);
   CHECK(live() == 0);
   order.transitTransportFixed = 2500000;
   CHECK(live() == 2499999);
-  counter(0xA10, 3750000, 3000001);
+  counter(localPrices, 3750000, 3000001);
   CHECK(live() == 2499999);
-  counter(0xA10, 3750000, 3000002);
+  counter(localPrices, 3750000, 3000002);
   CHECK(live() == 2499998);
-  counter(0xA10, 0, 3000000);
+  counter(localPrices, 0, 3000000);
   CHECK(live() == 0);
-  counter(0xA10, 4000000, 3000000);
+  counter(localPrices, 4000000, 3000000);
   CHECK(!LiveTransportOrderFixed(read, stateObj, 2, 2, order));
   CHECK(!LiveTransportOrderFixed(read, stateObj, 129, 1, order));
   for (auto field : {0x10, 0x14, 0x20}) {
@@ -162,24 +178,89 @@ int main() {
   CHECK(detail::BuildingSalesFixed(values, values, 2) == 0);
   CHECK(detail::BuildingSalesFixed({50000, 50000}, {1, 1}, 2) == 1);
 
-  put(module + 0x05C3EF90ull, root);
-  put(root, module + 0x04689518ull);
+  put(module + ProfileValue(0x05C3EF90, 0x05C70D70), root);
+  put(root, module + ProfileValue(0x04689518, 0x046B16E8));
   put(root + 0x588, uint32_t(4));
   put(root + 0x608, machine);
   put(machine + 0x120, world);
   put(machine + 0x148, uint8_t(0)); // singleplayer
-  put(module + 0x05C0DCB8ull, stateDb);
+  put(module + ProfileValue(0x05C0DCB8, 0x05C3FA90), stateDb);
   put(stateDb + 0x20, table);
   put(stateDb + 0x2C, uint32_t(16));
   const uint32_t fullHandle = (2u << 24) | 5u;
   put(table + 8 + 5ull * 16ull, stateObj);
-  put(stateObj, module + 0x046E3868ull);
+  put(stateObj, module + ProfileValue(0x046E3868, 0x0470D468));
   put(stateObj + 8, fullHandle);
 
+  // One railway with 17 orders for sale, less than the state's 40 spare orders.
+  // A missing database or a misread presence bit would instead yield 0 or 40.
+  constexpr uint64_t node = 0xA0000, bucket = 0xB0000, buildings = 0xC0000, railway = 0xD0000,
+                     type = 0xE0000, econ = 0xF0000, chunk = 0x100000;
+  put(module + ProfileValue(0x0540B430, 0x0543A3C4), uint16_t(153));
+  put(module + ProfileValue(0x0540B38C, 0x0543A388), uint16_t(154));
+  put(module + ProfileValue(0x0540B3C4, 0x0543A404), uint16_t(155));
+  put(stateObj + 0x58, int64_t(81000));
+  put(stateObj + 0x60, int64_t(75000));
+  put(stateObj + 0x68, int64_t(62000));
+  put(stateObj + ProfileValue(0x1DC0, 0x1D98), int64_t(6400000));
+  put(stateObj + ProfileValue(0x1DF0, 0x1DC8), int64_t(2100000));
+  put(stateObj + ProfileValue(0x1950, 0x1928), node);
+  put(node + 0x10, std::array<uint8_t, 0x20>{});
+  counter(0x170, 0, 1000000);
+  put(world + 0x2DB8 + 0x30, bucket);
+  put(world + 0x2DB8 + 0x3C, int32_t(0));
+  put(bucket, std::array<uint8_t, 0x28>{});
+  put(bucket + 4, uint8_t(1));
+  put(bucket + 8, fullHandle);
+  put(bucket + 0x10, bucket + 0x40);
+  put(bucket + 0x18, uint32_t(1));
+  put(bucket + 0x1C, uint32_t(1));
+  put(bucket + 0x40, uint32_t(33));
+  put(module + ProfileValue(0x05C7A4E8, 0x05CAC5B8), buildings);
+  put(buildings + 0x20, buildings + 0x100);
+  put(buildings + 0x2C, uint32_t(34));
+  put(buildings + 0x100 + 33 * 16 + 4, uint32_t(0));
+  put(buildings + 0x100 + 33 * 16 + 8, railway);
+  put(railway + 0xE8, int32_t(1));
+  put(railway + 0xF0, type);
+  put(type + 0x18, type + 0x40);
+  put(type + 0x20, uint64_t(0));
+  put(type + 0x28, uint64_t(16));
+  put(type + 0x30, uint64_t(31));
+  for (size_t i = 0; i < 16; ++i) mem[type + 0x40 + i] = "building_railway"[i];
+  put(module + ProfileValue(0x05C7AEC0, 0x05CACD38), econ);
+  put(econ, econ + 0x100);
+  put(econ + 0x104, uint32_t(2));
+  put(econ + 0x18, uint64_t(34));
+  put(econ + 0x80, econ + 0x200);
+  put(econ + 0x200, chunk);
+  counter(chunk + 33 * 0xB0 + 0x50 - stateObj, 0, 1700000);
+  const std::vector<GoodsMetadata> goods{{0, "grain"}, {1, "transportation"}};
+  auto decode = [&] {
+    return DecodeNativeStateCapacities(read, module, world, {{fullHandle}}, goods, [] { return true; });
+  };
+  const auto capacities = decode();
+  CHECK(capacities && capacities->size() == 1);
+  const auto& capacity = capacities->front();
+  CHECK(capacity.grossInfrastructureFixed == 6400000 && capacity.infrastructureUsageFixed == 2100000);
+  CHECK(capacity.localTransPriceFixed == 3000000 && capacity.stateOutputValueFixed == 4000000000LL);
+  CHECK(capacity.availableTransportSupplyFixed == 1700000);
+  mem.erase(stateObj + ProfileValue(0x1DF0, 0x1DC8));
+  CHECK(!decode());
+
   uint32_t outId = 0;
+#if defined(FREIGHT_PROFILE_1153)
+  constexpr uint64_t multiplayer = module + 0x05C9D6D0;
+  CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
+  put(multiplayer, uint32_t(0x100));
+  CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
+  put(multiplayer, uint32_t(1));
+  CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
+  put(multiplayer, uint32_t(0));
+#endif
   CHECK(ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId) && outId == fullHandle);
 
-  // Multiplayer session -> strictly refused!
+  // The additional machine flag must also be clear.
   put(machine + 0x148, uint8_t(1));
   CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
   put(machine + 0x148, uint8_t(0));

@@ -20,7 +20,7 @@ struct Fixture {
     Put(root+0x10,gfx);Put(gfx,module+kRvaInterfaceGfxVtable);Put(gfx+0x20,handler);
     Put(handler,module+kRvaInterfaceHandlerVtable);Put(handler+0xe8,handler+0xe8);
     Put(handler+0xf0,panels);Put(handler+0xfc,int32_t(56));Put(panels+14*8,panel);
-    Put(panel,module+0x04888F80);Text(panel,8,"states_panel");Text(panel,0x30,"default");
+    Put(panel,module+ProfileValue(0x04888F80,0x048B30F8));Text(panel,8,"states_panel");Text(panel,0x30,"default");
     Put(panel+0x70,uint32_t(UINT32_MAX));Put(handler+0xe8+0x40,uint8_t(1));
     Put(handler+0xe8+0x20,history);
   }
@@ -50,6 +50,7 @@ int main(){
   f=Fixture();f.Put(Fixture::handler+0xe8,uint64_t(0));Check(!f.Decode().available,"wrong bar ownership rejected");
   f=Fixture();f.Put(Fixture::panels+14*8,uint64_t(UINT64_MAX-3));Check(!f.Decode().available,"overflowing panel pointer rejected");
   f=Fixture();f.Put(Fixture::panel,Fixture::module+kRvaMarketPanelVtable);Check(!f.Decode().available,"market object cannot masquerade as state panel");
+  f=Fixture();f.Put(Fixture::panel,Fixture::module+ProfileValue(0x048B30F8,0x04888F80));Check(!f.Decode().available,"state panel from a different build rejected");
   f=Fixture();f.Text(Fixture::panel,8,"market_panel");Check(!f.Decode().available,"panel name checked independently of vtable");
   f=Fixture();f.Open(UINT32_MAX);s=f.Decode();Check(!s.available && s.state==UINT32_MAX && s.tab.empty(),"invalid open ID clears partial output");
   for(int32_t count:{-1,1000001}){f=Fixture();f.Put(Fixture::handler+0xe8+0x2c,count);Check(!f.Decode().available,"unbounded history rejected");}
@@ -82,15 +83,18 @@ int main(){
   Check(!DecodeNativeStatePanel([](auto,auto,auto){return true;},UINT64_MAX).available,"invalid module rejected before reads");
   f=Fixture();
   constexpr auto nativeState=Fixture::machine,definition=Fixture::panel;
-  f.Put(nativeState+8,uint32_t(433));f.Put(nativeState+0xf10,definition);
-  f.Put(definition,Fixture::module+0x046E3410);f.Put(definition+0x10,uint32_t(17));
+  f.Put(nativeState+8,uint32_t(433));f.Put(nativeState+ProfileValue(0xf10,0xee8),definition);
+  f.Put(definition,Fixture::module+ProfileValue(0x046E3410,0x0470CFA0));f.Put(definition+0x10,uint32_t(17));
   f.Text(definition,0x18,"STATE_MIDLANDS");
   auto regionKey=[&](){return DecodeNativeStateRegionKey([&](auto a,auto p,auto n){return f.Read(a,p,n);},Fixture::module,nativeState,433);};
   Check(regionKey()=="STATE_MIDLANDS","runtime state433 and definition17 resolve a key, not guessed map ID433 or17");
+  f.Put(definition,Fixture::module+ProfileValue(0x0470CFA0,0x046E3410));
+  Check(!regionKey(),"state region from another build rejected");
+  f.Put(definition,Fixture::module+ProfileValue(0x046E3410,0x0470CFA0));
   f.Put(nativeState+8,uint32_t(434));Check(!regionKey(),"wrong native state identity rejects region key");
   f.Put(nativeState+8,uint32_t(433));f.Put(definition,Fixture::module+kRvaMarketPanelVtable);
   Check(!regionKey(),"wrong region definition type rejected");
-  f.Put(definition,Fixture::module+0x046E3410);f.Text(definition,0x18,"STATE_CUSTOM_MOD_LONG_REGION");
+  f.Put(definition,Fixture::module+ProfileValue(0x046E3410,0x0470CFA0));f.Text(definition,0x18,"STATE_CUSTOM_MOD_LONG_REGION");
   Check(regionKey()=="STATE_CUSTOM_MOD_LONG_REGION","custom map keys and heap strings do not rely on vanilla numeric IDs");
   reads=0;
   auto changedKey=DecodeNativeStateRegionKey([&](auto a,auto p,auto n){

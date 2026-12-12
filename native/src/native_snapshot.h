@@ -177,7 +177,7 @@ class NativeSnapshotMailbox {
 inline std::shared_ptr<const NativeCaptureResult> CopyNativeSnapshot(
     const GoodsMemoryReader& memory,uint64_t module,uint64_t tlsArray,uint64_t caller,
     const NativeCaptureRequest& request,uint64_t revision,const std::function<bool()>& current,std::string* error=nullptr,
-    const std::function<uint64_t(uint64_t,uint32_t,uint32_t)>& select={},
+    const NativeTradeSelector& select={},
     const std::function<std::optional<bool>(uint64_t,uint64_t)>& selectAccess={},
     const NativeLaneAccessInput* laneAccess=nullptr,
     const std::function<std::optional<uint32_t>(uint64_t)>& selectHub={}) {

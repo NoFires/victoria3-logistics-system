@@ -1,6 +1,7 @@
 # Build the Ironroad loader DLL with the local MSYS2 UCRT64 toolchain.
 # Usage:  powershell -ExecutionPolicy Bypass -File native\build.ps1 [-Clean]
-param([switch]$Clean, [switch]$ResourcesOnly)
+param([switch]$Clean, [switch]$ResourcesOnly, [switch]$Offline,
+      [ValidateSet('1.15.1','1.15.3')][string]$Profile = '1.15.3')
 
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -13,6 +14,11 @@ $env:Path = "$tools;$env:Path"
 
 $build = Join-Path $here 'build'
 $dist = Join-Path $root 'dist'
+if ($Profile -eq '1.15.1' -and !$Offline) { $build = Join-Path $build "release-$Profile" }
+if ($Offline) {
+  $build = Join-Path $build "offline-$Profile"
+  $dist = Join-Path $build 'dist'
+}
 if ($Clean -and (Test-Path $build)) { Remove-Item -Recurse -Force $build }
 New-Item -ItemType Directory -Force $build, $dist | Out-Null
 
@@ -24,6 +30,7 @@ $cxxflags = @(
   "-I$here\third_party\minhook"
 )
 
+if ($Profile -eq '1.15.3') { $cxxflags += '-DFREIGHT_PROFILE_1153' }
 $objects = @()
 
 function Compile-Cxx($src, $obj) {

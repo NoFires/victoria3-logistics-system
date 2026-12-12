@@ -1351,7 +1351,7 @@ bool Overlay::Install(std::string* error) {
     } else {
       V3_ERR("native hook creation failed");
     }
-    if (m_settings.probeEconomy) {
+    if (m_settings.probeEconomy && kNativeDiagnosticsVerified) {
       void* target = base + 0x019791F0;
       if (MH_CreateHook(target, (LPVOID)&EconomyCallbackThunk,
                         (LPVOID*)&g_origEconomyCallback) == MH_OK &&
@@ -1837,10 +1837,8 @@ bool Overlay::UploadRibbon(size_t index, const RibbonGeometry& geometry) {
   if (m_nativePoolDeviceChanged || !m_device || FAILED(m_device->GetDeviceRemovedReason())) return false;
   if (!m_nativePoolDevice) {
     SIZE_T copied=0;
-    // 1.15.0: the live graphics identity global moved to 0x05c3f428 (the same
-    // address ValidateNativeArrowLeases checks); 1.13's 0x0592d5c8 now holds
-    // unrelated data, so reading it made every reload look like a device change.
-    if (!ReadProcessMemory(GetCurrentProcess(),game.Base()+0x05c3f428,&m_nativePoolGraphics,
+    // Capture the same profile-specific device identity used by ValidateNativeArrowLeases.
+    if (!ReadProcessMemory(GetCurrentProcess(),game.Base()+kRvaArrowGraphics,&m_nativePoolGraphics,
                            sizeof(m_nativePoolGraphics),&copied) ||
         copied!=sizeof(m_nativePoolGraphics) || !m_nativePoolGraphics) return false;
     m_nativePoolDevice=m_device;
@@ -1906,7 +1904,7 @@ bool Overlay::RecoverNativeWorld() {
         ReadProcessMemory(GetCurrentProcess(),(const void*)address,out,bytes,&copied) && copied==bytes;
   };
   if (m_slots.empty()) {
-    if (!reader((uint64_t)Game::Instance().Base()+0x05c3f428,&m_nativePoolGraphics,8)) return false;
+    if (!reader((uint64_t)Game::Instance().Base()+kRvaArrowGraphics,&m_nativePoolGraphics,8)) return false;
     m_nativePoolDevice=m_device;
   }
   std::vector<NativeArrowLease> leases;
@@ -1965,7 +1963,7 @@ void Overlay::OnRenderPass(void* ctx) {
   if (!game.IsArrowSubmissionPass(ctx)) return;
   uint64_t graphics=0;SIZE_T graphicsBytes=0;
   const bool graphicsCurrent=!m_nativePoolDevice ||
-      (ReadProcessMemory(GetCurrentProcess(),game.Base()+0x05c3f428,&graphics,sizeof(graphics),&graphicsBytes) &&
+      (ReadProcessMemory(GetCurrentProcess(),game.Base()+kRvaArrowGraphics,&graphics,sizeof(graphics),&graphicsBytes) &&
        graphicsBytes==sizeof(graphics) && graphics==m_nativePoolGraphics);
   // Cached geometry also needs this check when the world itself did not change.
   // A new/lost device must never receive old native buffers through cache hits.
@@ -2950,12 +2948,9 @@ void Overlay::CopyAtNativeScopeEnd(uint64_t caller) {
   const uint64_t revision=++m_economyRevision;
   auto copy=CopyNativeSnapshot(memory,base,tls,caller,*request,revision,[&]{
     return m_snapshotMailbox.Current(request) && request->world==m_economyWorld.load();
-  },&why,[](uint64_t worldMarket,uint32_t source,uint32_t destination){
-    return Game::Instance().SelectTradePath(worldMarket,source,destination);
+  },&why,[](uint64_t worldMarket,uint32_t source,uint32_t destination,uint64_t country){
+    return Game::Instance().SelectTradePath(worldMarket,source,destination,country);
   },{},nullptr,[](uint64_t state){return Game::Instance().WorldMarketHub(state);});
-  // 1.15.0: the original full getter takes (world object, source, destination);
-  // the previous descriptor-level entry is not used. The per-state hub getter
-  // supplies the current center instead of a stale group representative.
   if(!copy){
     m_snapshotMailbox.Fail(request,revision,why);
     static std::string lastError;
@@ -2975,9 +2970,11 @@ void Overlay::CopyAtNativeScopeEnd(uint64_t caller) {
     for(const auto& group:trade.groups)for(const auto& dest:group.destinations){
       ++destinations;alternatives+=dest.candidates.size();selected+=dest.selected.has_value();
     }
-    V3_INFO("native trade copied: world=%llu revision=%llu groups=%zu destinations=%zu alternatives=%zu selected=%zu pairs=%zu straits=%zu",
+    const auto peerChoices=std::count_if(trade.statePairs.begin(),trade.statePairs.end(),
+        [](const auto& pair){return pair.selectedPath.has_value();});
+    V3_INFO("native trade copied: world=%llu revision=%llu groups=%zu destinations=%zu alternatives=%zu selected=%zu pairs=%zu straits=%zu peer_choices=%zu grouped_check=%d",
         (unsigned long long)request->world,(unsigned long long)revision,trade.groups.size(),destinations,
-        alternatives,selected,trade.statePairs.size(),trade.straits.size());
+        alternatives,selected,trade.statePairs.size(),trade.straits.size(),size_t(peerChoices),int(trade.hasGroupedExports));
     const auto& geometry=*trade.geometry;
     V3_INFO("native spline geometry copied: map=%ux%u points=%zu segments=%zu connections=%zu",
         geometry.width,geometry.height,geometry.points.size(),geometry.strips.size(),geometry.connections.size());
@@ -3089,7 +3086,7 @@ void Overlay::CollectRealEconomy() {
     }
     V3_INFO("real economy market ids: %s", list.c_str());
   }
-  if (m_settings.probeRegistry) {
+  if (m_settings.probeRegistry && kNativeDiagnosticsVerified) {
     static std::atomic<bool> dumpedRegistry{false};
     if (!dumpedRegistry.exchange(true)) {
       const uintptr_t registry = reinterpret_cast<uintptr_t>(base) + 0x59FD648;

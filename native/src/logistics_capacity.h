@@ -20,6 +20,7 @@ struct LogisticsCapacityParams {
   double impactMin = 0.15;
   double laSmoothTarget = 0.0;
   double maxLaStep = 0.10;
+  bool operator==(const LogisticsCapacityParams&) const = default;
   double RailPerTransport() const { return 1.0 / transportPerFreight; }
 };
 
