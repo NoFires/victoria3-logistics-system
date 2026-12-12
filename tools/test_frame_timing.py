@@ -12,6 +12,13 @@ def rejected(action):
     raise AssertionError('Invalid frame sample accepted')
 
 first = row()
+mapped = first.replace("FRAME PERF", "MAP PERF")
+mixed = first + '\n' + mapped.replace('world=1','world=2')
+assert summarize(read_intervals(mixed))['world'] == 1
+assert summarize(read_intervals(mixed, map_pass=True), map_pass=True)['world'] == 2
+assert "map" in summarize(read_intervals(mapped, map_pass=True), map_pass=True)['metric']
+assert not read_intervals(mapped) and not read_intervals(first, map_pass=True)
+rejected(lambda: read_intervals(mapped[:-1], map_pass=True))
 values = read_intervals(first)
 report = summarize(values)
 assert report['frames'] == 64 and report['seconds'] == 2.080

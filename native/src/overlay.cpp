@@ -1961,6 +1961,15 @@ void Overlay::OnRenderPass(void* ctx) {
   // state. Selecting the first callback consumed the frame's only submission
   // before the vanilla arrow stage (observed 0/1/0) ever ran.
   if (!game.IsArrowSubmissionPass(ctx)) return;
+  // An isolated desktop can receive only DXGI_PRESENT_TEST while the map still renders.
+  // Keep a separate clock at the same stage for both closed and open panels.
+  if (m_frameTiming) {
+    static thread_local uint64_t lastFrame = UINT64_MAX;
+    if (lastFrame != game.Frame()) {
+      lastFrame = game.Frame();
+      RecordFrameTiming(m_swap,0,true);
+    }
+  }
   uint64_t graphics=0;SIZE_T graphicsBytes=0;
   const bool graphicsCurrent=!m_nativePoolDevice ||
       (ReadProcessMemory(GetCurrentProcess(),game.Base()+kRvaArrowGraphics,&graphics,sizeof(graphics),&graphicsBytes) &&
@@ -2180,17 +2189,18 @@ HRESULT WINAPI Overlay::Present1Thunk(IDXGISwapChain1* self, UINT sync, UINT fla
   return ((FnPresent1)o.m_origPresent1)(self, sync, flags, params);
 }
 
-void Overlay::RecordFrameTiming(IDXGISwapChain* swap,UINT flags) {
+void Overlay::RecordFrameTiming(IDXGISwapChain* swap,UINT flags,bool mapPass) {
   if((flags&DXGI_PRESENT_TEST) || !m_imguiReady || swap!=m_swap)return;
-  static thread_local FrameTimingSamples samples;
+  static thread_local FrameTimingSamples presentSamples,mapSamples;
+  auto& samples=mapPass?mapSamples:presentSamples;
   LARGE_INTEGER now{};
   if(!QueryPerformanceCounter(&now) || now.QuadPart<=0){samples.Reset();return;}
   const auto world=m_economyWorld.load();
   if(!samples.Push(reinterpret_cast<uintptr_t>(swap),world,uint64_t(now.QuadPart)))return;
   std::string raw;raw.reserve(1408);
   for(uint64_t tick:samples.ticks){if(!raw.empty())raw+=',';raw+=std::to_string(tick);}
-  V3_INFO("FRAME PERF thread=%lu world=%llu swap=%p frequency=%llu begin=%llu end=%llu count=64 ticks=%s",
-      GetCurrentThreadId(),(unsigned long long)world,swap,(unsigned long long)m_frameTimingFrequency,
+  V3_INFO("%s PERF thread=%lu world=%llu swap=%p frequency=%llu begin=%llu end=%llu count=64 ticks=%s",
+      mapPass?"MAP":"FRAME",GetCurrentThreadId(),(unsigned long long)world,swap,(unsigned long long)m_frameTimingFrequency,
       (unsigned long long)samples.begin,(unsigned long long)samples.end,raw.c_str());
 }
 

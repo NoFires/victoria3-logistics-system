@@ -118,7 +118,7 @@ class Overlay {
   void DebugReadbackOnce();
   bool IsMainSwapchain(IDXGISwapChain* swap);
   void ReinitForSwapchain(IDXGISwapChain* swap);
-  void RecordFrameTiming(IDXGISwapChain* swap,UINT flags);
+  void RecordFrameTiming(IDXGISwapChain* swap,UINT flags,bool mapPass=false);
 
   static HRESULT WINAPI PresentThunk(IDXGISwapChain* self, UINT sync, UINT flags);
   static HRESULT WINAPI Present1Thunk(IDXGISwapChain1* self, UINT sync, UINT flags,

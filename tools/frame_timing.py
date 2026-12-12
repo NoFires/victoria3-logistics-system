@@ -1,16 +1,17 @@
-"""Analyze opt-in FRAME PERF raw QPC intervals (Present entry, not GPU time)."""
+"""Analyze opt-in Present or map-pass QPC intervals, never mixed or interpreted as GPU time."""
 import argparse
 import json
 import math
 from pathlib import Path
 import re
 
-ROW = re.compile(r'FRAME PERF thread=(\d+) world=(\d+) swap=(\S+) frequency=(\d+) begin=(\d+) end=(\d+) count=(\d+) ticks=([0-9,]+)$')
+ROW = re.compile(r'PERF thread=(\d+) world=(\d+) swap=(\S+) frequency=(\d+) begin=(\d+) end=(\d+) count=(\d+) ticks=([0-9,]+)$')
 
-def read_intervals(text):
+def read_intervals(text, map_pass=False):
+    label = 'MAP PERF thread=' if map_pass else 'FRAME PERF thread='
     intervals = []
     for line in text.splitlines():
-        if 'FRAME PERF thread=' not in line:
+        if label not in line:
             continue
         match = ROW.search(line)
         if not match:
@@ -26,7 +27,7 @@ def read_intervals(text):
             cursor += tick
     return intervals
 
-def summarize(intervals, start=None, end=None, minimum_seconds=0):
+def summarize(intervals, start=None, end=None, minimum_seconds=0, map_pass=False):
     selected = [r for r in intervals if (start is None or r[0] >= start) and (end is None or r[1] <= end)]
     if len(selected) < 2:
         raise ValueError('Insufficient complete frame intervals')
@@ -42,7 +43,8 @@ def summarize(intervals, start=None, end=None, minimum_seconds=0):
     values = sorted((r[1] - r[0]) * 1000 / frequency for r in selected)
     def percentile(p):
         return values[math.ceil(len(values) * p) - 1]
-    return dict(metric='Present-entry interval; not GPU execution or display latency', percentile='nearest rank',
+    metric = 'map pass interval' if map_pass else 'Present-entry interval'
+    return dict(metric=metric+'; not GPU execution or display latency', percentile='nearest rank',
                 frames=len(values), seconds=seconds, begin_qpc=selected[0][0], end_qpc=selected[-1][1],
                 frequency=frequency, thread=identity[1], world=identity[2], swap=identity[3],
                 mean_ms=sum(values) / len(values), p50_ms=percentile(.5), p95_ms=percentile(.95),
@@ -54,8 +56,10 @@ def main():
     parser.add_argument('--start-qpc', type=int)
     parser.add_argument('--end-qpc', type=int)
     parser.add_argument('--require-seconds', type=float, default=0)
+    parser.add_argument('--map-pass', action='store_true', help='Use the native map pass only')
     args = parser.parse_args()
-    print(json.dumps(summarize(read_intervals(args.log.read_text(encoding='utf-8')), args.start_qpc, args.end_qpc, args.require_seconds), indent=2))
+    print(json.dumps(summarize(read_intervals(args.log.read_text(encoding='utf-8'), args.map_pass),
+                               args.start_qpc, args.end_qpc, args.require_seconds, args.map_pass), indent=2))
 
 if __name__ == '__main__':
     main()
