@@ -176,7 +176,7 @@ class NativeSnapshotMailbox {
 // access window are validated. No GUI access or allocation solver runs here.
 inline std::shared_ptr<const NativeCaptureResult> CopyNativeSnapshot(
     const GoodsMemoryReader& memory,uint64_t module,uint64_t tlsArray,uint64_t caller,
-    const NativeCaptureRequest& request,uint64_t revision,const std::function<bool()>& current,std::string* error=nullptr,
+    NativeCaptureRequest request,uint64_t revision,const std::function<bool()>& current,std::string* error=nullptr,
     const NativeTradeSelector& select={},
     const std::function<std::optional<bool>(uint64_t,uint64_t)>& selectAccess={},
     const NativeLaneAccessInput* laneAccess=nullptr,
@@ -227,7 +227,7 @@ inline std::shared_ptr<const NativeCaptureResult> CopyNativeSnapshot(
   if(!capacities)return fail(why);
   trade->stateCapacities=std::move(*capacities);
   trade->capacityParams=request.capacityParams;
-  trade->previousLa=request.previousLa;
+  trade->previousLa=std::move(request.previousLa);
   // This capture marks only current own-state port transfers. The 1.15 regional
   // graphics-hub predicate still exists, but is not copied or used as landing permission here.
   for(const auto& transfer:trade->domestic->portTransfers)sea->stateHubs[transfer.state]=true;

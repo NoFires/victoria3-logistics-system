@@ -423,6 +423,57 @@ void TestBottleneckRemainingDemand() {
   CHECK(tie.allocated[3] == 1 && tie.cappedByGate[3] && !tie.cappedBySea[3]);
 }
 
+// Synthetic daily updates. Prices and sales are inputs; only prior LA feeds back.
+void TestTenYearCapacityShocks() {
+  v3::LogisticsCapacityParams p;
+  p.k1 = 20.0;
+  p.transportPerFreight = 0.05;
+  p.beta = 1.0;
+  p.maxLaStep = 0.10;
+  const v3::StateCapacityInput source{1, 100.0};
+  v3::StateCapacityInput dest{2, 15.0, 10.0}; // 100 free freight plus 20 per transport unit.
+  dest.previousLa = 1.0;
+  struct Year { double freight, supply; int64_t price, sales, expectedOrder; double expectedLa; };
+  constexpr Year years[] = {
+      {300, 15, 30, 100000, 10, 1},
+      {800, 15, 30, 100000, 15, 0.5}, // freight surge
+      {300, 15, 51, 100000,  0, 1},   // high price
+      {300, 15, 30,      0,  0, 1},
+      {300, 15, 30,  15000,  0, 1},   // exactly 2%
+      {300,  0, 30, 100000,  0, 1.0 / 3},
+      {300,  5, 30, 100000,  5, 2.0 / 3},
+      {300, 10, 30, 100000, 10, 1},
+      {300, 15, 30, 100000, 10, 1},
+      {300, 15, 30, 100000, 10, 1},
+  };
+  int oversold = 0, invalidShare = 0, wrongOrder = 0, wrongLa = 0;
+  for (const auto& y : years) {
+    dest.availableTransportSupply = y.supply;
+    dest.localTransPriceFixed = y.price * 100000;
+    dest.stateOutputValueFixed = y.sales * 100000;
+    const double startLa = *dest.previousLa;
+    for (int day = 1; day <= 365; ++day) {
+      auto result = v3::EvaluateLogisticsCapacity(p, {source, dest},
+          {{1, 1, 0, y.freight}, {2, 1, y.freight, 0}}, {{1, 1, 2, y.freight, {{1, false}, {2, false}}}});
+      if (!result) { CHECK(result.has_value()); return; }
+      const auto& st = result->states.at(2);
+      const auto order = st.plannedTransportFixed;
+      oversold += order > y.supply * 100000;
+      invalidShare += order > 0 && __int128(order) * y.price * 50 >= y.sales * 100000;
+      wrongOrder += order != y.expectedOrder * 100000;
+      const double reach = day * p.maxLaStep;
+      wrongLa += !Near(st.rawLa, y.expectedLa) ||
+                 !Near(st.dampedLa, std::clamp(y.expectedLa, startLa - reach, startLa + reach)) ||
+                 !Near(st.finalPriceImpact, st.dampedLa);
+      dest.previousLa = st.dampedLa;
+    }
+  }
+  CHECK(oversold == 0);
+  CHECK(invalidShare == 0);
+  CHECK(wrongOrder == 0);
+  CHECK(wrongLa == 0);
+}
+
 } // namespace
 
 int main() {
@@ -436,6 +487,7 @@ int main() {
   TestSeaGateAndBlockadeLandSubstitution();
   TestBetaZeroDampingAndSolverIntegration();
   TestDerivedMap48StateReplay();
+  TestTenYearCapacityShocks();
   std::printf("logistics_capacity_tests: %d passed, %d failed\n", g_passed, g_failed);
   return g_failed == 0 ? 0 : 1;
 }

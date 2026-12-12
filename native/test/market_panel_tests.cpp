@@ -57,7 +57,55 @@ struct Fixture {
   }
   auto Decode()const{return DecodeNativeMarketPanel([&](auto a,auto p,auto n){return Read(a,p,n);},module);}
 };
+void CheckMarketRows(){
+  Fixture f;f.Open();
+  constexpr int count=41; // R299 paused vanilla market
+  f.Put(Fixture::goodsRows+8,int32_t(count));f.Put(Fixture::goodsRows+12,int32_t(count));
+  for(int i=0;i<count;++i){
+    auto row=Fixture::row+0x20*i,definition=Fixture::definition+0x50*i;
+    f.Put(Fixture::rows+8*i,row);f.Put(row,Fixture::module+kRvaGuiGoodsVtable);
+    f.Put(row+0x10,definition);f.Put(row+0x18,UINT32_MAX);f.Put(row+0x1c,uint32_t(79));
+    f.Put(definition,Fixture::module+kRvaGoodVtable);f.Put(definition+0x10,uint32_t(count-1-i));
+    f.Put(definition+0x40,uint8_t(2));f.Put(definition+0x41,uint8_t(1));
+  }
+  int calls=0;
+  const auto result=DecodeNativeGoodsFilter([&](uint64_t a,void* p,size_t n){
+    ++calls;
+    if(a>=Fixture::rows && a<Fixture::row)Check(a+n<=Fixture::rows+8*count,"never read unused row slots");
+    if(a>=Fixture::row && a<Fixture::definition){
+      const auto off=(a-Fixture::row)%0x20;
+      Check(off+n<=8 || (off>=0x10 && off+n<=0x20),"skip unverified row bytes");
+    }
+    if(a>=Fixture::definition && a<Fixture::exclusions){
+      const auto off=(a-Fixture::definition)%0x50;
+      Check(off+n<=8 || (off>=0x10 && off+n<=0x14) || (off>=0x40 && off+n<=0x42),"skip unverified goods bytes");
+    }
+    return f.Read(a,p,n);
+  },Fixture::module,79,"",{});
+  Check(result.goods && result.goods->size()==count && result.goods->front()==0 && result.goods->back()==40,
+        "all 41 row identities survive the copy in sorted order");
+  std::printf("native filter 41 rows: %d reads (previously 786)\n",calls);
+  Check(calls<=460,"two passes use at most five reads per row plus table and cache");
+  for(uint64_t target:{Fixture::rows+8*40,Fixture::row+0x10,Fixture::row+0x18,Fixture::row+0x1c,
+                       Fixture::definition+0x40,Fixture::definition+0x41}){
+    int reads=0;
+    const auto changed=DecodeNativeMarketPanel([&](uint64_t a,void* p,size_t n){
+      if(target>=a && target-a<n && ++reads==2)f.bytes[target-Fixture::root]^=1;
+      return f.Read(a,p,n);
+    },Fixture::module);
+    Check(reads==2 && !changed.visibleGoods,"mutation in a grouped field rejects copied membership");
+    f.bytes[target-Fixture::root]^=1;
+  }
+  f.Put(Fixture::goodsRows,UINT64_MAX-8);
+  Check(!f.Decode().visibleGoods,"row table address overflow rejected");
+  f.Put(Fixture::goodsRows,Fixture::rows);
+  f.Put(Fixture::goodsRows+12,int32_t(count+1));
+  Check(!f.Decode().visibleGoods,"row count above capacity rejected");
+  f.Put(Fixture::goodsRows+8,int32_t(129));f.Put(Fixture::goodsRows+12,int32_t(129));
+  Check(!f.Decode().visibleGoods,"oversized row table rejected before copying");
+}
 int main(){
+  CheckMarketRows();
   Fixture f;auto s=f.Decode();Check(s.available && s.ingame && !s.marketOpen && s.market==UINT32_MAX && s.tab=="default","never-opened market is a known closed state");
   f.Open();s=f.Decode();Check(s.available && s.marketOpen && s.market==79 && s.tab=="ironroad_logistics","last native history entry identifies open market and heap tab key");
   Check(s.visibleGoods && *s.visibleGoods==std::vector<uint32_t>{7},"exact native cached row IDs reach copied UI state");

@@ -131,8 +131,6 @@ class Overlay {
   static void __fastcall StateUpdateAccessAndImpactThunk(void* stateMarketData);
   static void __fastcall StateRebuildOrdersThunk(void* stateMarketData, uint8_t flag);
   void EnsureEconomyWriteHooks();
-  std::shared_ptr<const EconomySnapshot> EnrichSnapshotCapacityParams(
-      const std::shared_ptr<const EconomySnapshot>& snapshot, const EconomySettings& settings);
   void RefreshEconomyWritePlan(const std::shared_ptr<const EconomySnapshot>& snapshot,
                                const EconomySettings& settings, uint64_t generation);
   void PollEconomyWritePlan();

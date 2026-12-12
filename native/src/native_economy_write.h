@@ -22,6 +22,16 @@ struct EconomySettings {
   float economyImpactMin = 0.15f;
   float economyMaxLaStep = 0.10f;
 
+  LogisticsCapacityParams CapacityParams() const {
+    LogisticsCapacityParams params;
+    params.k1 = std::max(0.0, double(economyK1));
+    params.transportPerFreight = std::clamp(double(economyTransportPerFreight), 0.01, 100.0);
+    params.beta = std::clamp(double(economyBeta), 0.0, 1.0);
+    params.impactMin = std::clamp(double(economyImpactMin), 0.0, 1.0);
+    params.maxLaStep = std::clamp(double(economyMaxLaStep), 0.01, 1.0);
+    return params;
+  }
+
   void Read(std::string_view key, std::string_view text) {
     auto number = [&](float lo, float hi, float fallback) {
       float value = 0;

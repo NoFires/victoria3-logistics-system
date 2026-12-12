@@ -2399,11 +2399,10 @@ void Overlay::OnPresent(IDXGISwapChain* swap) {
       m_passStableSince = 0;
     }
   }
-  EnsureBackbufferRtv(swap);
-  if (!m_rtv) return;
-
   wchar_t testbuf[8]{};
   if (GetEnvironmentVariableW(L"IRONROAD_CLEAR_TEST", testbuf, 8) > 0) {
+    EnsureBackbufferRtv(swap);
+    if (!m_rtv) return;
     const float magenta[4] = {1.0f, 0.0f, 1.0f, 1.0f};
     m_context->OMSetRenderTargets(1, &m_rtv, nullptr);
     m_context->ClearRenderTargetView(m_rtv, magenta);
@@ -2445,9 +2444,14 @@ void Overlay::OnPresent(IDXGISwapChain* swap) {
     }
   }
 
-  m_context->OMSetRenderTargets(1, &m_rtv, nullptr);
-  m_context->RSSetViewports(1, &m_viewport);
-  if (!m_noRender) ImGui_ImplDX11_RenderDrawData(dd);
+  if (!m_noRender && dd && dd->CmdListsCount > 0) {
+    EnsureBackbufferRtv(swap);
+    if (m_rtv) {
+      m_context->OMSetRenderTargets(1, &m_rtv, nullptr);
+      m_context->RSSetViewports(1, &m_viewport);
+      ImGui_ImplDX11_RenderDrawData(dd);
+    }
+  }
 
   if (m_readbackWanted && !m_readbackDone) {
     m_readbackDone = true;
@@ -2760,27 +2764,6 @@ void Overlay::EnsureEconomyWriteHooks() {
   V3_INFO("installed controlled economy write hooks at %p and %p", targetAccess, targetOrders);
 }
 
-std::shared_ptr<const EconomySnapshot> Overlay::EnrichSnapshotCapacityParams(
-    const std::shared_ptr<const EconomySnapshot>& snapshot, const EconomySettings& settings) {
-  if (!snapshot || !snapshot->nativeTrade || snapshot->nativeTrade->stateCapacities.empty()) return snapshot;
-  auto copy = std::make_shared<EconomySnapshot>(*snapshot);
-  auto tradeCopy = std::make_shared<NativeWorldTradeSnapshot>(*snapshot->nativeTrade);
-  auto& params = tradeCopy->capacityParams;
-  params.k1 = std::max(0.0, double(settings.economyK1));
-  params.transportPerFreight = std::clamp(double(settings.economyTransportPerFreight), 0.01, 100.0);
-  params.beta = std::clamp(double(settings.economyBeta), 0.0, 1.0);
-  params.impactMin = std::clamp(double(settings.economyImpactMin), 0.0, 1.0);
-  params.maxLaStep = std::clamp(double(settings.economyMaxLaStep), 0.01, 1.0);
-  {
-    LockGuard lock(m_previousLaMutex);
-    if (m_previousStateLaWorld == copy->world) {
-      tradeCopy->previousLa = m_previousStateLa;
-    }
-  }
-  copy->nativeTrade = std::move(tradeCopy);
-  return copy;
-}
-
 void Overlay::RefreshEconomyWritePlan(const std::shared_ptr<const EconomySnapshot>& snapshot,
                                       const EconomySettings& settings, uint64_t generation) {
   const bool priceWrite = settings.economyBeta > 0.0f;
@@ -2946,7 +2929,15 @@ void Overlay::CopyAtNativeScopeEnd(uint64_t caller) {
   m_lastNativeCommandPaused.store(access->paused);
   if(!due)return;
   const uint64_t revision=++m_economyRevision;
-  auto copy=CopyNativeSnapshot(memory,base,tls,caller,*request,revision,[&]{
+  // Attach owned inputs before freezing the trade snapshot. Never clone its route tables on the UI thread.
+  NativeCaptureRequest inputs=*request;
+  uint64_t generation=0;
+  inputs.capacityParams=m_economyWrites.Configuration(generation).CapacityParams();
+  {
+    LockGuard lock(m_previousLaMutex);
+    if(m_previousStateLaWorld==inputs.world)inputs.previousLa=m_previousStateLa;
+  }
+  auto copy=CopyNativeSnapshot(memory,base,tls,caller,std::move(inputs),revision,[&]{
     return m_snapshotMailbox.Current(request) && request->world==m_economyWorld.load();
   },&why,[](uint64_t worldMarket,uint32_t source,uint32_t destination,uint64_t country){
     return Game::Instance().SelectTradePath(worldMarket,source,destination,country);
@@ -3013,6 +3004,12 @@ void Overlay::CollectRealEconomy() {
   if(!identity || !NativeCaptureMatches(*capture,*identity,m_economyWorld.load(),m_snapshotMailbox.LatestRevision(),anchor)){
     m_economyWrites.Clear();
     V3_INFO("native snapshot handoff rejected: retired source identity");RequestNativeSnapshot();return;
+  }
+  uint64_t generation = 0;
+  const auto config = m_economyWrites.Configuration(generation);
+  if (!snapshot->nativeTrade || snapshot->nativeTrade->capacityParams != config.CapacityParams()) {
+    RequestNativeSnapshot(true);
+    return;
   }
   const auto& catalog=capture->catalog;
   const int states=int(capture->states.size());
@@ -3175,11 +3172,8 @@ void Overlay::CollectRealEconomy() {
       }
     }
   }
-  uint64_t generation = 0;
-  const auto config = m_economyWrites.Configuration(generation);
-  const auto enriched = EnrichSnapshotCapacityParams(snapshot, config);
-  PublishRealEconomy(enriched,capture->laneAccessEpoch,capture->laneAccessGeneration);
-  RefreshEconomyWritePlan(enriched, config, generation);
+  PublishRealEconomy(snapshot,capture->laneAccessEpoch,capture->laneAccessGeneration);
+  RefreshEconomyWritePlan(snapshot, config, generation);
 }
 
 void Overlay::CheckWorldLifecycle(bool force) {

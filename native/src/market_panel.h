@@ -64,13 +64,7 @@ inline NativeMarketPanelState DecodeNativeMarketPanel(const GoodsMemoryReader& r
   auto fail=[&](const char* why){return NativeMarketPanelState{false,false,false,UINT32_MAX,{},why};};
   if(!reader || !module || module>UINT64_MAX-kRvaInterfaceIdlerGlobal-8)
     return fail("invalid interface module or reader");
-  struct Copy {uint64_t address; std::vector<uint8_t> bytes;};
-  std::vector<Copy> copies;
-  auto read=[&](uint64_t address,void* out,size_t n){
-    if(!address || !n || n>UINT64_MAX-address || !reader(address,out,n))return false;
-    copies.push_back({address,std::vector<uint8_t>(static_cast<uint8_t*>(out),static_cast<uint8_t*>(out)+n)});
-    return true;
-  };
+  NativeMarketCopy read(reader);
   auto field=[&](uint64_t object,uint64_t offset,auto& value){
     return object && object<=UINT64_MAX-offset && read(object+offset,&value,sizeof(value));
   };
@@ -89,17 +83,12 @@ inline NativeMarketPanelState DecodeNativeMarketPanel(const GoodsMemoryReader& r
     for(char c:key)if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'))return false;
     out=std::move(key);return true;
   };
-  auto stable=[&](){
-    for(const auto& c:copies){std::vector<uint8_t> after(c.bytes.size());
-      if(!reader(c.address,after.data(),after.size())||after!=c.bytes)return false;}
-    return true;
-  };
   uint64_t idler=0,machine=0,gfx=0,handler=0,barSelf=0,panels=0,panel=0,history=0;
   int32_t phase=0,count=0,historyCount=0;uint8_t closed=0;
   if(!field(module,kRvaInterfaceIdlerGlobal,idler) || !type(idler,kRvaInterfaceIdlerVtable) ||
      !field(idler,0x18,machine) || !field(machine,0x588,phase))return fail("interface identity unavailable");
   if(phase!=4){
-    if(!stable())return fail("interface changed during copy");
+    if(!read.Stable())return fail("interface changed during copy");
     result.available=true;return result;
   }
   if(!field(idler,0x10,gfx) || !type(gfx,kRvaInterfaceGfxVtable) ||
@@ -148,7 +137,7 @@ inline NativeMarketPanelState DecodeNativeMarketPanel(const GoodsMemoryReader& r
     auto filter=DecodeNativeGoodsFilter(reader,module,result.market,query,exclusions);
     result.visibleGoods=std::move(filter.goods);result.error=std::move(filter.error);
   }
-  if(!stable())return fail("market panel changed during copy");
+  if(!read.Stable())return fail("market panel changed during copy");
   result.available=result.ingame=true;return result;
 }
 } // namespace v3

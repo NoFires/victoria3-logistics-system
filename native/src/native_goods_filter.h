@@ -8,6 +8,31 @@ struct NativeGoodsFilter {
   std::optional<std::vector<uint32_t>> goods; // null=unavailable, empty=known no matches
   std::string error;
 };
+// Keep one byte buffer per copy pass instead of allocating one per field.
+class NativeMarketCopy {
+  struct Range {uint64_t address;size_t size;};
+  const GoodsMemoryReader& reader;
+  std::vector<Range> ranges;
+  std::vector<uint8_t> bytes;
+ public:
+  explicit NativeMarketCopy(const GoodsMemoryReader& source):reader(source){}
+  bool operator()(uint64_t address,void* out,size_t size){
+    if(!address || !size || size>UINT64_MAX-address || !reader(address,out,size))return false;
+    const auto* first=static_cast<const uint8_t*>(out);
+    ranges.push_back({address,size});
+    bytes.insert(bytes.end(),first,first+size);
+    return true;
+  }
+  bool Stable()const{
+    std::vector<uint8_t> after;size_t offset=0;
+    for(const auto& r:ranges){
+      after.resize(r.size);
+      if(!reader(r.address,after.data(),r.size) || std::memcmp(bytes.data()+offset,after.data(),r.size))return false;
+      offset+=r.size;
+    }
+    return true;
+  }
+};
 // Read the SAME cached row IDs returned by Market.AccessMarketGoods, after its
 // original localization/search/category filtering. No getter/lock/write is used.
 // Raw pointers stay local to this UI-thread copy. Rereads reject observed change,
@@ -17,11 +42,7 @@ inline NativeGoodsFilter DecodeNativeGoodsFilter(const GoodsMemoryReader& reader
   auto fail=[](const char* why){return NativeGoodsFilter{std::nullopt,why};};
   if(!reader || !module || module>UINT64_MAX-kRvaGuiMarketRegistry-8 || market==UINT32_MAX)
     return fail("native goods context unavailable");
-  struct Copy {uint64_t address;std::vector<uint8_t> bytes;};std::vector<Copy> copies;
-  auto read=[&](uint64_t a,void* out,size_t n){
-    if(!a || !n || n>UINT64_MAX-a || !reader(a,out,n))return false;
-    copies.push_back({a,std::vector<uint8_t>(static_cast<uint8_t*>(out),static_cast<uint8_t*>(out)+n)});return true;
-  };
+  NativeMarketCopy read(reader);
   auto field=[&](uint64_t a,uint64_t off,auto& out){return a && a<=UINT64_MAX-off && read(a+off,&out,sizeof(out));};
   uint64_t registry=0,entries=0;int32_t count=0,capacity=0;uint32_t lock=0;
   if(!field(module,kRvaGuiMarketRegistry,registry) || !field(registry,0x18,lock) || (lock&1) ||
@@ -66,22 +87,28 @@ inline NativeGoodsFilter DecodeNativeGoodsFilter(const GoodsMemoryReader& reader
   uint64_t rows=0;int32_t rowCount=0,rowCapacity=0;
   if(!field(match,rowsOffset,rows) || !field(match,rowsOffset+8,rowCapacity) || !field(match,rowsOffset+12,rowCount) ||
      rowCount<0 || rowCount>128 || rowCapacity<rowCount)return fail("invalid native goods row count");
-  std::vector<uint32_t> goods;
+  // Copy just the populated slots and adjacent verified fields. In particular
+  // the row bytes at +8 and the gaps in the definition are never sampled.
+  std::array<uint64_t,128> pointers;
+  if(rowCount && !read(rows,pointers.data(),rowCount*sizeof(uint64_t)))return fail("invalid native goods row identity");
+  struct Identity {uint64_t definition;uint32_t state,market;};
+  struct Tags {uint8_t flags,category;};
+  static_assert(sizeof(Identity)==16 && sizeof(Tags)==2);
+  std::vector<uint32_t> goods;goods.reserve(rowCount);
   for(int32_t i=0;i<rowCount;++i){
-    uint64_t row=0,vt=0,definition=0;uint32_t state=0,rowMarket=0,id=0;uint8_t category=0,flags=0;
-    if(!field(rows,uint64_t(i)*8,row) || !field(row,0,vt) || vt!=module+kRvaGuiGoodsVtable ||
-       !field(row,0x18,state) || state!=UINT32_MAX || !field(row,0x1c,rowMarket) || rowMarket!=market ||
-       !field(row,0x10,definition) || !field(definition,0,vt) || vt!=module+kRvaGoodVtable ||
-       !field(definition,0x10,id) || id>=128 || !field(definition,0x41,category) || category>=4 ||
-       !field(definition,0x40,flags) || (flags&1) || !(flags&2))return fail("invalid native goods row identity");
-    if(std::find(exclusions.begin(),exclusions.end(),category)!=exclusions.end())
+    const auto row=pointers[i];uint64_t vt=0;uint32_t id=0;Identity item{};Tags tags{};
+    if(!field(row,0,vt) || vt!=module+kRvaGuiGoodsVtable ||
+       !field(row,0x10,item) || item.state!=UINT32_MAX || item.market!=market ||
+       !field(item.definition,0,vt) || vt!=module+kRvaGoodVtable ||
+       !field(item.definition,0x10,id) || id>=128 || !field(item.definition,0x40,tags) || tags.category>=4 ||
+       (tags.flags&1) || !(tags.flags&2))return fail("invalid native goods row identity");
+    if(std::find(exclusions.begin(),exclusions.end(),tags.category)!=exclusions.end())
       return fail("native category rows not settled");
     goods.push_back(id);
   }
   std::sort(goods.begin(),goods.end());
   if(std::adjacent_find(goods.begin(),goods.end())!=goods.end())return fail("duplicate native goods row");
-  for(const auto& c:copies){std::vector<uint8_t> after(c.bytes.size());
-    if(!reader(c.address,after.data(),after.size()) || after!=c.bytes)return fail("native goods rows changed during copy");}
+  if(!read.Stable())return fail("native goods rows changed during copy");
   return {std::move(goods),{}};
 }
 } // namespace v3

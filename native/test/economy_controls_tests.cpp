@@ -20,6 +20,10 @@ int main() {
   cfg.Read("economy_settle", "1");
   cfg.Read("economy_beta", "0.5");
   assert(cfg.economySettle && cfg.economyBeta == 0.5f);
+  const auto inputs = cfg.CapacityParams();
+  assert(inputs.beta == 0.5 && inputs.k1 == 0 &&
+         inputs.transportPerFreight == cfg.economyTransportPerFreight &&
+         inputs.impactMin == cfg.economyImpactMin && inputs.maxLaStep == cfg.economyMaxLaStep);
   auto plan = std::make_shared<EconomyWritePlan>();
   plan->world = 1;
   plan->revision = 1;
@@ -36,6 +40,7 @@ int main() {
     registry.Configure(cfg);
     assert(!registry.CurrentPlan());
     registry.Configuration(changed);
+    assert((inputs == cfg.CapacityParams()) == !settle);
     assert(!registry.SetPlan(plan, initial) && !registry.SetPlan(plan, changed));
     auto one = std::make_shared<EconomyWritePlan>(*plan);
     one->priceWriteEnabled = !settle;

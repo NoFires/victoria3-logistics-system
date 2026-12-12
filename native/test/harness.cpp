@@ -111,6 +111,7 @@ int wmain(int argc, wchar_t** argv) {
   back->Release();
 
   DWORD start = GetTickCount();
+  const bool checkHidden = argc > 2 && wcscmp(argv[2], L"--check-hidden-viewport") == 0;
   int frames = 0;
   MSG msg;
   while (GetTickCount() - start < 8000) {
@@ -125,8 +126,18 @@ int wmain(int argc, wchar_t** argv) {
     context->OMSetRenderTargets(1, &rtv, nullptr);
     context->ClearRenderTargetView(rtv, clear);
     D3D11_VIEWPORT vp{0, 0, (float)cw, (float)ch, 0, 1};
+    if (checkHidden) vp.Width -= 31;
     context->RSSetViewports(1, &vp);
     hr = swap->Present(1, 0);
+    if (checkHidden) {
+      D3D11_VIEWPORT actual{};
+      UINT count = 1;
+      context->RSGetViewports(&count, &actual);
+      if (count != 1 || actual.Width != vp.Width) {
+        std::printf("FAIL hidden UI replaced the game's viewport\n");
+        return 9;
+      }
+    }
     if (frames < 3) std::printf("present %d hr=0x%08lx\n", frames, (unsigned long)hr);
     ++frames;
     Sleep(16);
