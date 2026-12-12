@@ -99,11 +99,15 @@ powershell -ExecutionPolicy Bypass -File deploy.ps1 -Uninstall
 
 ## 5. 当前状态与恢复入口
 
-- **当前交付产物**：`dist/freight/freight.dll`（`eafb15bc7a3d18a88c2c28c92469c9be2ad475c76a0c4c5b75093d898f3bc381`，55,159,225 B）＋`dist/version.dll`（`32a1d87ce8ae310e05f12b70c4d4f3695847f818ca5ca577fceeff6eeeac63a0`，781,109 B，R297 静默硬错误模式），绑定 Victoria 3 `1.15.1`（`fb4ec069…`），与游戏安装目录逐字节一致。
-- **完成范围**：Victoria 3 `1.15.1` 全量迁移、《物流改写》**第一版 MVP（阶段 1–4）**与 `version.dll` 静默容错全部完成并实机验收通过；同构建 `A01–A27` 为 **25 PASS / 2 PARTIAL**（`A12`、`A24`）；`ECONOMY_DESIGN.md` 第 8 节第二版扩展规划保持冻结待命。
+- **交付与本机**。R298 审计的 `dist` 为 R297 的 `1.15.1` 双 DLL（主体 `eafb15bc…`、引导 `32a1d87c…`）。首次检查时本机为 `1.15.3`，安装目录仅保留主体，当时的游戏会话未加载本项目。后续会话未检查。禁止直接复用旧版原生入口。
+- **验收边界**：`25 PASS / 2 PARTIAL` 是 1.15.1 历史记录。经济结算、同档重载及同构建缓存证据仍待补验，详见 [STATUS.md](docs/transport/STATUS.md)。第二版保持冻结。
 - **恢复入口**：先读 [STATUS.md](docs/transport/STATUS.md) → [TASKS.md](docs/transport/TASKS.md) → [ECONOMY_DESIGN.md](ECONOMY_DESIGN.md)；交付信息见 [DELIVERY.md](docs/DELIVERY.md)。
 
 ## 6. 进度日志（精简保留当前里程碑，最新在上）
+
+### 2026-12-12 — R298 项目状态审计
+
+核对 EXE、双 DLL、加载模块及 GUI 模板，确认当前 1.15.3 未适配。用户确认 3B 按州内建筑销售总值近似，注入占比严格低于 2%。离线复现恰好 2% 和分母为零仍生成买单计划。测试结果、历史证据缺口和复验条件见 [WORKLOG.md](docs/transport/WORKLOG.md)。本轮仅更新记录，未改源码、部署或操作游戏。
 
 ### 2026-11-13 — R297：根治 `version.dll` 加载截断/损坏 PE 时的“损坏的映像（`0xc000007b`）”系统弹窗
 

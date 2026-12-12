@@ -2,6 +2,14 @@
 
 > 早期历史逐轮记录（R1–R293）已归档备份于 `E:\Code\v3-analysis\checkpoints\2026-11-12-r294-economy-stage1\before\docs_backup\WORKLOG.md`，仓库内仅保留活跃里程碑。
 
+### 2026-12-12 — R298 项目状态审计（`main` / `8b2d263`）
+
+- **范围**。按 `MASTER_PLAN.md` §2.4 接管与验收要求阅读总计划、经济设计、00–03 全文和专题文档，重点核对构建身份、分层验证和交付证据。安装文件与模块清单仅指首次检查的会话，之后按用户指示仅离线收尾。未运行含部署的统一入口、游戏自测或实机回归，未改源码、DLL、游戏及用户配置。
+- **兼容性**。本机 `1.15.3` 的 EXE、市场、州模板 SHA256 前缀分别为 `e7fe351a`、`8f59dea7`、`99cd4b6a`，旧门控要求 `fb4ec069`、`7881848f`、`fa5dfdb3`。`test_native_gui.py` 在市场模板处拒绝，独立调用 `patch_state` 也拒绝。报错仍写 1.15.0。安装目录无引导，进程仅加载系统版本库，主体未加载。`Gora UI +` 已启用，兼容性需在原版页签通过后单独验证。
+- **离线测试**。`test_helpers.py` 5 项、`verify_embedded.py`、`test_frame_timing.py`、独立重编的 `logistics_capacity_tests` 486 项及 `native_economy_write_tests` 通过。`test_flow_gpu.py` 离屏 WARP 通过 64 组水位和 3 个负对照。独立旧脚本 `test_flow_shader.py` 报 X3004，进程内只补测试桩 `_WaterHeight` 后九套配色均编译通过。
+- **3B 复现**。复用 `native/test/native_economy_write_tests.cpp` 的州 7，仅在内存中改变 `stateOutputValue`。额外 25 单 × 30，销售总值依次为 37,499 / 37,500 / 37,501 / 0 时，计划分别为 0 / 25 / 25 / 25 单，双关时计划为空。用户确认以建筑销售总值近似且严格低于 2%。建议分母不可用时跳过该州写入，测试边界、过境限额与定点取整。另见 `overlay.cpp` 的 `PollEconomyWritePlan` 与调试开关，单独关闭一项可能沿用旧计划，需测在途结果失效。界面应区分模型计划与实时截断后的实际写入。
+- **历史证据**。复核 `E:\Code\v3-analysis\checkpoints\2026-11-13-r296-stage4-final`。其 `part-b-results.json` 只含 32.5 天，末次 3 州有额外买单，不能证明 10 年利润收敛。`stage4_suite_1_2.py` 指定主体 `60a7174d…`，20 轮结果未记主体哈希。`stage4_state_and_active_probe.py` 等待超时后仍截图，`freight-s4b_state_reload.log` 仅在末行出现 `next world=2`，缺新世界快照及提交。`a25-perf-report.json` 绑定 `eafb15bc…`，每臂 63 秒。复验须保存 EXE 与双 DLL 哈希，重载超时应判失败，确认新世界快照和提交，按规程测足 65 秒。
+
 ### 2026-11-13 — R297：根治 `version.dll` 加载截断/损坏 PE 时的“损坏的映像（`0xc000007b`）”系统弹窗
 
 - **根因与修复**：`native/src/proxy.cpp` 的 `LoadFreight` 工作线程在调用 `LoadLibraryExW` 时未设置 `SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX)`，导致 G8 `corrupt-core` 测试中写入带 `MZ/PE` 头的截断镜像时由 `ntdll` 同步触发 `csrss.exe` 模态弹窗。已在 `test_freight_loader.py` 先无弹窗复现 `mode=0x0` 失败、补齐 `proxy.cpp` 错误模式包裹与 `corrupt-pe` 用例并重编部署 `version.dll`（`32a1d87c…`，主体 `eafb15bc…` 哈希不变）；实机 `victoria3.exe` 截断镜像测试确认立即静默记录 `error=193` 且系统 `Event ID 26` 零新增。
