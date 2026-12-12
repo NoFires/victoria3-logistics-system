@@ -1190,6 +1190,7 @@ bool Overlay::Install(std::string* error) {
     if (!root.empty()) m_settingsPath = root + L"\\freight.ini";
   }
   LoadSettings();
+  m_economyWrites.Configure(m_settings);
   wchar_t timing[2]{};
   LARGE_INTEGER frequency{};
   m_frameTiming=GetEnvironmentVariableW(L"IRONROAD_FRAME_TIMING",timing,2)==1 && timing[0]==L'1' &&
@@ -1447,9 +1448,6 @@ bool Overlay::Install(std::string* error) {
     if (error) *error = "Present hook installation failed";
     return false;
   }
-  if (m_settings.economyBeta > 0.0f || m_settings.economySettle) {
-    EnsureEconomyWriteHooks();
-  }
   V3_INFO("present hook installed (present=%p present1=%p)", presentAddr, present1Addr);
   return true;
 }
@@ -1494,12 +1492,7 @@ void Overlay::LoadSettings() {
     else if (k == "probe_registry") m_settings.probeRegistry = atoi(v.c_str()) != 0;
     else if (k == "probe_panel_market") m_settings.probePanelMarket = atoi(v.c_str()) != 0;
     else if (k == "piggyback") m_piggyback = atoi(v.c_str()) != 0;
-    else if (k == "economy_beta") m_settings.economyBeta = std::clamp(strtof(v.c_str(), nullptr), 0.0f, 1.0f);
-    else if (k == "economy_settle") m_settings.economySettle = atoi(v.c_str()) != 0;
-    else if (k == "economy_k1") m_settings.economyK1 = std::max(0.0f, strtof(v.c_str(), nullptr));
-    else if (k == "economy_c_trans") m_settings.economyTransportPerFreight = std::clamp(strtof(v.c_str(), nullptr), 0.01f, 100.0f);
-    else if (k == "economy_impact_min") m_settings.economyImpactMin = std::clamp(strtof(v.c_str(), nullptr), 0.0f, 1.0f);
-    else if (k == "economy_max_la_step") m_settings.economyMaxLaStep = std::clamp(strtof(v.c_str(), nullptr), 0.01f, 1.0f);
+    else if (k.starts_with("economy_")) m_settings.Read(k, v);
   }
   if (m_settings.routeMode < 0 || m_settings.routeMode > 2) m_settings.routeMode = 2;
   if (m_settings.arrowType == "supplyRouteArrowFlatMap") m_settings.arrowType = "ironroadBuildingOutput";
@@ -2687,6 +2680,13 @@ void Overlay::QueueLogisticsVariables(const std::shared_ptr<const LogisticsDocum
   if (m_hwnd) PostMessageW(m_hwnd, WM_APP + 0x51, 0, 0);
 }
 
+static bool ReadEconomyField(uint64_t address, void* out, size_t size) {
+  SIZE_T copied = 0;
+  return address >= 0x10000 && size <= UINT64_MAX - address &&
+      ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address), out, size, &copied) &&
+      copied == size;
+}
+
 void __fastcall Overlay::StateUpdateAccessAndImpactThunk(void* stateMarketData) {
   using FnUpdateAccess = void(__fastcall*)(void*);
   auto& self = Instance();
@@ -2696,23 +2696,16 @@ void __fastcall Overlay::StateUpdateAccessAndImpactThunk(void* stateMarketData) 
   if (!plan || !plan->priceWriteEnabled || !Game::Instance().Ready() || !stateMarketData) return;
   const uint64_t module = reinterpret_cast<uint64_t>(Game::Instance().Base());
   const uint64_t smd = reinterpret_cast<uint64_t>(stateMarketData);
-  const GoodsMemoryReader directRead = [](uint64_t addr, void* out, size_t n) -> bool {
-    if (addr < 0x10000 || n > UINT64_MAX - addr) return false;
-    std::memcpy(out, reinterpret_cast<const void*>(addr), n);
-    return true;
-  };
+  const GoodsMemoryReader directRead = ReadEconomyField;
   uint32_t stateId = UINT32_MAX;
   if (!ValidateLiveStateMarketWriteTarget(directRead, module, plan->nativeWorld, smd, &stateId)) return;
   const auto it = plan->states.find(stateId);
   if (it == plan->states.end()) return;
-  int64_t rawImpact = *reinterpret_cast<const int64_t*>(smd + 0x48);
   uint64_t modNode = 0;
-  if (directRead(smd - 0x18 + kStateOffModifierNode, &modNode, sizeof(modNode)) && modNode) {
-    if (const auto raw = ReadNativeModifierValue(directRead, modNode + 0x10, plan->priceImpactModId)) {
-      rawImpact = *raw;
-    }
-  }
-  *reinterpret_cast<int64_t*>(smd + 0x48) = ApplyControlledPriceImpactFixed(rawImpact, it->second);
+  if (!directRead(smd - 0x18 + kStateOffModifierNode, &modNode, sizeof(modNode)) || !modNode) return;
+  const auto raw = ReadNativeModifierValue(directRead, modNode + 0x10, plan->priceImpactModId);
+  if (!raw || plan != self.m_economyWrites.CurrentPlan()) return;
+  *reinterpret_cast<int64_t*>(smd + 0x48) = ApplyControlledPriceImpactFixed(*raw, it->second);
   self.m_priceWriteCalls.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -2727,35 +2720,14 @@ void __fastcall Overlay::StateRebuildOrdersThunk(void* stateMarketData, uint8_t 
       !Game::Instance().Ready() || !stateMarketData) return;
   const uint64_t module = reinterpret_cast<uint64_t>(Game::Instance().Base());
   const uint64_t smd = reinterpret_cast<uint64_t>(stateMarketData);
-  const GoodsMemoryReader directRead = [](uint64_t addr, void* out, size_t n) -> bool {
-    if (addr < 0x10000 || n > UINT64_MAX - addr) return false;
-    std::memcpy(out, reinterpret_cast<const void*>(addr), n);
-    return true;
-  };
+  const GoodsMemoryReader directRead = ReadEconomyField;
   uint32_t stateId = UINT32_MAX;
   if (!ValidateLiveStateMarketWriteTarget(directRead, module, plan->nativeWorld, smd, &stateId)) return;
   const auto it = plan->states.find(stateId);
   if (it == plan->states.end() || it->second.settledTransportFixed <= 0) return;
-  auto readCounterSingle = [&](uint64_t counterAddr, uint32_t gid) -> int64_t {
-    std::array<uint8_t, 0x30> hdr{};
-    if (!directRead(counterAddr, hdr.data(), hdr.size())) return 0;
-    uint64_t ptr = 0, m0 = 0, m1 = 0;
-    uint32_t cap = 0, cnt = 0;
-    std::memcpy(&ptr, hdr.data() + 8, 8);
-    std::memcpy(&cap, hdr.data() + 0x10, 4);
-    std::memcpy(&cnt, hdr.data() + 0x14, 4);
-    std::memcpy(&m0, hdr.data() + 0x20, 8);
-    std::memcpy(&m1, hdr.data() + 0x28, 8);
-    if (!cnt || !ptr || cnt > 128 || cap > 128 || gid >= 128) return 0;
-    const uint64_t mask = (gid < 64) ? m0 : m1;
-    if (!(mask & (uint64_t(1) << (gid % 64)))) return 0;
-    int64_t val = 0;
-    return directRead(ptr + uint64_t(gid) * 8ull, &val, sizeof(val)) ? std::max<int64_t>(0, val) : 0;
-  };
-  const int64_t liveSell = readCounterSingle(smd + 0xB8, plan->transportationGoodId);
-  const int64_t liveVanillaBuy = readCounterSingle(smd + 0x158, plan->transportationGoodId);
-  const int64_t injectFixed = std::min(it->second.settledTransportFixed, std::max<int64_t>(0, liveSell - liveVanillaBuy));
-  if (injectFixed <= 0) return;
+  const auto injectFixed = LiveTransportOrderFixed(directRead, smd - 0x18, plan->goodCount,
+                                                    plan->transportationGoodId, it->second);
+  if (injectFixed <= 0 || plan != self.m_economyWrites.CurrentPlan()) return;
   struct GoodIdStub {
     uint64_t pad0 = 0;
     uint64_t pad1 = 0;
@@ -2791,16 +2763,16 @@ void Overlay::EnsureEconomyWriteHooks() {
 }
 
 std::shared_ptr<const EconomySnapshot> Overlay::EnrichSnapshotCapacityParams(
-    const std::shared_ptr<const EconomySnapshot>& snapshot) {
+    const std::shared_ptr<const EconomySnapshot>& snapshot, const EconomySettings& settings) {
   if (!snapshot || !snapshot->nativeTrade || snapshot->nativeTrade->stateCapacities.empty()) return snapshot;
   auto copy = std::make_shared<EconomySnapshot>(*snapshot);
   auto tradeCopy = std::make_shared<NativeWorldTradeSnapshot>(*snapshot->nativeTrade);
   auto& params = tradeCopy->capacityParams;
-  params.k1 = std::max(0.0, double(m_settings.economyK1));
-  params.transportPerFreight = std::clamp(double(m_settings.economyTransportPerFreight), 0.01, 100.0);
-  params.beta = std::clamp(double(m_settings.economyBeta), 0.0, 1.0);
-  params.impactMin = std::clamp(double(m_settings.economyImpactMin), 0.0, 1.0);
-  params.maxLaStep = std::clamp(double(m_settings.economyMaxLaStep), 0.01, 1.0);
+  params.k1 = std::max(0.0, double(settings.economyK1));
+  params.transportPerFreight = std::clamp(double(settings.economyTransportPerFreight), 0.01, 100.0);
+  params.beta = std::clamp(double(settings.economyBeta), 0.0, 1.0);
+  params.impactMin = std::clamp(double(settings.economyImpactMin), 0.0, 1.0);
+  params.maxLaStep = std::clamp(double(settings.economyMaxLaStep), 0.01, 1.0);
   {
     LockGuard lock(m_previousLaMutex);
     if (m_previousStateLaWorld == copy->world) {
@@ -2811,9 +2783,10 @@ std::shared_ptr<const EconomySnapshot> Overlay::EnrichSnapshotCapacityParams(
   return copy;
 }
 
-void Overlay::RefreshEconomyWritePlan(const std::shared_ptr<const EconomySnapshot>& snapshot) {
-  const bool priceWrite = m_settings.economyBeta > 0.0f;
-  const bool settleWrite = m_settings.economySettle;
+void Overlay::RefreshEconomyWritePlan(const std::shared_ptr<const EconomySnapshot>& snapshot,
+                                      const EconomySettings& settings, uint64_t generation) {
+  const bool priceWrite = settings.economyBeta > 0.0f;
+  const bool settleWrite = settings.economySettle;
   if (!priceWrite && !settleWrite) {
     m_economyWrites.Clear();
     return;
@@ -2828,6 +2801,7 @@ void Overlay::RefreshEconomyWritePlan(const std::shared_ptr<const EconomySnapsho
     m_economyWriteWorker = std::make_unique<LatestWorker<EconomyPlanInput, EconomyPlanOutput>>(
         [](const EconomyPlanInput& in, const std::function<bool()>& cancelled) -> EconomyPlanOutput {
           EconomyPlanOutput out;
+          out.generation = in.generation;
           if (!in.snapshot || !in.snapshot->nativeTrade || cancelled()) return out;
           std::string err;
           const auto facts = BuildNativeTradeFacts(*in.snapshot, cancelled, &err);
@@ -2847,6 +2821,7 @@ void Overlay::RefreshEconomyWritePlan(const std::shared_ptr<const EconomySnapsho
               in.snapshot->world, nativeWorld, in.snapshot->revision,
               in.snapshot->nativeTrade->capacityParams, *facts->capacity,
               priceModId, transGoodId, in.priceWrite, in.settleWrite));
+          plan->goodCount = static_cast<uint32_t>(in.snapshot->goods.size());
           out.world = in.snapshot->world;
           out.revision = in.snapshot->revision;
           out.plan = std::move(plan);
@@ -2856,7 +2831,7 @@ void Overlay::RefreshEconomyWritePlan(const std::shared_ptr<const EconomySnapsho
           return out;
         });
   }
-  m_economyWriteWorker->Submit(EconomyPlanInput{snapshot, priceWrite, settleWrite});
+  m_economyWriteWorker->Submit(EconomyPlanInput{snapshot, priceWrite, settleWrite, generation});
 }
 
 void Overlay::PollEconomyWritePlan() {
@@ -2877,29 +2852,30 @@ void Overlay::PollEconomyWritePlan() {
   auto ready = m_economyWriteWorker->Poll();
   if (!ready || ready->generation <= m_economyWriteAppliedGen) return;
   m_economyWriteAppliedGen = ready->generation;
-  if (ready->value.world != m_economyWorld.load() || !ready->value.plan) return;
+  if (!ready->value.plan) {
+    m_economyWrites.Clear();
+    return;
+  }
+  if (ready->value.world != m_economyWorld.load() ||
+      ready->value.revision != m_snapshotMailbox.LatestRevision() ||
+      !m_economyWrites.SetPlan(ready->value.plan, ready->value.generation)) return;
   {
     LockGuard lock(m_previousLaMutex);
     m_previousStateLaWorld = ready->value.world;
     m_previousStateLa = ready->value.dampedLa;
     m_economyPlanRevision = std::max(m_economyPlanRevision, ready->value.revision);
   }
-  if (m_settings.economyBeta <= 0.0f && !m_settings.economySettle) {
-    m_economyWrites.Clear();
-    return;
-  }
-  m_economyWrites.SetPlan(ready->value.plan);
-  uint32_t settledStates = 0, fallback3A = 0;
-  int64_t totalSettledFixed = 0;
+  uint32_t plannedStates = 0, limited = 0;
+  double totalPlannedFixed = 0;
   for (const auto& [sid, e] : ready->value.plan->states) {
-    if (e.settledTransportFixed > 0) { ++settledStates; totalSettledFixed += e.settledTransportFixed; }
-    if (e.scheme3AFallback) ++fallback3A;
+    if (e.settledTransportFixed > 0) { ++plannedStates; totalPlannedFixed += e.settledTransportFixed; }
+    if (e.transportLimited) ++limited;
   }
-  V3_INFO("economy write plan active: world=%llu rev=%llu price=%d(beta=%.2f) settle=%d states=%zu settled_states=%u d_trans_sum=%.2f fallback3a=%u",
+  V3_INFO("economy write plan active: world=%llu rev=%llu price=%d(beta=%.2f) settle=%d states=%zu planned_states=%u d_trans_planned=%.2f limited=%u",
           (unsigned long long)ready->value.world, (unsigned long long)ready->value.revision,
           int(ready->value.plan->priceWriteEnabled), ready->value.plan->beta,
           int(ready->value.plan->settleWriteEnabled), ready->value.plan->states.size(),
-          settledStates, double(totalSettledFixed) / 100000.0, fallback3A);
+          plannedStates, double(totalPlannedFixed) / 100000.0, limited);
 }
 
 void __fastcall Overlay::DestroyNativeWorldThunk(void* nativeWorld) {
@@ -2932,14 +2908,14 @@ void __fastcall Overlay::AccessScopeEndThunk(void* scope) {
   reinterpret_cast<void(__fastcall*)(void*)>(o.m_origAccessScopeEnd)(scope);
 }
 
-void Overlay::RequestNativeSnapshot() {
+void Overlay::RequestNativeSnapshot(bool refresh) {
   if(!m_nativeCaptureHooked.load())return;
   const auto requested=m_snapshotMailbox.Pending();
-  if(requested && requested->world>=m_economyWorld.load())return;
+  if(!refresh && requested && requested->world>=m_economyWorld.load())return;
   auto request=std::make_shared<NativeCaptureRequest>();
   request->world=m_economyWorld.load();request->revision=++m_economyRevision;
   request->marketOverride=m_settings.marketOverride>0?uint32_t(m_settings.marketOverride):0;
-  m_snapshotMailbox.Ensure(std::move(request));
+  m_snapshotMailbox.Ensure(std::move(request), refresh);
 }
 
 void Overlay::CopyAtNativeScopeEnd(uint64_t caller) {
@@ -3025,6 +3001,7 @@ void Overlay::CollectRealEconomy() {
   if(!phase.available || !phase.ingame)return;
   const auto error=m_snapshotMailbox.TakeError();
   if(!error.empty()) {
+    m_economyWrites.Clear();
     m_goodsMetadataUnavailable.store(true);
     if(m_logisticsSession)m_nativeMarketOwner.Close(*m_logisticsSession);
     if(m_logisticsSession)m_nativeStateOwner.Close(*m_logisticsSession);
@@ -3037,6 +3014,7 @@ void Overlay::CollectRealEconomy() {
   const auto snapshot=capture->snapshot;
   const auto anchor=ReadNativeStateObject(memory,reinterpret_cast<uint64_t>(base),capture->anchorId);
   if(!identity || !NativeCaptureMatches(*capture,*identity,m_economyWorld.load(),m_snapshotMailbox.LatestRevision(),anchor)){
+    m_economyWrites.Clear();
     V3_INFO("native snapshot handoff rejected: retired source identity");RequestNativeSnapshot();return;
   }
   const auto& catalog=capture->catalog;
@@ -3200,9 +3178,11 @@ void Overlay::CollectRealEconomy() {
       }
     }
   }
-  const auto enriched = EnrichSnapshotCapacityParams(snapshot);
+  uint64_t generation = 0;
+  const auto config = m_economyWrites.Configuration(generation);
+  const auto enriched = EnrichSnapshotCapacityParams(snapshot, config);
   PublishRealEconomy(enriched,capture->laneAccessEpoch,capture->laneAccessGeneration);
-  RefreshEconomyWritePlan(enriched);
+  RefreshEconomyWritePlan(enriched, config, generation);
 }
 
 void Overlay::CheckWorldLifecycle(bool force) {
@@ -3659,16 +3639,22 @@ void Overlay::DrawDiagnostics() {
     }
 
     if (ImGui::CollapsingHeader("Economy Rewrite (MVP)")) {
-      bool econChanged = false;
-      econChanged |= ImGui::SliderFloat("Price beta (Stage 2B)", &m_settings.economyBeta, 0.0f, 1.0f, "%.2f");
+      auto slider = [](const char* label, float* value, float lo, float hi, const char* format) {
+        ImGui::SliderFloat(label, value, lo, hi, format, ImGuiSliderFlags_AlwaysClamp);
+        return ImGui::IsItemDeactivatedAfterEdit();
+      };
+      bool econChanged = slider("Price beta (Stage 2B)", &m_settings.economyBeta, 0.0f, 1.0f, "%.2f");
       econChanged |= ImGui::Checkbox("Settle rail D_trans (Stage 3B)", &m_settings.economySettle);
-      econChanged |= ImGui::SliderFloat("Base k1 (infra->freight)", &m_settings.economyK1, 0.0f, 12.0f, "%.1f");
-      econChanged |= ImGui::SliderFloat("Rail c_trans (trans/freight)", &m_settings.economyTransportPerFreight, 0.1f, 2.0f, "%.2f");
+      econChanged |= slider("Base k1 (infra->freight)", &m_settings.economyK1, 0.0f, 50.0f, "%.1f");
+      econChanged |= slider("Rail c_trans (trans/freight)", &m_settings.economyTransportPerFreight, 0.01f, 2.0f, "%.2f");
+      if (ImGui::Button("Reset economy to read-only defaults")) {
+        static_cast<EconomySettings&>(m_settings) = {};
+        econChanged = true;
+      }
       if (econChanged) {
+        m_economyWrites.Configure(m_settings);
+        RequestNativeSnapshot(true);
         SaveSettings();
-        if (m_settings.economyBeta <= 0.0f && !m_settings.economySettle) m_economyWrites.Clear();
-        else EnsureEconomyWriteHooks();
-        RequestNativeSnapshot();
       }
       const auto activePlan = m_economyWrites.CurrentPlan();
       ImGui::TextDisabled("Hooks=%d Plan=%s priceCalls=%llu settleCalls=%llu",

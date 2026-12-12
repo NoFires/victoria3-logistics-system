@@ -43,6 +43,50 @@ std::shared_ptr<const LogisticsDocument> Await(LogisticsSession& session){
 }
 int main(){
   {
+    auto snapshot=Snapshot();
+    FreightFilter filter;filter.market=7;
+    NativeTradeView view;view.world=snapshot.world;view.revision=snapshot.revision;
+    auto& states=view.capacity.emplace().states;
+    auto& active=states[100];active.state=100;
+    active.targetIn=100;active.fulfilledIn=40;active.unmet={20,5,25,4,6};
+    active.rawLa=.50;active.dampedLa=.60;active.priceDelta=-.15;
+    active.endpointCarried=40;active.transitCarried=10;
+    active.baseCapacity=30;active.railCapacity=20;active.totalCapacity=50;
+    active.baseCarried=30;active.railCarried=20;active.seaCarried=15;active.seaCapacity=15;
+    active.estimatedTransportDemand=10;active.plannedTransportFixed=500000;active.transportLimited=true;
+    states[400].state=400;
+    auto doc=BuildLogisticsDocument(snapshot,view,filter);
+    Check(doc.scopeCapacity && std::abs(doc.scopeCapacity->rawLa-.50)<1e-8 &&
+          std::abs(doc.scopeCapacity->dampedLa-.60)<1e-8,
+          "market LA excludes upstream shortages and gives zero weight to idle states");
+    auto rows=FormatFreightGoods(&doc);
+    const auto zh=Variable(rows,"ironroad_access_tip_v1"),en=Variable(rows,"ironroad_access_tip_en_v1");
+    Check(Variable(rows,"ironroad_access_v1")=="60.0%" && en.find("60.0%")!=std::string::npos &&
+          en.find("50.0%")!=std::string::npos && en.find("-15.0 pp")!=std::string::npos &&
+          zh.find("海运")!=std::string::npos && en.find("15 / 15")!=std::string::npos,
+          "access tips explain smoothing, the price delta and the separate sea limit");
+    Check(en.find("Check port access")!=std::string::npos && zh.find("检查港口")!=std::string::npos,
+          "the largest sea bottleneck suggests a port intervention");
+    Check(zh.find("计划")!=std::string::npos && zh.find("结算买单")==std::string::npos &&
+          en.find("planned")!=std::string::npos && en.find("settled")==std::string::npos &&
+          en.find("3A")==std::string::npos && en.find("40")!=std::string::npos,
+          "planned orders do not claim a live settlement or a real charge");
+    filter.hoverGood=1;filter.search="grain";
+    auto hover=BuildLogisticsDocument(snapshot,view,filter);
+    Check(FormatFreightGoods(&hover)==rows,"hover and search leave access and explanations unchanged");
+    filter.kind=FreightViewKind::State;filter.state=400;
+    auto idle=BuildLogisticsDocument(snapshot,view,filter);
+    auto stateRows=FormatStateFreightGoods(&idle,400);
+    Check(Variable(stateRows,"ironroad_state_access_v1")=="100.0% (LA)" &&
+          Variable(stateRows,"ironroad_state_access_tip_en_v1").find("--")!=std::string::npos &&
+          Variable(stateRows,"ironroad_state_access_tip_v1").find("无缺口")!=std::string::npos,
+          "a self-sufficient state has full access without inventing sea capacity or a bottleneck");
+    states.erase(400);filter.kind=FreightViewKind::Market;
+    auto partial=BuildLogisticsDocument(snapshot,view,filter);
+    Check(!partial.scopeCapacity && !FormatFreightGoods(&partial).empty(),
+          "incomplete state capacity cannot masquerade as the whole market or suppress goods");
+  }
+  {
     EconomySnapshot input;input.world=1;input.revision=1;input.goods={{1,"grain","staple",1,false}};
     auto trade=std::make_shared<NativeWorldTradeSnapshot>();trade->states={{10,UINT32_MAX,7},{20,UINT32_MAX,7}};
     auto network=std::make_shared<NativeSplineNetwork>();network->width=8192;network->height=3616;

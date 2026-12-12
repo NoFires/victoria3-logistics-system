@@ -9,8 +9,10 @@ import hashlib
 from pathlib import Path
 import re
 
-BASE_SHA256 = '7881848fba7541d6da42cf1b50cad31815302a8248a31e0062cc35530871195e'
-STATE_SHA256 = 'fa5dfdb31d17f9c00e60b64067b851e1dc2105c846f3dc3e13ce933829c90e2e'
+MARKET_1151 = '7881848fba7541d6da42cf1b50cad31815302a8248a31e0062cc35530871195e'
+STATE_1151 = 'fa5dfdb31d17f9c00e60b64067b851e1dc2105c846f3dc3e13ce933829c90e2e'
+MARKET_1153 = '8f59dea7b057fb3f7ae33b67a9e5d5a21aec893220bdd3d91f7278bdc2cdd80f'
+STATE_1153 = '99cd4b6aa515dc9e1f8e58f718c052a2e4b3ce31092111c39dec3ef70cf15cd6'
 TAB = 'ironroad_logistics'
 TAB_OVERRIDE = '''
                 blockoverride "fifth_button" { text = "IRONROAD_LOGISTICS" }
@@ -24,6 +26,24 @@ TAB_OVERRIDE = '''
                 }
                 blockoverride "fifth_button_visibility_checked" {
                     visible = "[Not(InformationPanel.IsTabSelected('ironroad_logistics'))]"
+                }
+'''
+EXTRA_TAB = '''
+                tab_button = {
+                    layoutstretchfactor_horizontal = 1
+                    layoutpolicy_horizontal = preferred
+                    visible = "[Not(InformationPanel.IsTabSelected('ironroad_logistics'))]"
+                    onclick = "[InformationPanel.SelectTab('ironroad_logistics')]"
+                    tooltip = "IRONROAD_LOGISTICS"
+                    using = tooltip_above
+                    textbox = { text = "IRONROAD_LOGISTICS" default_format = "#title" using = tab_text_properties }
+                }
+                icon = {
+                    using = selected_tabs
+                    layoutstretchfactor_horizontal = 1
+                    layoutpolicy_horizontal = preferred
+                    visible = "[InformationPanel.IsTabSelected('ironroad_logistics')]"
+                    textbox = { text = "IRONROAD_LOGISTICS" default_format = "#variable" using = tab_text_properties }
                 }
 '''
 
@@ -66,13 +86,21 @@ def block(text, pattern, start=0, end=None):
     return opening, braces(text)[opening]
 
 
+def market_tab(raw):
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest == MARKET_1151:
+        return TAB_OVERRIDE
+    if digest == MARKET_1153:
+        return EXTRA_TAB
+    raise ValueError('market_panel.gui differs from verified 1.15.1 and 1.15.3 templates; native UI patch disabled')
+
+
 def patch_market(raw):
-    if hashlib.sha256(raw).hexdigest() != BASE_SHA256:
-        raise ValueError('market_panel.gui differs from verified 1.15.0; native UI patch disabled')
+    tab = market_tab(raw)
     text = raw.decode('utf-8-sig')
     top, top_end = block(text, r'blockoverride\s+"fixed_top"\s*\{')
     _, tabs_end = block(text, r'\btab_buttons\s*=\s*\{', top, top_end)
-    text = text[:tabs_end] + TAB_OVERRIDE + text[tabs_end:]
+    text = text[:tabs_end] + tab + text[tabs_end:]
     old = "[Or(InformationPanel.IsTabSelected('default'), InformationPanel.IsTabSelected('world_market_trade'))]"
     if text.count(old) != 1:
         raise ValueError('ambiguous native market filter visibility')
@@ -106,8 +134,7 @@ def patch_market(raw):
 
 
 def patch_logistics_fragment(raw, fragment):
-    if hashlib.sha256(raw).hexdigest() != BASE_SHA256:
-        raise ValueError('market_panel.gui differs from verified 1.15.0; native UI patch disabled')
+    market_tab(raw)
     original = raw.decode('utf-8-sig')
     start, end = block(original, r'type\s+goods_entry_button\s*=\s*flowcontainer\s*\{')
     price, price_end = block(original, r'block\s+"last_column"\s*\{', start, end)
@@ -124,8 +151,8 @@ def patch_logistics_fragment(raw, fragment):
 
 
 def patch_state(raw):
-    if hashlib.sha256(raw).hexdigest() != STATE_SHA256:
-        raise ValueError('states_panel.gui differs from verified 1.15.0; native state UI patch disabled')
+    if hashlib.sha256(raw).hexdigest() not in (STATE_1151, STATE_1153):
+        raise ValueError('states_panel.gui differs from verified 1.15.1 and 1.15.3 templates; native state UI patch disabled')
     text = raw.decode('utf-8-sig')
     marker = 'visible =  "[InformationPanel.IsTabSelected(\'local_goods\')]"'
     if text.count(marker) != 1:
@@ -260,8 +287,8 @@ def localization_files():
                           'Final allocated goods quantity sets width, before distance or goods weights. Zero draws no line; missing data is --. Hover each sample for its exact interval. Samples show width ratios, not screen pixels.',
                           'Samples 1–8 show relative width. Hover for quantity thresholds; filters keep the absolute scale.',
                           'Logistics access',
-                          "[GetVariableSystem.Get('ironroad_access_tip_v1')]",
-                          "[GetVariableSystem.Get('ironroad_state_access_tip_v1')]"]
+                          "[GetVariableSystem.Get('ironroad_access_tip_en_v1')]",
+                          "[GetVariableSystem.Get('ironroad_state_access_tip_en_v1')]"]
                          if language == 'english' else
                          ['颜色', '流向', '热度', '单商品', '原生绿', '仅改变显示',
                           '图例', '绿色输入／橙色输出', '市场热度：绿→浅绿→黄→橙→红',

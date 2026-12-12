@@ -173,7 +173,7 @@ uint64_t HashNativeTrade(uint64_t hash, const NativeWorldTradeSnapshot& trade) {
     value(cap->scriptPriceModifiersFixed);
     value(cap->vanillaMarketAccessFixed);
     value(cap->stateOutputValueFixed);
-    value(cap->transportPriceRatioFixed);
+    value(cap->localTransPriceFixed);
   }
   value(trade.capacityParams.k1);
   value(trade.capacityParams.transportPerFreight);
@@ -182,8 +182,6 @@ uint64_t HashNativeTrade(uint64_t hash, const NativeWorldTradeSnapshot& trade) {
   value(trade.capacityParams.impactMin);
   value(trade.capacityParams.laSmoothTarget);
   value(trade.capacityParams.maxLaStep);
-  value(trade.capacityParams.maxTransportGdpShare);
-  value(trade.capacityParams.maxTransportPriceRatio);
   value(trade.previousLa.size());
   for (const auto& [state, la] : trade.previousLa) { value(state); value(la); }
   return hash;

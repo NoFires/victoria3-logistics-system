@@ -20,9 +20,6 @@ struct LogisticsCapacityParams {
   double impactMin = 0.15;
   double laSmoothTarget = 0.0;
   double maxLaStep = 0.10;
-  double maxTransportGdpShare = 0.02;   // 3B hard cap: injected D_trans * P_trans <= 2% state output
-  double baseTransportPrice = 30.0;     // 00_goods.txt: transportation cost = 30
-  double maxTransportPriceRatio = 1.70; // 3B -> 3A auto-fallback before +75% ceiling pin
   double RailPerTransport() const { return 1.0 / transportPerFreight; }
 };
 
@@ -38,9 +35,25 @@ struct StateCapacityInput {
   double scriptPriceModifiers = 0.0;
   double vanillaMarketAccess = 1.0;
   std::optional<double> previousLa;
-  double stateOutputValue = 0.0; // sum(bldgSell * localPrice); 0 = unknown/unconstrained in pure unit tests
-  double localTransPrice = 30.0;
+  int64_t stateOutputValueFixed = 0;
+  int64_t localTransPriceFixed = 0;
 };
+
+// For positive fixed-point integers, 50 * quantity * price < sales * 1e5.
+inline int64_t MaxTransportOrderFixed(int64_t sales, int64_t price) {
+  if (sales <= 0 || price <= 0) return 0;
+  const auto limit = (__int128(sales) * 100000 - 1) / (__int128(price) * 50);
+  return int64_t(std::min<__int128>(limit, INT64_MAX));
+}
+
+inline int64_t LimitTransportOrderFixed(int64_t requested, int64_t transit, int64_t sales, int64_t price) {
+  if (requested <= 0) return 0;
+  const int64_t limit = MaxTransportOrderFixed(sales, price);
+  // At the vanilla +70% price guard or the sales cap, only P2 may still be injected.
+  if (requested > limit || price >= 5100000)
+    return std::clamp<int64_t>(transit, 0, std::min(requested, limit));
+  return requested;
+}
 
 struct StateEndpointDemand {
   uint32_t state = 0, good = 0;
@@ -85,9 +98,10 @@ struct StateCapacityOutcome {
   double baseCarried = 0.0;
   double railCarried = 0.0;
   double estimatedTransportDemand = 0.0;
-  double settledTransportDemand = 0.0;
+  int64_t plannedTransportFixed = 0;
+  int64_t transitTransportFixed = 0;
   double transportGdpShare = 0.0;
-  bool scheme3AFallback = false;
+  bool transportLimited = false;
   double targetIn = 0.0, targetOut = 0.0;
   double fulfilledIn = 0.0, fulfilledOut = 0.0;
   double rawLa = 1.0;
@@ -455,31 +469,21 @@ inline std::optional<LogisticsCapacityReport> EvaluateLogisticsCapacity(
     st.estimatedTransportDemand =
         std::min(std::max(0.0, inp.availableTransportSupply), st.railCarried * params.transportPerFreight);
 
-    const double transPrice = inp.localTransPrice > 0.0 ? inp.localTransPrice : params.baseTransportPrice;
-    const bool pricePinned =
-        params.baseTransportPrice > 0.0 &&
-        transPrice > params.baseTransportPrice * params.maxTransportPriceRatio;
-    const bool gdpExceeded =
-        inp.stateOutputValue > 1e-9 &&
-        (st.estimatedTransportDemand * transPrice > params.maxTransportGdpShare * inp.stateOutputValue + 1e-9);
-    if (st.estimatedTransportDemand > 1e-12 && (pricePinned || gdpExceeded)) {
-      // ECONOMY_DESIGN.md v1.4 §4: switch this state's P1 settlement to Scheme 3A
-      // (settle only external P2 transit spillover, bounded by <2% state output).
-      st.scheme3AFallback = true;
-      const double freeBaseAfterP1 = std::max(0.0, st.baseCapacity - st.endpointCarried);
-      const double p2RailCarried = std::max(0.0, st.transitCarried - freeBaseAfterP1);
-      double capped = std::min(std::max(0.0, inp.availableTransportSupply),
-                               p2RailCarried * params.transportPerFreight);
-      if (inp.stateOutputValue > 1e-9 && transPrice > 1e-9) {
-        capped = std::min(capped, (params.maxTransportGdpShare * inp.stateOutputValue) / transPrice);
-      }
-      st.settledTransportDemand = std::max(0.0, capped);
-    } else {
-      st.settledTransportDemand = st.estimatedTransportDemand;
+    const double freeBaseAfterP1 = std::max(0.0, st.baseCapacity - st.endpointCarried);
+    const double p2RailCarried = std::max(0.0, st.transitCarried - freeBaseAfterP1);
+    auto fixedDemand = [](double amount) -> int64_t {
+      const double scaled = amount * 100000.0;
+      return scaled > 0 && scaled < double(INT64_MAX) ? int64_t(scaled) : 0;
+    };
+    const auto requested = fixedDemand(st.estimatedTransportDemand);
+    st.transitTransportFixed = std::min(requested, fixedDemand(p2RailCarried * params.transportPerFreight));
+    st.plannedTransportFixed = LimitTransportOrderFixed(requested, st.transitTransportFixed,
+                                                       inp.stateOutputValueFixed, inp.localTransPriceFixed);
+    st.transportLimited = st.plannedTransportFixed < requested;
+    if (st.plannedTransportFixed > 0) {
+      st.transportGdpShare = (double(st.plannedTransportFixed) / 100000.0) *
+                             double(inp.localTransPriceFixed) / double(inp.stateOutputValueFixed);
     }
-    st.transportGdpShare = (inp.stateOutputValue > 1e-9)
-                               ? (st.settledTransportDemand * transPrice) / inp.stateOutputValue
-                               : 0.0;
 
     const double target = st.TargetTotal();
     // Upstream market-wide supply shortages are already priced into MarketPrice; LA measures physical

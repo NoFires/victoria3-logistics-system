@@ -28,7 +28,7 @@
 
 namespace v3 {
 
-struct Settings {
+struct Settings : EconomySettings {
   std::string arrowType = "ironroadBuildingOutput";
   float heightScale = 0.0f;
   float heightOffset = 0.0f;
@@ -74,12 +74,6 @@ struct Settings {
   // Debug-only observation of the verified MarketPanel::GetMarket getter.
   // Default off until panel identity/thread/lifetime are verified in game.
   bool probePanelMarket = false;
-  float economyBeta = 0.0f;            // Stage 2B price delta phase [0, 1]; 0 = byte-exact vanilla
-  bool economySettle = false;          // Stage 3 Scheme 3B controlled D_trans buy-order write
-  float economyK1 = 20.0f;             // Base road/waterway capacity per net non-rail infra (1.15 calibrated)
-  float economyTransportPerFreight = 0.05f; // c_trans: transportation units per rail Freight (k2 = 20)
-  float economyImpactMin = 0.15f;      // Minimum price impact floor blended by beta
-  float economyMaxLaStep = 0.10f;      // Per-capture LA damping cap
 };
 
 class Overlay {
@@ -137,8 +131,10 @@ class Overlay {
   static void __fastcall StateUpdateAccessAndImpactThunk(void* stateMarketData);
   static void __fastcall StateRebuildOrdersThunk(void* stateMarketData, uint8_t flag);
   void EnsureEconomyWriteHooks();
-  std::shared_ptr<const EconomySnapshot> EnrichSnapshotCapacityParams(const std::shared_ptr<const EconomySnapshot>& snapshot);
-  void RefreshEconomyWritePlan(const std::shared_ptr<const EconomySnapshot>& snapshot);
+  std::shared_ptr<const EconomySnapshot> EnrichSnapshotCapacityParams(
+      const std::shared_ptr<const EconomySnapshot>& snapshot, const EconomySettings& settings);
+  void RefreshEconomyWritePlan(const std::shared_ptr<const EconomySnapshot>& snapshot,
+                               const EconomySettings& settings, uint64_t generation);
   void PollEconomyWritePlan();
   static LRESULT CALLBACK WndProcThunk(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
@@ -184,9 +180,10 @@ class Overlay {
     std::shared_ptr<const EconomySnapshot> snapshot;
     bool priceWrite = false;
     bool settleWrite = false;
+    uint64_t generation = 0;
   };
   struct EconomyPlanOutput {
-    uint64_t world = 0, revision = 0;
+    uint64_t world = 0, revision = 0, generation = 0;
     std::shared_ptr<const EconomyWritePlan> plan;
     std::map<uint32_t, double> dampedLa;
   };
@@ -345,7 +342,7 @@ class Overlay {
   std::atomic<uint64_t> m_lastNativeSnapshotAt{0},m_lastNativeRequestRevision{0},
       m_lastNativeSnapshotWorld{0};
   std::atomic<bool> m_lastNativeCommandPaused{false};
-  void RequestNativeSnapshot();
+  void RequestNativeSnapshot(bool refresh = false);
   void CopyAtNativeScopeEnd(uint64_t caller);
   // UI drains owned copies only. Engine database copies run in the completed
   // native command scope, independently of optional debug probes.

@@ -2,20 +2,65 @@
 #include "logistics_capacity.h"
 #include "native_state_capacity.h"
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string_view>
 
 namespace v3 {
+
+struct EconomySettings {
+  float economyBeta = 0.0f;
+  bool economySettle = false;
+  float economyK1 = 20.0f;
+  float economyTransportPerFreight = 0.05f;
+  float economyImpactMin = 0.15f;
+  float economyMaxLaStep = 0.10f;
+
+  void Read(std::string_view key, std::string_view text) {
+    auto number = [&](float lo, float hi, float fallback) {
+      float value = 0;
+      const auto end = text.data() + text.size();
+      const auto parsed = std::from_chars(text.data(), end, value);
+      return parsed.ec == std::errc{} && parsed.ptr == end && std::isfinite(value) &&
+             value >= lo && value <= hi ? value : fallback;
+    };
+    const EconomySettings defaults;
+    if (key == "economy_beta") economyBeta = number(0, 1, 0);
+    else if (key == "economy_settle") economySettle = text == "1";
+    else if (key == "economy_k1") economyK1 = number(0, std::numeric_limits<float>::max(), defaults.economyK1);
+    else if (key == "economy_c_trans") economyTransportPerFreight = number(0.01f, 100, defaults.economyTransportPerFreight);
+    else if (key == "economy_impact_min") economyImpactMin = number(0, 1, defaults.economyImpactMin);
+    else if (key == "economy_max_la_step") economyMaxLaStep = number(0.01f, 1, defaults.economyMaxLaStep);
+  }
+};
 
 struct StateEconomyWriteEntry {
   int64_t priceDeltaFixed = 0;          // 1e5 fixed-point delta added to raw price_impact
   int64_t floorImpactFixed = 0;         // 1e5 fixed-point beta * impactMin floor
   int64_t settledTransportFixed = 0;    // 1e5 fixed-point D_trans buy orders injected into +0x258 & +0x68
-  bool scheme3AFallback = false;
+  bool transportLimited = false;
+  int64_t transitTransportFixed = 0;
 };
+
+inline int64_t LiveTransportOrderFixed(const GoodsMemoryReader& read, uint64_t state, uint32_t count,
+                                       uint32_t good, const StateEconomyWriteEntry& order) {
+  if (!read || !state || state > UINT64_MAX - 0xA40 || good >= count ||
+      count > 128 || order.settledTransportFixed <= 0) return 0;
+  detail::GoodsValues sell, buy, buildingSell, prices;
+  if (!detail::ReadGoodsCounterValues(read, state + 0xD0, count, sell) ||
+      !detail::ReadGoodsCounterValues(read, state + 0x170, count, buy) ||
+      sell[good] <= buy[good] ||
+      !detail::ReadGoodsCounterValues(read, state + 0x1D0, count, buildingSell) ||
+      !detail::ReadGoodsCounterValues(read, state + 0xA10, count, prices)) return 0;
+  const auto sales = detail::BuildingSalesFixed(buildingSell, prices, count);
+  return std::min(sell[good] - buy[good], LimitTransportOrderFixed(
+      order.settledTransportFixed, order.transitTransportFixed, sales, prices[good]));
+}
 
 struct EconomyWritePlan {
   uint64_t world = 0;
@@ -26,6 +71,7 @@ struct EconomyWritePlan {
   double beta = 0.0;
   uint16_t priceImpactModId = 0xFFFF;
   uint32_t transportationGoodId = UINT32_MAX;
+  uint32_t goodCount = 0;
   std::map<uint32_t, StateEconomyWriteEntry> states;
 };
 
@@ -54,10 +100,11 @@ inline EconomyWritePlan BuildEconomyWritePlan(
     StateEconomyWriteEntry entry;
     entry.priceDeltaFixed = static_cast<int64_t>(std::llround(st.priceDelta * 100000.0));
     entry.floorImpactFixed = floorFixed;
-    entry.settledTransportFixed = plan.settleWriteEnabled
-        ? std::max<int64_t>(0, static_cast<int64_t>(std::llround(st.settledTransportDemand * 100000.0)))
-        : 0;
-    entry.scheme3AFallback = st.scheme3AFallback;
+    if (plan.settleWriteEnabled) {
+      entry.settledTransportFixed = st.plannedTransportFixed;
+      entry.transitTransportFixed = st.transitTransportFixed;
+      entry.transportLimited = st.transportLimited;
+    }
     plan.states.emplace(stateId, entry);
   }
   return plan;
@@ -66,7 +113,7 @@ inline EconomyWritePlan BuildEconomyWritePlan(
 inline int64_t ApplyControlledPriceImpactFixed(
     int64_t rawModifierSumFixed, const StateEconomyWriteEntry& entry) {
   const int64_t lo = std::clamp<int64_t>(entry.floorImpactFixed, 0, 100000);
-  return std::clamp<int64_t>(rawModifierSumFixed + entry.priceDeltaFixed, lo, 100000);
+  return int64_t(std::clamp<__int128>(__int128(rawModifierSumFixed) + entry.priceDeltaFixed, lo, 100000));
 }
 
 // Validates that `stateMarketData` (`CState + 0x18`) belongs to a live `CState` in `expectedNativeWorld`
@@ -101,12 +148,30 @@ inline bool ValidateLiveStateMarketWriteTarget(
 
 class EconomyWriteRegistry {
  public:
-  void SetPlan(std::shared_ptr<const EconomyWritePlan> plan) {
+  // Settings are edited on the render thread, plans are published by the UI thread.
+  void Configure(const EconomySettings& settings) {
     std::lock_guard<std::mutex> lock(m_mutex);
+    m_settings = settings;
+    ++m_generation;
+    m_plan.reset();
+  }
+  EconomySettings Configuration(uint64_t& generation) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    generation = m_generation;
+    return m_settings;
+  }
+  bool SetPlan(std::shared_ptr<const EconomyWritePlan> plan, uint64_t generation) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (generation != m_generation || !plan || !plan->world || !plan->revision ||
+        (plan->priceWriteEnabled && (m_settings.economyBeta <= 0 || plan->beta != m_settings.economyBeta)) ||
+        (plan->settleWriteEnabled && !m_settings.economySettle) ||
+        (m_plan && m_plan->world == plan->world && m_plan->revision >= plan->revision)) return false;
     m_plan = std::move(plan);
+    return true;
   }
   void Clear() {
     std::lock_guard<std::mutex> lock(m_mutex);
+    ++m_generation;
     m_plan.reset();
   }
   std::shared_ptr<const EconomyWritePlan> CurrentPlan() const {
@@ -115,6 +180,8 @@ class EconomyWriteRegistry {
   }
  private:
   mutable std::mutex m_mutex;
+  EconomySettings m_settings;
+  uint64_t m_generation = 0;
   std::shared_ptr<const EconomyWritePlan> m_plan;
 };
 

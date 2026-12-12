@@ -103,6 +103,36 @@ int main() {
         variable(stateRows,"ironroad_state_work_10_grain")=="50" &&
         variable(stateRows,"ironroad_state_work_10_tools")=="20",
         "native state rows publish final input/output work under state and good identity");
+  {
+    auto access=stateDocument;
+    auto& cap=access.scopeCapacity.emplace();cap.stateCount=1;
+    cap.targetTotal=100;cap.fulfilledTotal=65;cap.rawLa=.65;cap.dampedLa=.75;
+    cap.unmet={2,3,4,5,21};cap.baseCapacity=40;cap.railCapacity=60;cap.seaCapacity=0;
+    cap.estimatedTransportDemand=8;cap.settledTransportDemand=2;cap.scheme3ACount=1;
+    const auto rows=FormatStateFreightGoods(&access,10);
+    const auto en=variable(rows,"ironroad_state_access_tip_en_v1");
+    const auto zh=variable(rows,"ironroad_state_access_tip_v1");
+    Check(!en.empty() && !zh.empty() && en!=zh && variable(rows,"ironroad_state_access_v1")=="75.0% (LA)",
+          "state access publishes the smoothed badge with separate English and Chinese tips");
+    Check(en.find("Transit 21")!=std::string::npos && en.find("transit states")!=std::string::npos &&
+          zh.find("过境拥堵 21")!=std::string::npos && zh.find("沿途州")!=std::string::npos &&
+          en.find("planned 2")!=std::string::npos && zh.find("计划 2")!=std::string::npos,
+          "access names the binding constraint and recommends action at the affected location");
+    Check(en.find("0 / 0")!=std::string::npos && en.size()<1024 && zh.size()<1024 &&
+          std::all_of(en.begin(),en.end(),[](unsigned char c){return c<128;}),
+          "known zero sea capacity differs from unknown and English text is independent of the Chinese font");
+    for(double invalid:{-1.,1.1,double(NAN),double(INFINITY)}){
+      cap.dampedLa=invalid;
+      const auto invalidRows=FormatStateFreightGoods(&access,10);
+      Check(invalidRows==stateRows,"invalid access suppresses the complete tip without hiding valid goods");
+    }
+    cap.dampedLa=.75;
+    cap.settledTransportDemand=9;
+    Check(FormatStateFreightGoods(&access,10)==stateRows,"a plan cannot exceed its estimated demand");
+    cap.settledTransportDemand=2;
+    cap.seaCapacity=NAN;
+    Check(FormatStateFreightGoods(&access,10)==stateRows,"invalid capacity cannot reach the tooltip as NaN");
+  }
   Check(variable(nativeGoods,"ironroad_good_demand_grain")=="9.00 / 5.00 / 4.00" &&
         variable(nativeGoods,"ironroad_good_demand_tools")=="2.00 / 2.00 / 0.00" &&
         variable(stateRows,"ironroad_state_demand_10_grain")=="0.00 / 0.00 / 0.00",

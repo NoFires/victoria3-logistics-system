@@ -11,9 +11,9 @@ struct ScopeCapacitySummary {
   UnmetBreakdown unmet;
   double baseCapacity=0.0,railCapacity=0.0,totalCapacity=0.0;
   std::optional<double> seaCapacity;
-  double baseCarried=0.0,railCarried=0.0,transitCarried=0.0;
+  double baseCarried=0.0,railCarried=0.0,seaCarried=0.0,endpointCarried=0.0,transitCarried=0.0;
   double estimatedTransportDemand=0.0,settledTransportDemand=0.0;
-  double finalPriceImpact=0.75,effectivePriceWeight=0.75;
+  double priceDelta=0.0,finalPriceImpact=0.75,effectivePriceWeight=0.75;
   uint32_t stateCount=0,scheme3ACount=0;
 };
 struct NativeTradeSummary {

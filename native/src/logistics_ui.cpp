@@ -180,15 +180,14 @@ LogisticsDocument BuildLogisticsDocument(const EconomySnapshot& snapshot,const N
   if(view.capacity){
     ScopeCapacitySummary cap;
     double weightedRawLa=0.0,weightedDampedLa=0.0,weightedImpact=0.0,weightedWeight=0.0,laDenom=0.0;
-    double seaCapSum=0.0;bool anySea=false;
     for(const auto& st:snapshot.nativeTrade->states){
       if(st.market!=filter.market)continue;
       if(filter.kind==FreightViewKind::State && st.id!=filter.state)continue;
       const auto it=view.capacity->states.find(st.id);
-      if(it==view.capacity->states.end())continue;
+      if(it==view.capacity->states.end()){cap.stateCount=0;break;}
       const auto& o=it->second;
       ++cap.stateCount;
-      if(o.scheme3AFallback)++cap.scheme3ACount;
+      if(o.transportLimited)++cap.scheme3ACount;
       cap.targetTotal+=o.TargetTotal();
       cap.fulfilledTotal+=o.FulfilledTotal();
       cap.unmet.upstreamShortage+=o.unmet.upstreamShortage;
@@ -199,30 +198,32 @@ LogisticsDocument BuildLogisticsDocument(const EconomySnapshot& snapshot,const N
       cap.baseCapacity+=o.baseCapacity;
       cap.railCapacity+=o.railCapacity;
       cap.totalCapacity+=o.totalCapacity;
-      if(o.seaCapacity){seaCapSum+=*o.seaCapacity;anySea=true;}
+      if(o.seaCapacity)cap.seaCapacity=cap.seaCapacity.value_or(0.0)+*o.seaCapacity;
       cap.baseCarried+=o.baseCarried;
       cap.railCarried+=o.railCarried;
+      cap.seaCarried+=o.seaCarried;
+      cap.endpointCarried+=o.endpointCarried;
       cap.transitCarried+=o.transitCarried;
       cap.estimatedTransportDemand+=o.estimatedTransportDemand;
-      cap.settledTransportDemand+=o.settledTransportDemand;
-      const double w=o.TargetTotal()>1e-9?o.TargetTotal():1.0;
+      cap.settledTransportDemand+=double(o.plannedTransportFixed)/100000.0;
+      // Weight market LA by the same shippable demand that each state uses.
+      // A state badge still shows its own damped value when its demand vanishes.
+      const double w=filter.kind==FreightViewKind::State?1.0:std::max(0.0,o.TargetTotal()-o.unmet.upstreamShortage);
       weightedRawLa+=o.rawLa*w;
       weightedDampedLa+=o.dampedLa*w;
+      cap.priceDelta+=o.priceDelta*w;
       weightedImpact+=o.finalPriceImpact*w;
       weightedWeight+=o.effectivePriceWeight*w;
       laDenom+=w;
     }
     if(cap.stateCount>0){
-      if(filter.kind==FreightViewKind::State){
+      if(laDenom>1e-12){
         cap.rawLa=weightedRawLa/laDenom;
         cap.dampedLa=weightedDampedLa/laDenom;
-      }else{
-        cap.rawLa=cap.targetTotal>1e-9?std::clamp(cap.fulfilledTotal/cap.targetTotal,0.0,1.0):1.0;
-        cap.dampedLa=laDenom>0.0?std::clamp(weightedDampedLa/laDenom,0.0,1.0):1.0;
+        cap.priceDelta/=laDenom;
+        cap.finalPriceImpact=weightedImpact/laDenom;
+        cap.effectivePriceWeight=weightedWeight/laDenom;
       }
-      cap.finalPriceImpact=laDenom>0.0?(weightedImpact/laDenom):0.75;
-      cap.effectivePriceWeight=laDenom>0.0?(weightedWeight/laDenom):0.75;
-      if(anySea)cap.seaCapacity=seaCapSum;
       document.scopeCapacity=cap;
     }
   }
@@ -234,7 +235,7 @@ LogisticsDocument BuildLogisticsDocument(const EconomySnapshot& snapshot,const N
       const auto& c=*document.scopeCapacity;
       V3_INFO("native logistics access: world=%llu kind=%d market=%u state=%u states=%u la=%.4f raw_la=%.4f "
               "target=%.2f fulfilled=%.2f unmet=%.2f (short=%.2f disc=%.2f sea=%.2f land=%.2f transit=%.2f) "
-              "cap_base=%.2f cap_rail=%.2f carried_base=%.2f carried_rail=%.2f d_trans=%.2f settled_trans=%.2f fallback3a=%u",
+              "cap_base=%.2f cap_rail=%.2f carried_base=%.2f carried_rail=%.2f d_trans=%.2f planned_trans=%.2f limited_states=%u",
               (unsigned long long)document.world,int(filter.kind),filter.market,
               filter.kind==FreightViewKind::State?filter.state:UINT32_MAX,c.stateCount,
               c.dampedLa,c.rawLa,c.targetTotal,c.fulfilledTotal,c.unmet.Total(),
@@ -246,32 +247,72 @@ LogisticsDocument BuildLogisticsDocument(const EconomySnapshot& snapshot,const N
   }
   return document;
 }
-static std::string FormatScopeCapacityTooltip(const ScopeCapacitySummary& c, bool isState) {
-  char buf[768];
-  std::snprintf(buf, sizeof(buf),
-      "%s LA: %.1f%% (目标 %.1f / 送达 %.1f / 未满足 %.1f)\n"
-      "五类未满足拆解：货源短缺 %.1f | 物理断路 %.1f | 海运受限 %.1f | 本州容量满 %.1f | 过境拥堵 %.1f\n"
-      "容量与分账：基础道路 %.1f (承运 %.1f) + 铁路 %.1f (承运 %.1f, 过境 %.1f)\n"
-      "运力需求：估算 %.1f / 结算买单 %.1f%s | 价格影响 %.1f%% (有效权重 %.1f%%)",
-      isState ? "本州" : "市场加权",
-      c.dampedLa * 100.0, c.targetTotal, c.fulfilledTotal, c.unmet.Total(),
-      c.unmet.upstreamShortage, c.unmet.disconnected, c.unmet.seaAccessCap,
-      c.unmet.landCapacityCap, c.unmet.transitCapacityCap,
-      c.baseCapacity, c.baseCarried, c.railCapacity, c.railCarried, c.transitCarried,
-      c.estimatedTransportDemand, c.settledTransportDemand,
-      c.scheme3ACount > 0 ? " [3A护栏生效]" : "",
-      c.finalPriceImpact * 100.0, c.effectivePriceWeight * 100.0);
-  return buf;
+static std::string FormatScopeCapacityTooltip(const ScopeCapacitySummary& c,bool state,bool en) {
+  const auto& u=c.unmet;
+  const struct {double amount;const char* advice;} causes[]={
+    {u.upstreamShortage,en?"Expand supply or find new trading partners.":"扩大供给或开拓贸易伙伴。"},
+    {u.disconnected,en?"Connect isolated states by rail or port.":"为断路州接通铁路或港口。"},
+    {u.seaAccessCap,en?"Check port access and blockades.":"检查港口通行和封锁情况。"},
+    {u.landCapacityCap,en?"Expand local railways or maintain roads.":"扩建当地铁路或维护道路。"},
+    {u.transitCapacityCap,en?"Expand railways in transit states.":"扩建沿途州的铁路。"}
+  };
+  const auto largest=std::max_element(std::begin(causes),std::end(causes),
+      [](const auto& a,const auto& b){return a.amount<b.amount;});
+  const auto ratio=[](double used,double limit){return CompactQuantity(used)+" / "+CompactQuantity(limit);};
+  char title[144];
+  std::snprintf(title,sizeof(title),en?"%s logistics access %.1f%% (smoothed) | Current %.1f%%":"%s物流接入度 %.1f%%（平滑后） | 当前 %.1f%%",
+      state?(en?"State":"本州"):(en?"Market":"市场加权"),c.dampedLa*100,c.rawLa*100);
+  std::string tip=title;
+  tip+=en?"\nAccess is weighted by shippable demand only.":"\n接入度按可运输的收发量计算，剔除供需缺口。";
+  tip+=(en?"\nDelivered / target  ":"\n收发满足量 / 目标  ")+ratio(c.fulfilledTotal,c.targetTotal);
+  tip+=(en?"  |  Unmet ":"  |  未满足 ")+CompactQuantity(u.Total());
+  tip+=(en?"\nUnmatched ":"\n供需缺口 ")+CompactQuantity(u.upstreamShortage);
+  tip+=(en?"  |  Disconnected ":"  |  断路 ")+CompactQuantity(u.disconnected);
+  tip+=(en?"\nSea limit ":"\n海运受限 ")+CompactQuantity(u.seaAccessCap);
+  tip+=(en?"  |  Local limit ":"  |  州容量不足 ")+CompactQuantity(u.landCapacityCap);
+  tip+=(en?"  |  Transit ":"  |  过境拥堵 ")+CompactQuantity(u.transitCapacityCap);
+  tip+='\n';
+  tip+=largest->amount>1e-9?largest->advice:(en?"No unmet demand.":"当前无缺口。");
+  tip+=(en?"\n\nLocal traffic ":"\n\n本地收发 ")+CompactQuantity(c.endpointCarried);
+  tip+=(en?"  |  Through traffic ":"  |  过境承运 ")+CompactQuantity(c.transitCarried);
+  tip+=(en?"\nBase used ":"\n基础运力已用 ")+ratio(c.baseCarried,c.baseCapacity);
+  tip+=(en?"  |  Rail ":"  |  铁路 ")+ratio(c.railCarried,c.railCapacity);
+  tip+=en?"\nOf which by sea (used / limit)  ":"\n其中海运（已用 / 上限）  ";
+  tip+=c.seaCapacity?ratio(c.seaCarried,*c.seaCapacity):"--";
+  tip+=(en?"\nTransport orders (model)  Needed ":"\n运力买单（模型估算）  需求 ")+CompactQuantity(c.estimatedTransportDemand);
+  tip+=(en?" / planned ":" / 计划 ")+CompactQuantity(c.settledTransportDemand);
+  if(c.scheme3ACount)tip+=en?" (limited)":"（已限额）";
+  if(state || c.targetTotal-u.upstreamShortage>1e-12){
+    char price[160];
+    std::snprintf(price,sizeof(price),en?"\nPrice impact %.1f%% (%+.1f pp) | Weight %.1f%%":"\n价格影响 %.1f%%（修正 %+.1f 个百分点） | 权重 %.1f%%",
+        c.finalPriceImpact*100,c.priceDelta*100,c.effectivePriceWeight*100);
+    tip+=price;
+  }
+  return tip;
+}
+static void AppendCapacity(std::vector<std::pair<std::string,std::string>>& rows,
+                           const ScopeCapacitySummary& c,bool state) {
+  if(rows.empty() || !c.stateCount || !std::isfinite(c.priceDelta) ||
+     c.settledTransportDemand>c.estimatedTransportDemand+1e-9)return;
+  for(double value:{c.rawLa,c.dampedLa,c.finalPriceImpact,c.effectivePriceWeight})
+    if(!std::isfinite(value) || value<0 || value>1)return;
+  for(double value:{c.targetTotal,c.fulfilledTotal,c.unmet.upstreamShortage,c.unmet.disconnected,
+                    c.unmet.seaAccessCap,c.unmet.landCapacityCap,c.unmet.transitCapacityCap,
+                    c.baseCapacity,c.railCapacity,c.seaCapacity.value_or(0),c.baseCarried,c.railCarried,
+                    c.seaCarried,c.endpointCarried,c.transitCarried,c.estimatedTransportDemand,c.settledTransportDemand})
+    if(!std::isfinite(value) || value<0)return;
+  const std::string prefix=state?"ironroad_state_access":"ironroad_access";
+  char la[32];
+  std::snprintf(la,sizeof(la),"%.1f%%%s",c.dampedLa*100,state?" (LA)":"");
+  rows.emplace_back(prefix+"_v1",la);
+  rows.emplace_back(prefix+"_tip_v1",FormatScopeCapacityTooltip(c,state,false));
+  rows.emplace_back(prefix+"_tip_en_v1",FormatScopeCapacityTooltip(c,state,true));
 }
 
 std::vector<std::pair<std::string,std::string>> FormatFreightGoods(const LogisticsDocument* document) {
   auto rows=FreightGoodsVariables(document,true);
-  if(document && !document->synthetic && document->scopeCapacity && !rows.empty()){
-    char la[32];
-    std::snprintf(la,sizeof(la),"%.1f%%",document->scopeCapacity->dampedLa*100.0);
-    rows.emplace_back("ironroad_access_v1",la);
-    rows.emplace_back("ironroad_access_tip_v1",FormatScopeCapacityTooltip(*document->scopeCapacity,false));
-  }
+  if(document && document->kind==FreightViewKind::Market && document->scopeCapacity)
+    AppendCapacity(rows,*document->scopeCapacity,false);
   return rows;
 }
 std::vector<std::pair<std::string,std::string>> FormatStateFreightGoods(const LogisticsDocument* document,uint32_t state) {
@@ -285,12 +326,7 @@ std::vector<std::pair<std::string,std::string>> FormatStateFreightGoods(const Lo
       const std::string prefix="ironroad_good_"+field;
       if (key.starts_with(prefix)) values.emplace_back("ironroad_state_"+field+std::to_string(int32_t(state))+"_"+key.substr(prefix.size()),std::move(value));
     }
-  if(document->scopeCapacity && !values.empty()){
-    char la[32];
-    std::snprintf(la,sizeof(la),"%.1f%% (LA)",document->scopeCapacity->dampedLa*100.0);
-    values.emplace_back("ironroad_state_access_v1",la);
-    values.emplace_back("ironroad_state_access_tip_v1",FormatScopeCapacityTooltip(*document->scopeCapacity,true));
-  }
+  if(document->scopeCapacity)AppendCapacity(values,*document->scopeCapacity,true);
   return values;
 }
 void LogisticsSelection::SetCategory(GoodsCategory category) {

@@ -81,14 +81,34 @@ bool PatchNativeMarketGui(const std::vector<uint8_t>& original,const std::string
   if(patched)patched->clear();
   try {
     if(!patched)throw std::runtime_error("native GUI output is missing");
-    if(Sha256Bytes(original.data(),original.size())!=kMarketGuiHash)
-      throw std::runtime_error("market_panel.gui differs from verified 1.15.0; native UI patch disabled");
+    const auto hash=Sha256Bytes(original.data(),original.size());
+    if(hash!=kMarketGuiHash1151 && hash!=kMarketGuiHash1153)
+      throw std::runtime_error("market_panel.gui differs from verified 1.15.1 and 1.15.3 templates; native UI patch disabled");
     if(tabOverride.empty())throw std::runtime_error("native tab override is empty");
     std::string text(original.begin(),original.end());
     if(text.starts_with("\xef\xbb\xbf"))text.erase(0,3);
     const auto top=Block(text,"blockoverride \"fixed_top\"");
     const auto tabs=Block(text,"tab_buttons =",top.first,top.second);
-    text.insert(tabs.second,tabOverride);
+    // In 1.15.3 Straits moves States into the last of the five override slots.
+    // Append a native button and its selected face to this panel's hbox only.
+    text.insert(tabs.second,hash==kMarketGuiHash1151?tabOverride:R"gui(
+                tab_button = {
+                    layoutstretchfactor_horizontal = 1
+                    layoutpolicy_horizontal = preferred
+                    visible = "[Not(InformationPanel.IsTabSelected('ironroad_logistics'))]"
+                    onclick = "[InformationPanel.SelectTab('ironroad_logistics')]"
+                    tooltip = "IRONROAD_LOGISTICS"
+                    using = tooltip_above
+                    textbox = { text = "IRONROAD_LOGISTICS" default_format = "#title" using = tab_text_properties }
+                }
+                icon = {
+                    using = selected_tabs
+                    layoutstretchfactor_horizontal = 1
+                    layoutpolicy_horizontal = preferred
+                    visible = "[InformationPanel.IsTabSelected('ironroad_logistics')]"
+                    textbox = { text = "IRONROAD_LOGISTICS" default_format = "#variable" using = tab_text_properties }
+                }
+)gui");
     const std::string old="[Or(InformationPanel.IsTabSelected('default'), InformationPanel.IsTabSelected('world_market_trade'))]";
     const auto filter=Unique(text,old);
     text.replace(filter,old.size(),"[Or(InformationPanel.IsTabSelected('ironroad_logistics'), "+old.substr(1,old.size()-2)+")]");
@@ -117,8 +137,9 @@ bool PatchNativeStateGui(const std::vector<uint8_t>& original,std::string* patch
   if(patched)patched->clear();
   try {
     if(!patched)throw std::runtime_error("native state GUI output is missing");
-    if(Sha256Bytes(original.data(),original.size())!=kStateGuiHash)
-      throw std::runtime_error("states_panel.gui differs from verified 1.15.0; native state UI patch disabled");
+    const auto hash=Sha256Bytes(original.data(),original.size());
+    if(hash!=kStateGuiHash1151 && hash!=kStateGuiHash1153)
+      throw std::runtime_error("states_panel.gui differs from verified 1.15.1 and 1.15.3 templates; native state UI patch disabled");
     std::string text(original.begin(),original.end());
     if(text.starts_with("\xef\xbb\xbf"))text.erase(0,3);
     const std::string marker="visible =  \"[InformationPanel.IsTabSelected('local_goods')]\"";

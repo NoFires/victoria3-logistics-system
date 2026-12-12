@@ -29,7 +29,7 @@ struct NativeStateCapacitySnapshot {
   int64_t scriptPriceModifiersFixed = 0;
   int64_t vanillaMarketAccessFixed = 100000;
   int64_t stateOutputValueFixed = 0;
-  int64_t transportPriceRatioFixed = 100000;
+  int64_t localTransPriceFixed = 0;
   bool operator==(const NativeStateCapacitySnapshot&) const = default;
 };
 
@@ -74,7 +74,7 @@ inline bool ReadPdxShortString(const ReadFn& read, uint64_t addr, std::string* o
   uint64_t len = 0, cap = 0;
   std::memcpy(&len, buf.data() + 16, 8);
   std::memcpy(&cap, buf.data() + 24, 8);
-  if (len > 256) return false;
+  if (len > 256 || len > cap) return false;
   if (cap <= 15) {
     out->assign(reinterpret_cast<const char*>(buf.data()), static_cast<size_t>(len));
     return true;
@@ -86,9 +86,23 @@ inline bool ReadPdxShortString(const ReadFn& read, uint64_t addr, std::string* o
   return len == 0 || read(ptr, out->data(), static_cast<size_t>(len));
 }
 
+using GoodsValues = std::array<int64_t, 128>;
+
+inline int64_t BuildingSalesFixed(const GoodsValues& sell, const GoodsValues& prices, uint32_t count) {
+  if (count > sell.size()) return 0;
+  __int128 total = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (!sell[i]) continue;
+    if (sell[i] < 0 || prices[i] <= 0) return 0;
+    total += __int128(sell[i]) * prices[i];
+    if (total > __int128(INT64_MAX) * 100000) return 0;
+  }
+  return int64_t(total / 100000);
+}
+
 template <class ReadFn>
 inline bool ReadGoodsCounterValues(const ReadFn& read, uint64_t counterAddr, uint32_t goodCount,
-                                   std::vector<int64_t>& values, bool allowNegative = false) {
+                                   GoodsValues& values) {
   std::array<uint8_t, 0x30> hdr{};
   if (!counterAddr || !read(counterAddr, hdr.data(), hdr.size())) return false;
   uint64_t data = 0;
@@ -99,14 +113,16 @@ inline bool ReadGoodsCounterValues(const ReadFn& read, uint64_t counterAddr, uin
   std::memcpy(&count, hdr.data() + 0x14, 4);
   std::memcpy(&m0, hdr.data() + 0x20, 8);
   std::memcpy(&m1, hdr.data() + 0x28, 8);
-  if (count > cap || cap > 128 || (count && count != goodCount)) return false;
-  values.assign(goodCount, 0);
+  if (!goodCount || goodCount > 128 || count > cap || cap > 128 || (count && count != goodCount)) return false;
+  if ((count < 64 && (m0 >> count)) || (count <= 64 && m1) ||
+      (count > 64 && count < 128 && (m1 >> (count - 64)))) return false;
+  std::fill_n(values.begin(), goodCount, 0);
   if (!count) return m0 == 0 && m1 == 0;
-  if (!data || !read(data, values.data(), values.size() * 8)) return false;
+  if (data < 0x10000 || !read(data, values.data(), goodCount * 8)) return false;
   const std::array<uint64_t, 2> masks{{m0, m1}};
   for (uint32_t g = 0; g < goodCount; ++g) {
     if (!(masks[g / 64] & (uint64_t(1) << (g % 64)))) values[g] = 0;
-    else if (!allowNegative && values[g] < 0) return false;
+    else if (values[g] < 0) return false;
   }
   return true;
 }
@@ -133,10 +149,8 @@ inline StateCapacityInput ToStateCapacityInput(const NativeStateCapacitySnapshot
   in.basePriceImpact = double(raw.basePriceImpactFixed) / 100000.0;
   in.scriptPriceModifiers = double(raw.scriptPriceModifiersFixed) / 100000.0;
   in.vanillaMarketAccess = std::clamp(double(raw.vanillaMarketAccessFixed) / 100000.0, 0.0, 1.0);
-  if (raw.stateOutputValueFixed > 0) {
-    in.stateOutputValue = double(raw.stateOutputValueFixed) / 100000.0;
-  }
-  in.localTransPrice = std::max(0.0, double(raw.transportPriceRatioFixed) / 100000.0) * 30.0;
+  in.stateOutputValueFixed = raw.stateOutputValueFixed;
+  in.localTransPriceFixed = raw.localTransPriceFixed;
   in.previousLa = previousLa;
   return in;
 }
@@ -172,16 +186,8 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
   }
 
   uint32_t transGoodId = UINT32_MAX;
-  double baseTransCost = 30.0;
   for (const auto& g : catalogGoods) {
-    if (g.key == "transportation") {
-      transGoodId = g.id;
-      if constexpr (requires { g.baseCost; }) {
-        if (g.baseCost > 0.0 && std::isfinite(g.baseCost)) baseTransCost = g.baseCost;
-      } else if constexpr (requires { g.cost; }) {
-        if (g.cost > 0.0 && std::isfinite(g.cost)) baseTransCost = g.cost;
-      }
-    }
+    if (g.key == "transportation") transGoodId = g.id;
   }
 
   uint64_t bldgDb = 0, bldgEntries = 0;
@@ -254,7 +260,7 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
     if (!(maskWord & (uint64_t(1) << (slot & 0x3Fu)))) return 0;
     uint64_t chunkPtr = 0;
     if (!field(bldgEconChunks, uint64_t(slot >> 10) * 8ull, chunkPtr) || !chunkPtr) return 0;
-    std::vector<int64_t> sell;
+    detail::GoodsValues sell;
     if (!detail::ReadGoodsCounterValues(
             read, chunkPtr + uint64_t(slot & 0x3FFu) * 0xB0ull + 0x50ull, goodCount, sell)) {
       return 0;
@@ -264,7 +270,7 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
 
   std::vector<NativeStateCapacitySnapshot> out;
   out.reserve(states.size());
-  std::vector<int64_t> bldgSell, totalSell, vanillaBuy, localPrices;
+  detail::GoodsValues bldgSell, totalSell, vanillaBuy, localPrices;
   std::vector<uint32_t> stateBldgs;
 
   for (const auto& s : states) {
@@ -316,18 +322,9 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
     const bool havePrices = detail::ReadGoodsCounterValues(read, obj + 0xA10, goodCount, localPrices);
     if (!haveBldgSell || !haveTotalSell || !haveVanillaBuy) return fail("unreadable CState building goods counters");
 
-    if (havePrices) {
-      if (transGoodId < goodCount && localPrices[transGoodId] > 0 && baseTransCost > 0.0) {
-        row.transportPriceRatioFixed = static_cast<int64_t>(
-            std::llround((double(localPrices[transGoodId]) / 100000.0) / baseTransCost * 100000.0));
-      }
-      double outputVal = 0.0;
-      for (uint32_t g = 0; g < goodCount; ++g) {
-        if (bldgSell[g] > 0 && localPrices[g] > 0) {
-          outputVal += (double(bldgSell[g]) / 100000.0) * (double(localPrices[g]) / 100000.0);
-        }
-      }
-      row.stateOutputValueFixed = static_cast<int64_t>(std::llround(std::min(1e12, outputVal) * 100000.0));
+    if (havePrices && transGoodId < goodCount) {
+      row.localTransPriceFixed = localPrices[transGoodId];
+      row.stateOutputValueFixed = detail::BuildingSalesFixed(bldgSell, localPrices, goodCount);
     }
 
     std::set<uint64_t> railModNodes;

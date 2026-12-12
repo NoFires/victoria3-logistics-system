@@ -1,4 +1,5 @@
-# Build the local test harness (no game required).
+# -Offline runs synthetic tests only, with no deployment, game process or installed DLL access.
+param([switch]$Offline)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = Split-Path -Parent $here
@@ -6,6 +7,7 @@ $tools = 'E:\Program\C Compiler\MSYS2\ucrt64\bin'
 $gpuPython = (Get-Command python -ErrorAction Stop).Source
 $env:Path = "$tools;$env:Path"
 $testBuild = Join-Path $here 'build\tests'
+if ($Offline) { $testBuild = Join-Path $testBuild 'offline' }
 New-Item -ItemType Directory -Force $testBuild | Out-Null
 & $gpuPython (Join-Path $root 'tools/test_recovery_core.py')
 if ($LASTEXITCODE -ne 0) { throw 'native discovery regression tests failed' }
@@ -116,12 +118,14 @@ if ($LASTEXITCODE -ne 0) { throw 'native sea geography tests failed' }
 if ($LASTEXITCODE -ne 0) { throw 'native port tests build failed' }
 & (Join-Path $testBuild 'native_ports_tests.exe')
 if ($LASTEXITCODE -ne 0) { throw 'native port tests failed' }
-& $gpuPython (Join-Path $root 'tools\test_native_trade_selector.py')
-if ($LASTEXITCODE -ne 0) { throw 'exact-build native trade selector harness failed' }
-& $gpuPython (Join-Path $root 'tools/test_native_sort_abi.py')
-if ($LASTEXITCODE -ne 0) { throw 'native sorting ABI tests failed' }
-& $gpuPython (Join-Path $root 'tools\test_native_world_hub.py')
-if ($LASTEXITCODE -ne 0) { throw 'exact-build native world hub getter harness failed' }
+if (!$Offline) {
+  & $gpuPython (Join-Path $root 'tools\test_native_trade_selector.py')
+  if ($LASTEXITCODE -ne 0) { throw 'exact-build native trade selector harness failed' }
+  & $gpuPython (Join-Path $root 'tools/test_native_sort_abi.py')
+  if ($LASTEXITCODE -ne 0) { throw 'native sorting ABI tests failed' }
+  & $gpuPython (Join-Path $root 'tools\test_native_world_hub.py')
+  if ($LASTEXITCODE -ne 0) { throw 'exact-build native world hub getter harness failed' }
+}
 & (Join-Path $tools 'g++.exe') -std=c++20 -O2 -static "-I$here\src" `
   -o (Join-Path $testBuild 'native_economy_tests.exe') (Join-Path $here 'test\native_economy_tests.cpp')
 if ($LASTEXITCODE -ne 0) { throw 'native economy tests build failed' }
@@ -195,6 +199,11 @@ if ($LASTEXITCODE -ne 0) { throw "logistics capacity tests failed" }
 if ($LASTEXITCODE -ne 0) { throw "native economy write tests build failed" }
 & (Join-Path $testBuild 'native_economy_write_tests.exe')
 if ($LASTEXITCODE -ne 0) { throw "native economy write tests failed" }
+& (Join-Path $tools 'g++.exe') -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX "-I$here\src" `
+  -o (Join-Path $testBuild 'economy_controls_tests.exe') (Join-Path $here 'test\economy_controls_tests.cpp')
+if ($LASTEXITCODE -ne 0) { throw "economy controls tests build failed" }
+& (Join-Path $testBuild 'economy_controls_tests.exe')
+if ($LASTEXITCODE -ne 0) { throw "economy controls tests failed" }
 & (Join-Path $tools 'g++.exe') -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX "-I$here\src" `
   -o (Join-Path $testBuild 'freight_engine_tests.exe') (Join-Path $here 'test\freight_engine_tests.cpp') `
   (Join-Path $here 'src\freight_engine.cpp') (Join-Path $here 'src\native_trade_view.cpp') (Join-Path $here 'src\freight_worker.cpp') `
@@ -271,6 +280,15 @@ if ($LASTEXITCODE -ne 0) { throw 'flow shader GPU tests failed' }
 
 & python (Join-Path $root "tools\test_freight_loader.py")
 if ($LASTEXITCODE -ne 0) { throw "freight loader tests failed" }
+
+if ($Offline) {
+  foreach ($test in @('test_native_gui.py', 'test_flow_shader.py', 'test_helpers.py')) {
+    & $gpuPython -B (Join-Path $root "tools\$test")
+    if ($LASTEXITCODE -ne 0) { throw "Offline test failed: $test" }
+  }
+  Write-Host 'PASS offline tests (exact-build ABI, deployment and DLL runtime suites are separate)'
+  return
+}
 
 & python (Join-Path $root "tools\test_freight_deploy.py")
 if ($LASTEXITCODE -ne 0) { throw "freight deployment tests failed" }

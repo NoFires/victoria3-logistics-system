@@ -51,7 +51,7 @@ cbuffer NativeArrow : register(b0) {
     float AnimationLength; float MoveLength; float ClipLength; float TotalLength; float Width;
 };
 cbuffer NativeFlags : register(b1) { int IsSelected; int IsFaded; };
-cbuffer EngineStub : register(b2) { float4x4 ViewProjectionMatrix; float _FlatmapHeight; float _FlatmapLerp; float GlobalTime; };
+cbuffer EngineStub : register(b2) { float4x4 ViewProjectionMatrix; float _FlatmapHeight; float _FlatmapLerp; float GlobalTime; float _WaterHeight; };
 float4 FixProjectionAndMul(float4x4 m, float4 p) { return mul(m,p); }
 float GetHeight(float2 p) { return 0; }
 Texture2D DiffuseTexture: register(t0); Texture2D MaskTexture: register(t3);

@@ -71,6 +71,9 @@ int main(){
         "late UI world request preserves already copied new-world input while paused");
   auto duplicate=std::make_shared<NativeCaptureRequest>(*second);duplicate->revision=6;
   Check(worlds.Ensure(duplicate)==second && worlds.Take()==secondResult,"racing UI request cannot replace native source request or result");
+  Check(worlds.Ensure(duplicate,true)==duplicate && !worlds.Publish(second,secondResult),
+        "an explicit economic settings change supersedes the resident request and its late copy");
+  Check(worlds.Ensure(second,true)==duplicate,"stale settings refresh cannot undo a newer request");
   Check(!worlds.Publish(a,result),"old source cannot reappear after transition");
   epoch.store(3);++source.stateDb;
   Check(worlds.BindSource(source,epoch)==3 && epoch.load()==3,"UI-first transition is adopted without a second epoch advance");

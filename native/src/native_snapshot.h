@@ -102,9 +102,11 @@ class NativeSnapshotMailbox {
     }
     m_source=source;m_sourceWorld=world.load();return m_sourceWorld;
   }
-  std::shared_ptr<const NativeCaptureRequest> Ensure(std::shared_ptr<const NativeCaptureRequest> request) {
+  std::shared_ptr<const NativeCaptureRequest> Ensure(std::shared_ptr<const NativeCaptureRequest> request,
+                                                     bool refresh = false) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if(request && (!m_request || m_request->world<request->world)) {
+    if(request && (!m_request || m_request->world<request->world ||
+       (refresh && m_request->world==request->world && m_request->revision<request->revision))) {
       m_request=std::move(request);m_result.reset();m_error.clear();m_revision=0;
     }
     return m_request;

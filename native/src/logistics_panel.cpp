@@ -211,7 +211,7 @@ bool LogisticsPanel::Draw(const LogisticsDocument* doc,FreightViewKind kind) {
           FormatNativeTradeQuantity(doc->nativeTrade->domesticScopeQuantity).c_str());
       if (doc->scopeCapacity) {
         const auto& sc = *doc->scopeCapacity;
-        ImGui::Text("LA %.1f%% (raw %.1f%%) | Base %.1f + Rail %.1f | D_trans est %.1f / settled %.1f (3A:%u)",
+        ImGui::Text("LA %.1f%% (raw %.1f%%) | Base %.1f + Rail %.1f | D_trans est %.1f / planned %.1f (limited:%u)",
                     sc.dampedLa * 100.0, sc.rawLa * 100.0, sc.baseCapacity, sc.railCapacity,
                     sc.estimatedTransportDemand, sc.settledTransportDemand, sc.scheme3ACount);
         ImGui::TextDisabled("Unmet %.1f = short %.1f | disc %.1f | sea %.1f | land %.1f | transit %.1f",

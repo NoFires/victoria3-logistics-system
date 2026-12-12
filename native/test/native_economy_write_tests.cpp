@@ -20,8 +20,8 @@ int main() {
   LogisticsCapacityParams params;
   params.beta = 0.0;
   std::vector<StateCapacityInput> states = {
-      {4, 1000.0, 0.0, 0.0, false, 500.0, 1.0, 0.75, 0.0, 1.0, std::nullopt, 50000.0, 30.0},
-      {5, 80.0, 40.0, 20.0, false, 25.0, 1.0, 0.75, 0.15, 1.0, std::nullopt, 50000.0, 30.0},
+      {4, 1000.0, 0.0, 0.0, false, 500.0, 1.0, 0.75, 0.0, 1.0, std::nullopt, 5000000000LL, 3000000},
+      {5, 80.0, 40.0, 20.0, false, 25.0, 1.0, 0.75, 0.15, 1.0, std::nullopt, 5000000000LL, 3000000},
   };
   std::vector<StateEndpointDemand> demands = {{4, 1, 0.0, 200.0}, {5, 1, 200.0, 0.0}};
   std::vector<LogisticsCandidateFlow> flows = {{1, 4, 5, 200.0, {{4, false}, {5, false}}}};
@@ -43,17 +43,16 @@ int main() {
   StateEconomyWriteEntry low{-75000, 15000, 0, false};
   CHECK(ApplyControlledPriceImpactFixed(75000, low) == 15000);
 
-  // 3. Stage 3 Scheme 3B -> 3A automatic fallback when D_trans * P_trans >= 2% state GDP or price >= +70%.
-  // State 5: endpoint carried = 130 (base 160? wait: net non-rail = 100 - 40 - 20 = 40 -> base=160? Let's test small base!)
+  // Exceeding the sales cap or meeting the high price guard suppresses P1.
   std::vector<StateCapacityInput> smallGdp = {
-      {4, 1000.0, 0.0, 0.0, false, 500.0, 1.0, 0.75, 0.0, 1.0, std::nullopt, 100000.0, 30.0},
+      {4, 1000.0, 0.0, 0.0, false, 500.0, 1.0, 0.75, 0.0, 1.0, std::nullopt, 10000000000LL, 3000000},
       // net non-rail = 10 -> C_base=40; S_trans=50 -> C_rail=100; P1 carried=90 -> D_trans_3B = 25 * 30 = 750.
-      // Give stateOutputValue = 10000 -> 750 / 10000 = 7.5% >= 2% -> must fallback to 3A (0 settled since P2 transit=0)!
-      {7, 10.0, 0.0, 0.0, false, 50.0, 1.0, 0.75, 0.0, 1.0, std::nullopt, 10000.0, 30.0},
+      // Give stateOutputValue = 10000 -> 750 / 10000 = 7.5% >= 2% -> suppress P1 (0 settled since P2 transit=0)!
+      {7, 10.0, 0.0, 0.0, false, 50.0, 1.0, 0.75, 0.0, 1.0, std::nullopt, 1000000000LL, 3000000},
       // Same state with huge GDP (100000 -> 0.825% < 2%) and normal price (33.0 = 1.1x < 1.7x) -> stays 3B (settled = 25)!
-      {8, 10.0, 0.0, 0.0, false, 50.0, 1.0, 0.75, 0.0, 1.0, std::nullopt, 100000.0, 33.0},
-      // Same state with price spike (52.5 = 1.75x >= 1.70x) -> falls back to 3A!
-      {9, 10.0, 0.0, 0.0, false, 50.0, 1.0, 0.75, 0.0, 1.0, std::nullopt, 100000.0, 52.5},
+      {8, 10.0, 0.0, 0.0, false, 50.0, 1.0, 0.75, 0.0, 1.0, std::nullopt, 10000000000LL, 3300000},
+      // Same state with price spike (52.5 = 1.75x >= 1.70x) -> suppress P1.
+      {9, 10.0, 0.0, 0.0, false, 50.0, 1.0, 0.75, 0.0, 1.0, std::nullopt, 10000000000LL, 5250000},
   };
   std::vector<StateEndpointDemand> d3 = {
       {4, 1, 0.0, 270.0}, {7, 1, 90.0, 0.0}, {8, 1, 90.0, 0.0}, {9, 1, 90.0, 0.0}};
@@ -64,9 +63,38 @@ int main() {
   };
   const auto rep3 = EvaluateLogisticsCapacity(params, smallGdp, d3, f3);
   CHECK(rep3.has_value());
-  CHECK(rep3->states.at(7).scheme3AFallback && rep3->states.at(7).settledTransportDemand == 0.0);
-  CHECK(!rep3->states.at(8).scheme3AFallback && rep3->states.at(8).settledTransportDemand == 25.0);
-  CHECK(rep3->states.at(9).scheme3AFallback && rep3->states.at(9).settledTransportDemand == 0.0);
+  CHECK(rep3->states.at(7).transportLimited && rep3->states.at(7).plannedTransportFixed == 0);
+  CHECK(!rep3->states.at(8).transportLimited && rep3->states.at(8).plannedTransportFixed == 2500000);
+  CHECK(rep3->states.at(9).transportLimited && rep3->states.at(9).plannedTransportFixed == 0);
+
+  auto boundary = smallGdp;
+  boundary[1].stateOutputValueFixed = 3750000000LL;
+  boundary[2].stateOutputValueFixed = 0;
+  boundary[3].localTransPriceFixed = 0;
+  const auto guarded = EvaluateLogisticsCapacity(params, boundary, d3, f3);
+  CHECK(guarded.has_value());
+  for (auto sid : {7, 8, 9}) {
+    CHECK(guarded->states.at(sid).estimatedTransportDemand == 25.0);
+    CHECK(guarded->states.at(sid).plannedTransportFixed == 0);
+  }
+
+  CHECK(MaxTransportOrderFixed(3750000000LL, 3000000) == 2499999);
+  CHECK(MaxTransportOrderFixed(3750000001LL, 3000000) == 2500000);
+  CHECK(MaxTransportOrderFixed(INT64_MAX, 1) == INT64_MAX);
+  CHECK(MaxTransportOrderFixed(INT64_MAX, INT64_MAX) == 1999);
+  CHECK(MaxTransportOrderFixed(0, 3000000) == 0);
+  CHECK(MaxTransportOrderFixed(100000, -1) == 0);
+  CHECK(LimitTransportOrderFixed(2500000, 2500000, 3750000000LL, 3000000) == 2499999);
+  CHECK(LimitTransportOrderFixed(2500000, 200, 3750000000LL, 3000000) == 200);
+  CHECK(LimitTransportOrderFixed(2500000, 200, 10000000000LL, 5100000) == 200);
+  CHECK(LimitTransportOrderFixed(2500000, 200, 10000000000LL, 5099999) == 2500000);
+  for (int64_t price : {1, 2999999, 3000000, 5100000, 5250000}) {
+    for (int64_t sales = 1; sales < 5000000000LL; sales += 817871) {
+      auto limit = MaxTransportOrderFixed(sales, price);
+      CHECK(limit * price * 50 < sales * 100000);
+      CHECK((limit + 1) * price * 50 >= sales * 100000);
+    }
+  }
 
   // 4. ValidateLiveStateMarketWriteTarget rejects multiplayer, wrong world, loading phase, and stale handles.
   constexpr uint64_t module = 0x140000000ull, root = 0x30000ull, machine = 0x40000ull,
@@ -85,6 +113,55 @@ int main() {
     }
     return true;
   };
+  const auto counter = [&](uint64_t offset, int64_t first, int64_t second) {
+    const auto header = stateObj + offset;
+    const auto data = header + 0x10000;
+    put(header, std::array<uint8_t, 0x30>{});
+    put(header + 8, data);
+    put(header + 0x10, uint32_t(2));
+    put(header + 0x14, uint32_t(2));
+    put(header + 0x20, uint64_t(3));
+    put(data, first);
+    put(data + 8, second);
+  };
+  StateEconomyWriteEntry order{};
+  order.settledTransportFixed = 2500000;
+  counter(0xD0, 0, 5000000);
+  counter(0x170, 0, 1000000);
+  counter(0x1D0, 100000000, 0);
+  counter(0xA10, 4000000, 3000000);
+  auto live = [&] { return LiveTransportOrderFixed(read, stateObj, 2, 1, order); };
+  CHECK(live() == 2500000);
+  counter(0x170, 0, 4999999);
+  CHECK(live() == 1);
+  counter(0x170, 0, 1000000);
+  counter(0xA10, 3750000, 3000000);
+  CHECK(live() == 0);
+  order.transitTransportFixed = 2500000;
+  CHECK(live() == 2499999);
+  counter(0xA10, 3750000, 3000001);
+  CHECK(live() == 2499999);
+  counter(0xA10, 3750000, 3000002);
+  CHECK(live() == 2499998);
+  counter(0xA10, 0, 3000000);
+  CHECK(live() == 0);
+  counter(0xA10, 4000000, 3000000);
+  CHECK(!LiveTransportOrderFixed(read, stateObj, 2, 2, order));
+  CHECK(!LiveTransportOrderFixed(read, stateObj, 129, 1, order));
+  for (auto field : {0x10, 0x14, 0x20}) {
+    counter(0x170, 0, 1000000);
+    put(stateObj + 0x170 + field, uint32_t(field == 0x20 ? 4 : 1));
+    CHECK(live() == 0);
+  }
+  counter(0x170, 0, -1);
+  CHECK(live() == 0);
+  counter(0x170, 0, 1000000);
+  mem.erase(stateObj + 0x170 + 0x10000);
+  CHECK(live() == 0);
+  detail::GoodsValues values{INT64_MAX, INT64_MAX};
+  CHECK(detail::BuildingSalesFixed(values, values, 2) == 0);
+  CHECK(detail::BuildingSalesFixed({50000, 50000}, {1, 1}, 2) == 1);
+
   put(module + 0x05C3EF90ull, root);
   put(root, module + 0x04689518ull);
   put(root + 0x588, uint32_t(4));
@@ -128,11 +205,17 @@ int main() {
   CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
 
   EconomyWriteRegistry reg;
-  reg.SetPlan(std::make_shared<EconomyWritePlan>(plan1));
+  EconomySettings cfg;
+  cfg.economyBeta = 1.0f;
+  cfg.economySettle = true;
+  reg.Configure(cfg);
+  uint64_t gen;
+  reg.Configuration(gen);
+  CHECK(reg.SetPlan(std::make_shared<EconomyWritePlan>(plan1), gen));
   CHECK(reg.CurrentPlan() != nullptr);
   reg.Clear();
   CHECK(reg.CurrentPlan() == nullptr);
 
-  std::puts("PASS: controlled economy write plan, 3B->3A guardrails, multiplayer/world/handle gates");
+  std::puts("PASS: controlled economy write plan, strict 3B guardrails, multiplayer/world/handle gates");
   return 0;
 }

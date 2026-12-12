@@ -1,0 +1,54 @@
+#include "native_economy_write.h"
+#include <cassert>
+#include <cstdio>
+
+using namespace v3;
+
+int main() {
+  EconomyWriteRegistry registry;
+  EconomySettings cfg;
+  for (const auto bad : {"-1", "1.1", "1junk", "NaN", "inf", "1e20", ""}) {
+    cfg.Read("economy_settle", bad);
+    cfg.Read("economy_beta", bad);
+    assert(!cfg.economySettle && !cfg.economyBeta);
+  }
+  cfg.Read("economy_k1", "NaN");
+  cfg.Read("economy_c_trans", "0");
+  assert(cfg.economyK1 == 20 && cfg.economyTransportPerFreight == 0.05f);
+  cfg.Read("economy_k1", "0");
+  assert(cfg.economyK1 == 0);
+  cfg.Read("economy_settle", "1");
+  cfg.Read("economy_beta", "0.5");
+  assert(cfg.economySettle && cfg.economyBeta == 0.5f);
+  auto plan = std::make_shared<EconomyWritePlan>();
+  plan->world = 1;
+  plan->revision = 1;
+  plan->beta = cfg.economyBeta;
+  plan->priceWriteEnabled = plan->settleWriteEnabled = true;
+  uint64_t initial = 0, changed = 0;
+  assert(!registry.SetPlan(plan, initial));
+  registry.Configure(cfg);
+  registry.Configuration(initial);
+  assert(registry.SetPlan(plan, initial));
+  for (const bool settle : {false, true}) {
+    cfg.economySettle = settle;
+    cfg.economyBeta = settle ? 0.0f : 0.5f;
+    registry.Configure(cfg);
+    assert(!registry.CurrentPlan());
+    registry.Configuration(changed);
+    assert(!registry.SetPlan(plan, initial) && !registry.SetPlan(plan, changed));
+    auto one = std::make_shared<EconomyWritePlan>(*plan);
+    one->priceWriteEnabled = !settle;
+    one->settleWriteEnabled = settle;
+    one->revision = 3;
+    assert(registry.SetPlan(one, changed));
+    auto late = std::make_shared<EconomyWritePlan>(*one);
+    late->revision = 2;
+    assert(!registry.SetPlan(late, changed) && registry.CurrentPlan() == one);
+    registry.Clear();
+    assert(!registry.SetPlan(one, changed));
+  }
+  registry.Configure(EconomySettings{});
+  assert(!registry.CurrentPlan());
+  std::puts("PASS: invalid configuration, independent toggles and stale plan rejection");
+}

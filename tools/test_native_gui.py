@@ -8,9 +8,21 @@ patched = patch_market(raw)
 assert patched.count("InformationPanel.SelectTab('ironroad_logistics')") == 1
 assert patched.count('ironroad_market_logistics_content = {') == 1
 original = raw.decode('utf-8-sig')
-for tab in ('default','world_market_trade','food_security','states'):
+for tab in ('default','world_market_trade','straits','food_security','states'):
     expression = f"InformationPanel.SelectTab('{tab}')"
     assert patched.count(expression) == original.count(expression), tab
+tabs_start, tabs_end = block(patched, r'\btab_buttons\s*=\s*\{')
+tabs = patched[tabs_start:tabs_end+1]
+overrides = re.findall(r'blockoverride\s+"([^"]+)"', tabs)
+assert len(overrides) == len(set(overrides)), 'logistics must not replace a vanilla market tab'
+assert 'blockoverride "sixth_button' not in tabs, 'vanilla tab_buttons only exposes five slots'
+if "InformationPanel.SelectTab('straits')" in original:
+    assert tabs.count('tab_button = {') == 1 and tabs.count('using = selected_tabs') == 1
+    assert 'input_action' not in tabs, 'do not steal a vanilla tab shortcut'
+else:
+    assert 'fifth_button_click' in overrides
+assert tabs.count("InformationPanel.SelectTab('ironroad_logistics')") == 1
+assert tabs.count("InformationPanel.IsTabSelected('ironroad_logistics')") == 2
 assert patched.count('MarketPanel.GetSearchBar') == original.count('MarketPanel.GetSearchBar')
 assert patched.count('MarketPanel.GetFilters') == original.count('MarketPanel.GetFilters')
 # Keeping callback names is insufficient: the original controls must remain
@@ -250,6 +262,10 @@ for content in localization_files().values():
     for key in ('LEGEND_STATE', 'LEGEND_MARKET', 'LEGEND_GOODS', 'LEGEND_NATIVE', 'WIDTH_TOOLTIP',
                 'LOGISTICS_ACCESS', 'MARKET_ACCESS_TOOLTIP', 'STATE_ACCESS_TOOLTIP'):
         assert f' IRONROAD_{key}:' in text
+    suffix = '_en_v1' if text.startswith('l_english:') else '_v1'
+    for scope, prefix in [('MARKET', 'ironroad_'), ('STATE', 'ironroad_state_')]:
+        expression = f"[GetVariableSystem.Get('{prefix}access_tip{suffix}')]"
+        assert f' IRONROAD_{scope}_ACCESS_TOOLTIP:0 "{expression}"' in text
 assert ' IRONROAD_COLOR_GOODS:0 "Single good"' in localization_files()['localization/english/ironroad_l_english.yml'].decode('utf-8-sig')
 assert "ironroad_access_v1" in fragment and "ironroad_state_access_v1" in fragment
 print('PASS: formal colour modes, selected-good indicator and bilingual eight-band legend match production width thresholds/ratios')
