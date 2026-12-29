@@ -1,0 +1,83 @@
+# 贡献指南
+
+从[当前状态](transport/STATUS.md)选择问题，按[总计划 §2.4](MASTER_PLAN.md#24-按主题重读)核对需求。玩家安装、升级前注意事项和卸载见 [README](../README.md#安装与卸载)。
+
+## 工作区与备份
+
+正式线为本地 `main`，以 `git status -sb`、`git log -1` 和 `git worktree list` 为准。一个迁移任务同时只允许一个活动工作区。历史 worktree 只读。以下命令都从仓库根目录运行，示例变量替换为本次会话和未占用轮次。
+
+```powershell
+$owner = '<会话 ID>'
+$round = '<轮次号>'
+python tools\agent_preflight.py
+python tools\agent_preflight.py --claim '任务描述' --owner $owner --round $round
+```
+
+- 预检遇到上游落后、未知改动或他人的有效 claim，先查来源。`--allow-dirty` 仅用于接续自己的改动。不要强行释放他人登记。默认有效期 8 小时。
+- 修改源码或批量精简前，在工作区外 `v3-analysis/checkpoints/<日期>-<主题>/before/` 备份受影响的原件，记录提交、相对路径和 SHA256。本机检查点位于仓库同级的 `v3-analysis`。部署前另存实际安装的两份 DLL、配置和哈希，回滚只用已核对的备份。
+- 发现同一任务分叉时暂停相关改动、合并和部署，分别保存快照，按共同基线做三路比对。逐项比较同构建实机、完整回归、隔离夹具和静态证据，保留其他作者的工作。实验分支从本地 `main` 创建，用 `--allow-branch`，不得部署。合入前完成构建、回归、差异记录及用户确认。
+- 先定验收标准，修复前用最小用例重现。新增原生测试接入 [build_tests.ps1](../native/build_tests.ps1)。仅修改相关文件，沿用已有接口和风格。未验证的 ABI、所有权或原生生命周期保持禁用。
+
+## 构建环境
+
+Windows x64、PowerShell、MSYS2 UCRT64 的 GCC/G++（C++20、windres）、Python 3.12。开发依赖见 [requirements.txt](../requirements.txt)，[离屏 GPU 测试](../tools/test_flow_gpu.py)还会导入 Pillow。
+
+```powershell
+python -m pip install -r requirements.txt Pillow
+```
+
+[构建](../native/build.ps1)和[测试](../native/build_tests.ps1)脚本内的 `$tools`、GPU 测试的 `COMPILER` 以及部分脚本中的 Steam 目录为固定路径，换机器先核对。部署的 `-GameRoot` 不改测试路径。手动调用 g++ 时只在本次进程把 UCRT64 的 `bin` 放到 PATH 前面。先保存 `$python = (Get-Command python).Source`，后续用 `& $python` 调用原解释器，避免误用 MSYS2 自带 Python。
+
+| 输入 | 用途 |
+|---|---|
+| [native/src](../native/src) · [native/test](../native/test) | 运行时、纯模型、回归和只读探针 |
+| [data](../data) | `heights.bin`、`positions.txt`、`provinces.bin`、`splines.bin`、`terrain_names.txt` 均参与打包 |
+| [native/assets](../native/assets) · [native/third_party](../native/third_party) | GUI、着色器、ImGui 和 MinHook，均需保留 |
+| [tools](../tools) | 开发分析、生成、测试与验收工具，玩家运行时不调用 |
+
+## 试编与回归
+
+默认目标为 1.15.3。游戏运行期间可做离线工作，不动安装目录。仅跑测试可跳过第一条试编命令。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File native\build.ps1 -Offline
+powershell -ExecutionPolicy Bypass -File native\build_tests.ps1 -Offline
+```
+
+试编输出到 `native/build/offline-1.15.3/dist/`，离线测试输出到 `native/build/tests/offline-1.15.3/`，部分工具共用 `native/build/tests/`。离线测试跳过部署和 DLL 运行时套件，1.15.3 仍需对应 EXE、原版 GUI 和纹理。两脚本均接受 `-Profile 1.15.1`。旧版离线模式跳过精确 EXE 验证。
+
+正式构建和完整回归按以下顺序逐条运行，出错先定位。**完整回归、自测、安装和卸载前关闭所有游戏实例**，不要为了测试结束玩家进程。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File native\build.ps1
+powershell -ExecutionPolicy Bypass -File native\build_tests.ps1
+python -B tools\verify_embedded.py
+powershell -ExecutionPolicy Bypass -File tools\selftest.ps1
+powershell -ExecutionPolicy Bypass -File tools\test_debug_default.ps1
+```
+
+- 两个版本的正式构建都写根目录 `dist/version.dll` 和 `dist/freight/freight.dll`。`native/build/` 可重建，清理后必须完整编译。`-ResourcesOnly` 要求已有且未过期的目标文件。
+- 完整回归包含[临时目录安装测试](../tools/test_freight_deploy.py)。存在正式主体时才执行 DLL 运行时检查，包括 GUI、加载器、计时和隔离桌面读回。必须核对实际执行的测试段，不能从退出码推断已安装到游戏。
+- 更换交付 DLL 后，按[验收规程](BENCHMARKING.md)用同一构建重测，保留失败和未测项。部署只用 [deploy.ps1](../deploy.ps1)，确认安装与实测文件哈希一致。
+
+## 记录与交接
+
+| 要记录的问题 | 唯一维护位置 |
+|---|---|
+| 现在优先做什么、卡在哪里 | [状态与下一步](transport/STATUS.md) |
+| 哪些是需求、哪些还未立项 | [总计划](MASTER_PLAN.md) · [经济设计](ECONOMY_DESIGN.md) |
+| 实现在哪里、适用哪个构建 | [架构](ARCHITECTURE.md) · [引擎适配](ENGINE_RE_NOTES.md) |
+| 如何复测、实际测到了什么 | [验收规程](BENCHMARKING.md) · [实测结果](RESULTS.md) |
+| 玩家会遇到什么、版本改了什么 | [排障](TROUBLESHOOTING.md) · [更新记录](CHANGELOG.md) |
+
+优先更新已有条目，交代条件、反例、验证方法和限制。每个工作单元同步 [AGENTS §6](../AGENTS.md#6-进度日志) 的最近交接和当前状态，避免重复追加逐轮操作过程。中文 Markdown 使用 UTF-8 无 BOM。检查相对链接及标题锚点，运行 `git diff --check`。按任务范围本地提交，远程推送遵照用户指示。交接或退出前释放登记。
+
+```powershell
+python tools\agent_preflight.py --release --owner $owner
+```
+
+## 发布检查
+
+- 源码提交不含 `dist/`、`native/build/`、游戏 EXE、存档、原始日志、转储、个人信息或私有分析资料。不要直接打包整个工作目录。
+- 项目尚未选定许可证。发布前核对 Dear ImGui、MinHook、HDE 的许可声明以及地图派生数据、界面和着色器的分发范围。
+- 玩家交付物只需两份 DLL。附上适配版本、SHA256、安装和恢复办法、默认经济设置与实测限制。原始 starter 清单只描述当时的文本包，不用于判断当前文件可否删除。

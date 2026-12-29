@@ -20,7 +20,7 @@ struct GuiVariableProbe {
 // Read-only probe of the engine GUI variable map ("GetVariableSystem").
 // Verifies the build-specific getter signature before calling it, validates all
 // pointers with VirtualQuery and never writes to the map. Gated behind an
-// explicit debug setting; see DECISIONS.md D17.
+// explicit debug setting; see docs/ENGINE_RE_NOTES.md (D17).
 GuiVariableProbe ProbeGuiVariables(uint8_t* base);
 // Formal UI polling: copy only exact requested keys, resolving hash collisions
 // by the full key. Same verified getter/map layout and UI-thread ownership.
@@ -30,7 +30,7 @@ GuiVariableProbe ProbeGuiVariableKeys(uint8_t* base,const std::vector<std::strin
 GuiVariableProbe ProbeGlobalStringMap(uint8_t* base);
 // Debug-only write experiment: inserts or updates one GUI variable through the
 // engine map (Murmur3 hash + engine std::string assign). Requires the
-// build-specific signatures; see DECISIONS D17/D18.
+// build-specific signatures; see docs/ENGINE_RE_NOTES.md (D17/D18).
 bool WriteGuiVariableProbe(uint8_t* base, const std::string& key, const std::string& value,
                            std::string* error);
 // Inserts or updates a GUI variable string. Used by the native panel text bridge

@@ -1,4 +1,4 @@
-// Exact-build read-only diagnostic. Verify the EXE hash in PROFILE.md first.
+// Exact-build read-only diagnostic. Verify the EXE hash in docs/ENGINE_RE_NOTES.md first.
 // No attach, pause, writes, native getters or filesystem initialization.
 #include "native_vfs.h"
 #include <windows.h>
