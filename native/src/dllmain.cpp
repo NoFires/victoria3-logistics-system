@@ -51,7 +51,6 @@ DWORD WINAPI BootstrapThread(LPVOID) {
   v3::LogInit(logDir);
   V3_INFO("loader attached: pid=%lu base=%p", (unsigned long)GetCurrentProcessId(),
           GetModuleHandleW(nullptr));
-  AddVectoredExceptionHandler(1, &AccessViolationLogger);
 
   std::wstring exePath = v3::ModulePath(nullptr);
   std::string err;
@@ -61,7 +60,18 @@ DWORD WINAPI BootstrapThread(LPVOID) {
     V3_ERR("embedded runtime unavailable: %s", err.c_str());
     v3::LogFlush(true);
     return 0;
-  } else if (ok && !v3::InstallEmbeddedAssetHook(&err)) {
+  }
+
+  // The loader tests also prepare resources in Python. Only the standalone
+  // graphics harness needs Present hooks without a verified game profile.
+  const auto exeName = exePath.substr(exePath.find_last_of(L"\\/") + 1);
+  if (!ok && _wcsicmp(exeName.c_str(), L"harness.exe") != 0) {
+    V3_WARN("unsupported executable; overlay and native hooks disabled");
+    v3::LogFlush(true);
+    return 0;
+  }
+  AddVectoredExceptionHandler(1, &AccessViolationLogger);
+  if (ok && !v3::InstallEmbeddedAssetHook(&err)) {
     V3_ERR("embedded asset hook unavailable: %s", err.c_str());
   }
 

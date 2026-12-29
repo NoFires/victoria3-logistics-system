@@ -23,7 +23,7 @@ if ($Clean -and (Test-Path $build)) { Remove-Item -Recurse -Force $build }
 New-Item -ItemType Directory -Force $build, $dist | Out-Null
 
 $cxxflags = @(
-  '-std=c++20', '-O2', '-g', '-fno-omit-frame-pointer',
+  '-std=c++20', '-O2', '-g', '-fno-omit-frame-pointer', "-ffile-prefix-map=$root=.",
   '-DUNICODE', '-D_UNICODE', '-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX',
   '-D_CRT_SECURE_NO_WARNINGS', '-D_WIN32_WINNT=0x0A00',
   "-I$here\src", "-I$here\third_party\imgui", "-I$here\third_party\imgui\backends",
@@ -103,13 +103,13 @@ if ($LASTEXITCODE -ne 0) { throw 'embedded runtime packaging failed' }
 if ($LASTEXITCODE -ne 0) { throw 'embedded resource compilation failed' }
 $objects += (Join-Path $build 'embedded_resources.o')
 Write-Host "LINK $out"
-& $gpp -shared -static '-Wl,--exclude-all-symbols' '-Wl,--no-insert-timestamp' -o $out @objects `
+& $gpp -shared -static '-Wl,--exclude-all-symbols' '-Wl,--no-insert-timestamp' '-Wl,--strip-debug' -o $out @objects `
   '-ld3d11' '-ldxgi' '-ldxguid' '-ld3dcompiler' '-ldwmapi' '-luser32' '-lgdi32' '-lshell32' '-lole32' '-luuid' '-ladvapi32' '-lversion'
 if ($LASTEXITCODE -ne 0) { throw "link failed" }
 
 # Build the independent proxy; the core retains all embedded resources.
 $proxy = Join-Path $dist 'version.dll'
-& $gpp @cxxflags -shared -static '-Wl,--no-insert-timestamp' (Join-Path $here 'src\proxy.cpp') -o $proxy
+& $gpp @cxxflags -shared -static '-Wl,--no-insert-timestamp' '-Wl,--strip-debug' (Join-Path $here 'src\proxy.cpp') -o $proxy
 if ($LASTEXITCODE -ne 0) { throw 'proxy build failed' }
 foreach ($path in @($proxy, $out)) {
   $item = Get-Item -LiteralPath $path

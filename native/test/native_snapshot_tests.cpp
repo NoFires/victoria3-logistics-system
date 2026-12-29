@@ -12,6 +12,13 @@ int main(){
   Check(!NativeCaptureDue(true,true,1,1,2,2,1001,1000),"commands while already paused reuse the last snapshot");
   Check(NativeCaptureDue(false,false,2,1,2,2,1001,1000) && NativeCaptureDue(false,false,1,1,3,2,1001,1000),
       "new world/request bypasses previous world's timer");
+  // The first copy failed at t=1000. The command runner still receives work.
+  auto retry=[](uint64_t now,bool paused=false,bool wasPaused=false,uint64_t world=1,uint64_t request=2){
+    return NativeCaptureDue(paused,wasPaused,world,1,request,2,now,1000,false);
+  };
+  Check(!retry(1001) && !retry(1999) && retry(2000),"failed capture waits one second before retrying");
+  Check(!retry(1010,true,true) && retry(1010,true,false),"only a new pause bypasses the retry delay");
+  Check(retry(1001,false,false,2) && retry(1001,false,false,1,3),"replacement world/request can retry immediately");
   NativeAccessObservation s;s.phase=4;s.access=2;s.owns=1;s.context=1;
   Check(IsNativeCapturePoint(kRvaCommandScopeReturn,s),"completed command with native ownership accepted");
   Check(!IsNativeCapturePoint(kRvaCommandScopeReturn+1,s),"same scope flags at another caller confer no permission");

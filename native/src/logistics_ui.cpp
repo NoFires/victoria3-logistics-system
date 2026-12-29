@@ -250,10 +250,10 @@ LogisticsDocument BuildLogisticsDocument(const EconomySnapshot& snapshot,const N
 static std::string FormatScopeCapacityTooltip(const ScopeCapacitySummary& c,bool state,bool en) {
   const auto& u=c.unmet;
   const struct {double amount;const char* advice;} causes[]={
-    {u.upstreamShortage,en?"Expand supply or find new trading partners.":"扩大供给或开拓贸易伙伴。"},
+    {u.upstreamShortage,en?"Increase supply for shortages. Find buyers for surpluses.":"缺货时增加供给，积压时寻找买家。"},
     {u.disconnected,en?"Connect isolated states by rail or port.":"为断路州接通铁路或港口。"},
     {u.seaAccessCap,en?"Check port access and blockades.":"检查港口通行和封锁情况。"},
-    {u.landCapacityCap,en?"Expand local railways or maintain roads.":"扩建当地铁路或维护道路。"},
+    {u.landCapacityCap,en?"Compare spare capacity at both ends before expanding railways.":"先比较收发两端的剩余运力，再决定在哪里扩建铁路。"},
     {u.transitCapacityCap,en?"Expand railways in transit states.":"扩建沿途州的铁路。"}
   };
   const auto largest=std::max_element(std::begin(causes),std::end(causes),
@@ -269,7 +269,7 @@ static std::string FormatScopeCapacityTooltip(const ScopeCapacitySummary& c,bool
   tip+=(en?"\nUnmatched ":"\n供需缺口 ")+CompactQuantity(u.upstreamShortage);
   tip+=(en?"  |  Disconnected ":"  |  断路 ")+CompactQuantity(u.disconnected);
   tip+=(en?"\nSea limit ":"\n海运受限 ")+CompactQuantity(u.seaAccessCap);
-  tip+=(en?"  |  Local limit ":"  |  州容量不足 ")+CompactQuantity(u.landCapacityCap);
+  tip+=(en?"  |  Endpoint limit ":"  |  收发端受限 ")+CompactQuantity(u.landCapacityCap);
   tip+=(en?"  |  Transit ":"  |  过境拥堵 ")+CompactQuantity(u.transitCapacityCap);
   tip+='\n';
   tip+=largest->amount>1e-9?largest->advice:(en?"No unmet demand.":"当前无缺口。");

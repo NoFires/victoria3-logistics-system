@@ -21,11 +21,12 @@ inline bool IsNativeCapturePoint(uint64_t caller,const NativeAccessObservation& 
 // or request changed, or 30 s after the last copy. Commands while already
 // paused reuse the last snapshot: repeating whole-world copies at the same
 // date blocked the command thread ~390 ms each (four copies in one second).
-// Paused edits surface at the next pause entry or within the same 30 s bound
-// the running state already has.
-inline bool NativeCaptureDue(bool paused,bool pausedAtLastCommand,uint64_t world,uint64_t copiedWorld,
-                             uint64_t request,uint64_t copiedRequest,uint64_t now,uint64_t copiedAt) {
-  return (paused && !pausedAtLastCommand) || world!=copiedWorld || request!=copiedRequest || now-copiedAt>=30000;
+// Retry a failed copy after one second, not on every subsequent command.
+inline bool NativeCaptureDue(bool paused,bool pausedAtLastCommand,uint64_t world,uint64_t attemptedWorld,
+                             uint64_t request,uint64_t attemptedRequest,uint64_t now,uint64_t attemptedAt,
+                             bool published=true) {
+  return (paused && !pausedAtLastCommand) || world!=attemptedWorld || request!=attemptedRequest ||
+      (now>=attemptedAt && now-attemptedAt>=(published?30000:1000));
 }
 struct NativeCaptureRequest {
   // revision is the minimum version allocated for this resident request;
@@ -112,7 +113,8 @@ class NativeSnapshotMailbox {
     return m_request;
   }
   uint64_t LatestRevision() const {
-    std::lock_guard<std::mutex> lock(m_mutex);return m_revision;
+    // Write hooks only need the invalidation stamp, never the pending result.
+    return m_revision.load();
   }
   void Request(std::shared_ptr<const NativeCaptureRequest> request) {
     std::lock_guard<std::mutex> lock(m_mutex);m_request=std::move(request);m_result.reset();m_error.clear();m_revision=0;
@@ -166,7 +168,7 @@ class NativeSnapshotMailbox {
   std::shared_ptr<const NativeCaptureRequest> m_request;
   std::shared_ptr<const NativeCaptureResult> m_result;
   std::string m_error;
-  uint64_t m_revision=0;
+  std::atomic<uint64_t> m_revision{0};
   NativeAccessObservation m_source;
   uint64_t m_sourceWorld=0;
 };

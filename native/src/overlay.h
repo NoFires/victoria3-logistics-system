@@ -172,7 +172,7 @@ class Overlay {
   void* m_origDestroyNativeWorld = nullptr;
   void* m_origStateUpdateAccessAndImpact = nullptr;
   void* m_origStateRebuildOrders = nullptr;
-  bool m_economyHooksInstalled = false;
+  std::atomic<bool> m_economyHooksInstalled{false};
   EconomyWriteRegistry m_economyWrites;
   struct EconomyPlanInput {
     std::shared_ptr<const EconomySnapshot> snapshot;
@@ -337,9 +337,9 @@ class Overlay {
   std::atomic<bool> m_nativeRecoveryStatusDirty{false};
   void PollHideFlows();
   NativeSnapshotMailbox m_snapshotMailbox;
-  std::atomic<uint64_t> m_lastNativeSnapshotAt{0},m_lastNativeRequestRevision{0},
-      m_lastNativeSnapshotWorld{0};
-  std::atomic<bool> m_lastNativeCommandPaused{false};
+  std::atomic<uint64_t> m_lastNativeAttemptAt{0},m_lastNativeRequestRevision{0},
+      m_lastNativeAttemptWorld{0};
+  std::atomic<bool> m_lastNativeCommandPaused{false},m_lastNativeAttemptPublished{false};
   void RequestNativeSnapshot(bool refresh = false);
   void CopyAtNativeScopeEnd(uint64_t caller);
   // UI drains owned copies only. Engine database copies run in the completed

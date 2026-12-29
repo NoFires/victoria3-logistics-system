@@ -151,92 +151,122 @@ struct BottleneckPassResult {
   std::vector<bool> cappedByGate;
 };
 
-// Progressive bottleneck water-filling (order-independent max-min proportional sharing).
+// Settle a bottleneck only when every route can use its share there. A provisional
+// reservation at another state must not permanently reduce this route's demand.
 inline BottleneckPassResult RunProgressiveBottleneck(
-    const std::vector<NormalizedFlow>& flows,
-    const std::vector<double>& demandCaps,
-    bool transitPass,
-    GateBudgets budgets) {
+    const std::vector<NormalizedFlow>& flows, const GateBudgets& budgets) {
   constexpr double kEps = 1e-12;
   const size_t n = flows.size();
-  BottleneckPassResult res{demandCaps, std::vector<bool>(n, false), std::vector<bool>(n, false)};
+  BottleneckPassResult res{std::vector<double>(n), std::vector<bool>(n), std::vector<bool>(n)};
   struct Gate {
-    std::vector<std::pair<size_t, bool>> visits;
-    double total = 0.0, sea = 0.0;
-    double totalRem = 0.0, seaRem = 0.0;
-    bool seaStrictlySmaller = false, dirty = true;
+    std::vector<std::pair<size_t, bool>> visits; // flow, transit
+    double remaining = 0.0;
+    double rate[2] = {};
   };
-  // Keep state tie order and the original summation order within each state.
-  std::map<uint32_t, Gate> gates;
+  std::map<std::pair<uint32_t, bool>, Gate> gates; // state, sea (total wins ties)
   for (size_t i = 0; i < n; ++i) {
-    if (!(demandCaps[i] > kEps)) continue;
-    const auto& visits = transitPass ? flows[i].transitVisits : flows[i].endpointVisits;
-    for (const auto& v : visits) gates[v.state].visits.emplace_back(i, v.usesSeaGate);
+    res.allocated[i] = flows[i].requested;
+    if (flows[i].requested <= kEps) continue;
+    for (bool transit : {false, true}) {
+      for (const auto& v : transit ? flows[i].transitVisits : flows[i].endpointVisits) {
+        gates[{v.state, false}].visits.emplace_back(i, transit);
+        if (v.usesSeaGate) gates[{v.state, true}].visits.emplace_back(i, transit);
+      }
+    }
   }
-  for (auto& [st, gate] : gates) {
-    gate.totalRem = budgets.totalRem[st];
-    gate.seaRem = budgets.seaRem[st];
-    gate.seaStrictlySmaller = budgets.seaStrictlySmaller[st];
+  for (auto& [key, gate] : gates) {
+    gate.remaining = (key.second ? budgets.seaRem : budgets.totalRem).at(key.first);
   }
 
-  while (true) {
-    double bestRatio = 1.0;
-    uint32_t bestState = 0;
-    bool bestIsSea = false;
-    bool found = false;
+  std::vector<bool> done(n);
+  std::vector<double> share(n);
+  while (!gates.empty()) {
+    std::fill(share.begin(), share.end(), 1.0);
+    auto tightest = gates.end();
+    double ratio = 1.0;
+    for (auto it = gates.begin(); it != gates.end();) {
+      auto& gate = it->second;
+      double demand[2] = {};
+      // Re-sum pending requests in canonical order to preserve small quantities.
+      std::erase_if(gate.visits, [&](const auto& visit) {
+        const auto [i, transit] = visit;
+        if (done[i]) gate.remaining = std::max(0.0, gate.remaining - res.allocated[i]);
+        else demand[transit] += flows[i].requested;
+        return bool(done[i]);
+      });
+      if (gate.visits.empty()) {
+        it = gates.erase(it);
+        continue;
+      }
+      double left = gate.remaining;
+      for (bool transit : {false, true}) {
+        const double need = demand[transit];
+        gate.rate[transit] = need <= left + kEps ? 1.0 : left / need;
+        left = std::max(0.0, left - need);
+      }
+      for (const auto& [i, transit] : gate.visits)
+        share[i] = std::min(share[i], gate.rate[transit]);
+      const double total = demand[0] + demand[1];
+      if (total > gate.remaining + kEps && gate.remaining / total < ratio) {
+        ratio = gate.remaining / total;
+        tightest = it;
+      }
+      ++it;
+    }
+    if (tightest == gates.end()) break;
 
-    for (auto& [st, gate] : gates) {
-      // Re-sum only affected states. Subtracting capped demand would change rounding.
-      if (gate.dirty) {
-        gate.total = gate.sea = 0.0;
-        for (const auto& [i, sea] : gate.visits) {
-          if (res.cappedByGate[i]) continue;
-          gate.total += demandCaps[i];
-          if (sea) gate.sea += demandCaps[i];
+    auto settle = [&] {
+      bool progress = false;
+      for (const auto& [key, gate] : gates) {
+        const bool settled = std::all_of(gate.visits.begin(), gate.visits.end(), [&](const auto& visit) {
+          const double r = share[visit.first];
+          return r < 0.0 || r == gate.rate[visit.second];
+        });
+        for (const auto& [i, transit] : gate.visits) {
+          if (done[i] || share[i] < 0.0 || (!settled && share[i] < 1.0)) continue;
+          done[i] = progress = true;
+          res.allocated[i] *= share[i];
+          res.cappedByGate[i] = share[i] < 1.0;
+          res.cappedBySea[i] = res.cappedByGate[i] && key.second;
         }
-        gate.dirty = false;
       }
-      const double dem = gate.sea;
-      if (dem <= kEps) continue;
-      const double rem = std::max(0.0, gate.seaRem);
-      if (dem <= rem + kEps) continue;
-      const double r = rem / dem;
-      if (!found || r < bestRatio - kEps ||
-          (std::fabs(r - bestRatio) <= kEps && gate.seaStrictlySmaller && !bestIsSea)) {
-        bestRatio = r;
-        bestState = st;
-        bestIsSea = true;
-        found = true;
-      }
-    }
-    for (const auto& [st, gate] : gates) {
-      const double dem = gate.total;
-      if (dem <= kEps) continue;
-      const double rem = std::max(0.0, gate.totalRem);
-      if (dem <= rem + kEps) continue;
-      const double r = rem / dem;
-      const bool beatsTie = !gate.seaStrictlySmaller && bestIsSea && bestState == st;
-      if (!found || r < bestRatio - kEps || (std::fabs(r - bestRatio) <= kEps && beatsTie)) {
-        bestRatio = r;
-        bestState = st;
-        bestIsSea = false;
-        found = true;
-      }
-    }
-    if (!found) break;
+      return progress;
+    };
+    if (settle()) continue;
 
-    for (const auto& [i, sea] : gates.at(bestState).visits) {
-      if (res.cappedByGate[i] || (bestIsSea && !sea)) continue;
-      const auto& visits = transitPass ? flows[i].transitVisits : flows[i].endpointVisits;
-      res.allocated[i] = demandCaps[i] * bestRatio;
-      res.cappedByGate[i] = true;
-      res.cappedBySea[i] = bestIsSea;
-      for (const auto& v : visits) {
-        auto& gate = gates.at(v.state);
-        gate.dirty = true;
-        gate.totalRem = std::max(0.0, gate.totalRem - res.allocated[i]);
-        if (v.usesSeaGate) gate.seaRem = std::max(0.0, gate.seaRem - res.allocated[i]);
-      }
+    // In a cycle, first serve routes that can advance without displacing
+    // another state's pending endpoint demand.
+    std::fill(share.begin(), share.end(), 1.0);
+    for (const auto& [key, gate] : gates) {
+      if (std::any_of(gate.visits.begin(), gate.visits.end(), [](const auto& v) { return !v.second; }))
+        for (const auto& [i, transit] : gate.visits) if (transit) share[i] = -1.0;
+    }
+    for (auto& [key, gate] : gates) {
+      double demand = 0.0;
+      for (const auto& [i, transit] : gate.visits) if (share[i] >= 0.0) demand += flows[i].requested;
+      gate.rate[0] = gate.rate[1] = demand <= gate.remaining ? 1.0 : gate.remaining / demand;
+      for (const auto& [i, transit] : gate.visits) share[i] = std::min(share[i], gate.rate[0]);
+    }
+    if (settle()) continue;
+
+    // Drop redundant constraints before breaking a cycle. An unrelated
+    // destination may tie for the lowest ratio without causing the conflict.
+    auto byFlow = [](const auto& a, const auto& b) { return a.first < b.first; };
+    if (std::erase_if(gates, [&](const auto& entry) {
+          const auto& gate = entry.second;
+          return std::any_of(gates.begin(), gates.end(), [&](const auto& other) {
+            const auto& routes = other.second.visits;
+            return gate.remaining > other.second.remaining && gate.visits.size() <= routes.size() &&
+                   std::includes(routes.begin(), routes.end(), gate.visits.begin(), gate.visits.end(), byFlow);
+          });
+        })) continue;
+
+    // Cyclic reservations: the tightest physical gate can grant this fraction
+    // to all its routes without exceeding any other total or sea budget.
+    for (const auto& [i, transit] : tightest->second.visits) {
+      done[i] = res.cappedByGate[i] = true;
+      res.cappedBySea[i] = tightest->first.second;
+      res.allocated[i] *= ratio;
     }
   }
   return res;
@@ -379,33 +409,7 @@ inline std::optional<LogisticsCapacityReport> EvaluateLogisticsCapacity(
   });
 
   const size_t n = work.size();
-  std::vector<double> currentCeil(n, 0.0);
-  for (size_t i = 0; i < n; ++i) currentCeil[i] = work[i].requested;
-
-  // ponytail: outer P1->P2 loop frees endpoint capacity held by transit-choked flows; <=|F|+1 rounds for state-level graphs
-  std::vector<double> finalAlloc(n, 0.0);
-  for (size_t iter = 0; iter <= n; ++iter) {
-    auto p1 = detail::RunProgressiveBottleneck(work, currentCeil, false, baseBudgets);
-    detail::GateBudgets p2Budgets = baseBudgets;
-    for (size_t i = 0; i < n; ++i) {
-      for (const auto& v : work[i].endpointVisits) {
-        p2Budgets.totalRem[v.state] = std::max(0.0, p2Budgets.totalRem[v.state] - p1.allocated[i]);
-        if (v.usesSeaGate) {
-          p2Budgets.seaRem[v.state] = std::max(0.0, p2Budgets.seaRem[v.state] - p1.allocated[i]);
-        }
-      }
-    }
-    auto p2 = detail::RunProgressiveBottleneck(work, p1.allocated, true, p2Budgets);
-    finalAlloc = p2.allocated;
-    bool tightenedByTransit = false;
-    for (size_t i = 0; i < n; ++i) {
-      if (p2.allocated[i] + 1e-11 < p1.allocated[i]) {
-        currentCeil[i] = p2.allocated[i];
-        tightenedByTransit = true;
-      }
-    }
-    if (!tightenedByTransit) break;
-  }
+  const auto finalAlloc = detail::RunProgressiveBottleneck(work, baseBudgets).allocated;
 
   // Exact per-flow loss attribution against converged sibling P1 usage + state accounting.
   std::map<uint32_t, double> totalP1Used, seaP1Used;

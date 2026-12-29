@@ -79,5 +79,5 @@ python tools\agent_preflight.py --release --owner $owner
 ## 发布检查
 
 - 源码提交不含 `dist/`、`native/build/`、游戏 EXE、存档、原始日志、转储、个人信息或私有分析资料。不要直接打包整个工作目录。
-- 项目尚未选定许可证。发布前核对 Dear ImGui、MinHook、HDE 的许可声明以及地图派生数据、界面和着色器的分发范围。
+- 项目尚未选定许可证。核对[第三方声明](../THIRD_PARTY_NOTICES.txt)与派生数据、界面和着色器的范围。玩家包只收录 `deploy.ps1`、`dist/version.dll`、`dist/freight/freight.dll`、安装说明与第三方声明。链接时去除调试信息，保留本地目标文件。生成 ZIP 的 SHA256，解压后在独立目录验证安装与卸载。
 - 玩家交付物只需两份 DLL。附上适配版本、SHA256、安装和恢复办法、默认经济设置与实测限制。原始 starter 清单只描述当时的文本包，不用于判断当前文件可否删除。

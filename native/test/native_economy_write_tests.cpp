@@ -1,5 +1,6 @@
 #include "profile.h"
 #include "native_economy_write.h"
+#include "native_snapshot.h"
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -292,10 +293,43 @@ int main() {
   reg.Configure(cfg);
   uint64_t gen;
   reg.Configuration(gen);
+  NativeSnapshotMailbox mailbox;
+  std::atomic<uint64_t> epoch{plan1.world};
+  auto request = std::make_shared<NativeCaptureRequest>();
+  request->world = plan1.world;
+  request->revision = plan1.revision;
+  mailbox.Request(request);
+  auto publish = [&](uint64_t revision) {
+    auto copy = std::make_shared<NativeCaptureResult>();
+    auto snapshot = std::make_shared<EconomySnapshot>();
+    snapshot->world = epoch.load();
+    snapshot->revision = revision;
+    copy->snapshot = snapshot;
+    CHECK(mailbox.Publish(request, copy));
+  };
+  auto currentPlan = [&] { return reg.CurrentPlan(epoch, mailbox); };
+  publish(plan1.revision);
   CHECK(reg.SetPlan(std::make_shared<EconomyWritePlan>(plan1), gen));
-  CHECK(reg.CurrentPlan() != nullptr);
+  const auto held = currentPlan();
+  CHECK(held && mailbox.Take() && currentPlan() == held);
+  // Another copy arrived while a hook still owns the old plan. No UI poll yet.
+  publish(plan1.revision + 1);
+  CHECK(!currentPlan());
+  auto next = std::make_shared<EconomyWritePlan>(plan1);
+  ++next->revision;
+  CHECK(reg.SetPlan(next, gen) && currentPlan() == next && currentPlan() != held);
+  mailbox.Fail(request, next->revision + 1, "capture failed");
+  CHECK(!currentPlan());
+  auto retry = std::make_shared<EconomyWritePlan>(*next);
+  retry->revision += 2;
+  publish(retry->revision);
+  CHECK(reg.SetPlan(retry, gen) && currentPlan() == retry);
+  auto refresh = std::make_shared<NativeCaptureRequest>(*request);
+  refresh->revision = retry->revision + 1;
+  mailbox.Ensure(refresh, true);
+  CHECK(!currentPlan());
   reg.Clear();
-  CHECK(reg.CurrentPlan() == nullptr);
+  CHECK(!currentPlan());
 
   std::puts("PASS: controlled economy write plan, strict 3B guardrails, multiplayer/world/handle gates");
   return 0;

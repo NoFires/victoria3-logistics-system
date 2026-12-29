@@ -43,6 +43,23 @@ std::shared_ptr<const LogisticsDocument> Await(LogisticsSession& session){
 }
 int main(){
   {
+    auto input=Snapshot();
+    auto trade=std::make_shared<NativeWorldTradeSnapshot>(*input.nativeTrade);input.nativeTrade=trade;
+    for(const auto& state:trade->states)trade->stateCapacities.push_back({.state=state.id,.world=input.world});
+    auto facts=BuildNativeTradeFacts(input);
+    Check(facts && facts->capacity && !facts->capacity->flows.empty(),"snapshot produces a capacity report with flows");
+    FreightFilter filter;filter.market=7;
+    auto market=BuildNativeTradeView(input,*facts,filter);
+    filter.kind=FreightViewKind::State;filter.state=100;
+    auto state=BuildNativeTradeView(input,*facts,filter);
+    Check(market && state && market->capacity && state->capacity &&
+          &*market->capacity==&*facts->capacity && &*state->capacity==&*facts->capacity,
+          "market and state views share the snapshot capacity report");
+    facts.reset();market.reset();
+    Check(state->capacity->states.at(100).targetOut>0 && !state->capacity->flows.empty(),
+          "a retained state view owns its report after facts and other views expire");
+  }
+  {
     // Two importing countries share one destination hub. Only the first may use the direct strait.
     auto input=Snapshot();
     auto trade=std::make_shared<NativeWorldTradeSnapshot>(*input.nativeTrade);input.nativeTrade=trade;
@@ -178,7 +195,7 @@ int main(){
     auto snapshot=Snapshot();
     FreightFilter filter;filter.market=7;
     NativeTradeView view;view.world=snapshot.world;view.revision=snapshot.revision;
-    auto& states=view.capacity.emplace().states;
+    LogisticsCapacityReport report;auto& states=report.states;
     auto& active=states[100];active.state=100;
     active.targetIn=100;active.fulfilledIn=40;active.unmet={20,5,25,4,6};
     active.rawLa=.50;active.dampedLa=.60;active.priceDelta=-.15;
@@ -187,6 +204,7 @@ int main(){
     active.baseCarried=30;active.railCarried=20;active.seaCarried=15;active.seaCapacity=15;
     active.estimatedTransportDemand=10;active.plannedTransportFixed=500000;active.transportLimited=true;
     states[400].state=400;
+    view.capacity=std::make_shared<const LogisticsCapacityReport>(report);
     auto doc=BuildLogisticsDocument(snapshot,view,filter);
     Check(doc.scopeCapacity && std::abs(doc.scopeCapacity->rawLa-.50)<1e-8 &&
           std::abs(doc.scopeCapacity->dampedLa-.60)<1e-8,
@@ -214,6 +232,7 @@ int main(){
           Variable(stateRows,"ironroad_state_access_tip_v1").find("无缺口")!=std::string::npos,
           "a self-sufficient state has full access without inventing sea capacity or a bottleneck");
     states.erase(400);filter.kind=FreightViewKind::Market;
+    view.capacity=std::make_shared<const LogisticsCapacityReport>(std::move(report));
     auto partial=BuildLogisticsDocument(snapshot,view,filter);
     Check(!partial.scopeCapacity && !FormatFreightGoods(&partial).empty(),
           "incomplete state capacity cannot masquerade as the whole market or suppress goods");

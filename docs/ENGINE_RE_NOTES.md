@@ -4,13 +4,15 @@
 
 ## 1.15.3 交付基线
 
-Windows x64。下表标识 R299 实测的文件。每份主体只匹配一个目标构建，重新编译后另记哈希。工作区产物、安装目录和进程实际加载的模块要分别核对。
+Windows x64。前两份 DLL 为 [v0.1 发布包](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1)中的文件，最后两行为 R299 实测历史基线。每份主体只匹配一个目标构建，重新编译后另记哈希。工作区产物、安装目录和进程实际加载的模块要分别核对。
 
 | 文件 | 字节 | SHA256 |
 |---|---:|---|
 | `victoria3.exe` | 100,431,480 | `e7fe351a1428a6fc402c3c3369e682671a3483c76cebc1969df50c84e8056a25` |
-| `dist/version.dll` | 781,109 | `32a1d87ce8ae310e05f12b70c4d4f3695847f818ca5ca577fceeff6eeeac63a0` |
-| `dist/freight/freight.dll` | 55,349,751 | `f4fc0cae4e49fafaae08b85e08773615b573e29088e6e68c78b904e94d55b942` |
+| `dist/version.dll` | 488,784 | `66f011d32fd62dfb3cb1b86032bce779e01bcbc3ebbdd60cb98c49e06b4828f1` |
+| `dist/freight/freight.dll` | 9,977,679 | `c4ed6bf6cf5d568123bad18ef5d3dcb5ce7d84b2d892d9a1ec14cd3d198b62a3` |
+| R299 `dist/version.dll` | 781,109 | `32a1d87ce8ae310e05f12b70c4d4f3695847f818ca5ca577fceeff6eeeac63a0` |
+| R299 `dist/freight/freight.dll` | 55,349,751 | `f4fc0cae4e49fafaae08b85e08773615b573e29088e6e68c78b904e94d55b942` |
 
 在项目根目录核对默认 Steam 位置，其他库先替换 `$bin`。下列命令只读。
 

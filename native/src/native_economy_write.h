@@ -2,6 +2,7 @@
 #include "profile.h"
 #include "logistics_capacity.h"
 #include "native_state_capacity.h"
+#include "native_snapshot.h"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -193,8 +194,11 @@ class EconomyWriteRegistry {
     ++m_generation;
     m_plan.reset();
   }
-  std::shared_ptr<const EconomyWritePlan> CurrentPlan() const {
+  std::shared_ptr<const EconomyWritePlan> CurrentPlan(
+      const std::atomic<uint64_t>& world, const NativeSnapshotMailbox& mailbox) const {
     std::lock_guard<std::mutex> lock(m_mutex);
+    // A newer copy or failure can precede UI consumption and plan replacement.
+    if (!m_plan || m_plan->world != world.load() || m_plan->revision != mailbox.LatestRevision()) return {};
     return m_plan;
   }
  private:

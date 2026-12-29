@@ -259,7 +259,7 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
     std::string capErr;
     auto capReport=EvaluateLogisticsCapacity(trade.capacityParams,capStates,capDemands,capFlows,&capErr);
     if(!capReport)return fail(capErr.empty()?"logistics capacity evaluation failed":capErr.c_str());
-    result.capacity=std::move(*capReport);
+    result.capacity=std::make_shared<const LogisticsCapacityReport>(std::move(*capReport));
   }
   if(error)error->clear();return result;
 }

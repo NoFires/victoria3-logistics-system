@@ -207,6 +207,59 @@ void TestEndpointP1PriorityOverTransitP2() {
   }
 }
 
+void TestTransitReallocation() {
+  v3::LogisticsCapacityParams p;
+  p.k1 = 1.0;
+  using Flow = v3::LogisticsCandidateFlow;
+  auto check = [&](std::vector<v3::StateCapacityInput> states, std::vector<Flow> flows,
+                   std::vector<double> expected) {
+    std::vector<v3::StateEndpointDemand> demands;
+    for (const auto& f : flows) {
+      demands.push_back({f.source, f.good, 0, f.quantity});
+      demands.push_back({f.destination, f.good, f.quantity, 0});
+    }
+    for (int order = 0; order < 2; ++order) {
+      const auto res = v3::EvaluateLogisticsCapacity(p, states, demands, flows);
+      CHECK(res.has_value());
+      if (!res) return;
+      for (size_t i = 0; i < flows.size(); ++i) {
+        const auto& f = res->flows[i];
+        CHECK_NEAR(f.allocated, expected[i], 1e-8);
+        CHECK_NEAR(f.allocated + f.lostLandCapacity + f.lostSeaAccess + f.lostTransitCapacity, f.requested, 1e-8);
+      }
+      for (const auto& [id, st] : res->states) {
+        CHECK_NEAR(st.FulfilledTotal() + st.unmet.Total(), st.TargetTotal(), 1e-8);
+        CHECK(st.endpointCarried + st.transitCarried <= st.totalCapacity + 1e-8);
+        if (st.seaCapacity) CHECK(st.seaCarried <= *st.seaCapacity + 1e-8);
+      }
+      std::reverse(flows.begin(), flows.end());
+      std::reverse(expected.begin(), expected.end());
+    }
+  };
+  // Each departure also needs transit at the opposite departure state.
+  for (double q : {50., 99., 100.})
+    check({{1, 100}, {2, 100}, {3, 800}, {4, 800}},
+          {{1, 1, 3, q, {{2}}}, {2, 2, 4, q, {{1}}}}, {50, 50});
+
+  check({{1, 70}, {2, 50}, {3, 800}, {4, 800}},
+        {{1, 1, 3, 100, {{2}}}, {2, 2, 4, 100, {{1}}}}, {0, 50});
+  // A shared source must not give a transit shipment the receiver's own capacity.
+  check({{1, 20}, {2, 40}, {3, 60}},
+        {{1, 3, 2, 100, {}}, {2, 3, 1, 100, {{2}}}}, {40, 0});
+  check({{1, 20}, {2, 40}, {3, 40}, {4, 60}},
+        {{1, 2, 3, 100, {{4}}}, {2, 1, 4, 100, {{2}}}}, {40, 0});
+  const Flow first{1, 1, 3, 100, {{2}}}, second{2, 2, 4, 100, {{5}}};
+  check({{1, 100}, {2, 100}, {3, 100}, {4, 100}, {5, 20}}, {first, second}, {80, 20});
+  // A downstream limit releases capacity twice. State 2 still prioritises its own shipment.
+  check({{1, 100}, {2, 100}, {3, 100}, {4, 100}, {5, 100}, {6, 20}, {7, 100}},
+        {first, second, {3, 5, 7, 100, {{6}}}}, {20, 80, 20});
+  // A transit ceiling is a limit, not a smaller weight in the next P1 split.
+  check({{1, 100}, {2, 20}, {3, 100}, {4, 100}},
+        {first, {2, 1, 4, 100, {}}}, {20, 80});
+  check({{1, 100}, {2, 100, 0, 0, false, 0, .3}, {3, 100}, {4, 100}, {5, 20}},
+        {{1, 1, 3, 100, {{2, true}}}, second}, {30, 20});
+}
+
 // 6. Multi-good order independence and single shared C_base pool (no per-good free base duplication).
 void TestMultiGoodOrderIndependence() {
   v3::LogisticsCapacityParams p;
@@ -408,18 +461,20 @@ void TestBottleneckRemainingDemand() {
   flows[3].endpointVisits = flows[4].endpointVisits = {{2, false}};
   v3::detail::GateBudgets budgets{{{1, 0}, {2, 2.25}}, {{2, 0.45}}, {{2, true}}};
   const std::vector<double> demands{1e8, 0.2, 0.7, 2.0, 1e-13};
-  const auto result = v3::detail::RunProgressiveBottleneck(flows, demands, false, budgets);
+  for (size_t i = 0; i < flows.size(); ++i) flows[i].requested = demands[i];
+  const auto result = v3::detail::RunProgressiveBottleneck(flows, budgets);
   const double ratio = 0.45 / (0.2 + 0.7);
   const double left = 2.25 - 0.2 * ratio - 0.7 * ratio;
   CHECK(result.allocated == std::vector<double>({0, 0.2 * ratio, 0.7 * ratio, left, 1e-13}));
   CHECK(result.cappedBySea == std::vector<bool>({false, true, true, false, false}));
   CHECK(result.cappedByGate == std::vector<bool>({true, true, true, true, false}));
-  CHECK(v3::detail::RunProgressiveBottleneck(flows, demands, true, budgets).allocated == demands);
+  for (auto& f : flows) f.endpointVisits.clear();
+  CHECK(v3::detail::RunProgressiveBottleneck(flows, budgets).allocated == demands);
 
   flows[3].transitVisits = {{2, true}};
   budgets.totalRem[2] = budgets.seaRem[2] = 1;
   budgets.seaStrictlySmaller[2] = false;
-  const auto tie = v3::detail::RunProgressiveBottleneck(flows, demands, true, budgets);
+  const auto tie = v3::detail::RunProgressiveBottleneck(flows, budgets);
   CHECK(tie.allocated[3] == 1 && tie.cappedByGate[3] && !tie.cappedBySea[3]);
 }
 
@@ -483,6 +538,7 @@ int main() {
   TestBottleneckRemainingDemand();
   TestZeroTargetAndBidirectionalExporterLa();
   TestEndpointP1PriorityOverTransitP2();
+  TestTransitReallocation();
   TestMultiGoodOrderIndependence();
   TestSeaGateAndBlockadeLandSubstitution();
   TestBetaZeroDampingAndSolverIntegration();

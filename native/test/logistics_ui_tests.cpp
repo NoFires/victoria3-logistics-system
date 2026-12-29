@@ -133,6 +133,30 @@ int main() {
     cap.seaCapacity=NAN;
     Check(FormatStateFreightGoods(&access,10)==stateRows,"invalid capacity cannot reach the tooltip as NaN");
   }
+  {
+    auto access=stateDocument;
+    auto& cap=access.scopeCapacity.emplace();cap.stateCount=1;
+    cap.targetTotal=100;cap.fulfilledTotal=40;cap.rawLa=cap.dampedLa=.4;
+    cap.baseCapacity=200;cap.baseCarried=cap.endpointCarried=40;cap.unmet.landCapacityCap=60;
+    const auto rows=FormatStateFreightGoods(&access,10);
+    const auto en=variable(rows,"ironroad_state_access_tip_en_v1");
+    const auto zh=variable(rows,"ironroad_state_access_tip_v1");
+    Check(en.find("Endpoint limit 60")!=std::string::npos && en.find("both ends")!=std::string::npos &&
+          zh.find("收发端受限 60")!=std::string::npos && zh.find("收发两端")!=std::string::npos,
+          "a state with spare capacity must also check the other endpoint before expanding railways");
+    auto market=document;
+    auto& summary=market.scopeCapacity.emplace();summary.stateCount=2;
+    summary.targetTotal=summary.unmet.upstreamShortage=60;
+    const auto unmatched=FormatFreightGoods(&market);
+    Check(variable(unmatched,"ironroad_access_tip_en_v1").find("buyers for surpluses")!=std::string::npos &&
+          variable(unmatched,"ironroad_access_tip_v1").find("积压时寻找买家")!=std::string::npos,
+          "unmatched demand includes surplus exports without buyers");
+    summary.targetTotal=summary.unmet.upstreamShortage=0;
+    const auto idle=FormatFreightGoods(&market);
+    Check(variable(idle,"ironroad_access_tip_en_v1").find("No unmet demand")!=std::string::npos &&
+          variable(idle,"ironroad_access_tip_v1").find("当前无缺口")!=std::string::npos,
+          "a balanced market needs no expansion or trading advice");
+  }
   Check(variable(nativeGoods,"ironroad_good_demand_grain")=="9.00 / 5.00 / 4.00" &&
         variable(nativeGoods,"ironroad_good_demand_tools")=="2.00 / 2.00 / 0.00" &&
         variable(stateRows,"ironroad_state_demand_10_grain")=="0.00 / 0.00 / 0.00",

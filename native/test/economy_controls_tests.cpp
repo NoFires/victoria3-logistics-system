@@ -6,6 +6,19 @@ using namespace v3;
 
 int main() {
   EconomyWriteRegistry registry;
+  std::atomic<uint64_t> world{1};
+  NativeSnapshotMailbox mailbox;
+  auto currentPlan = [&] { return registry.CurrentPlan(world, mailbox); };
+  auto request = std::make_shared<NativeCaptureRequest>();
+  request->world = world.load();
+  request->revision = 3;
+  mailbox.Request(request);
+  auto copy = std::make_shared<NativeCaptureResult>();
+  auto snapshot = std::make_shared<EconomySnapshot>();
+  snapshot->world = request->world;
+  snapshot->revision = request->revision;
+  copy->snapshot = snapshot;
+  assert(mailbox.Publish(request, copy));
   EconomySettings cfg;
   for (const auto bad : {"-1", "1.1", "1junk", "NaN", "inf", "1e20", ""}) {
     cfg.Read("economy_settle", bad);
@@ -38,7 +51,7 @@ int main() {
     cfg.economySettle = settle;
     cfg.economyBeta = settle ? 0.0f : 0.5f;
     registry.Configure(cfg);
-    assert(!registry.CurrentPlan());
+    assert(!currentPlan());
     registry.Configuration(changed);
     assert((inputs == cfg.CapacityParams()) == !settle);
     assert(!registry.SetPlan(plan, initial) && !registry.SetPlan(plan, changed));
@@ -49,11 +62,17 @@ int main() {
     assert(registry.SetPlan(one, changed));
     auto late = std::make_shared<EconomyWritePlan>(*one);
     late->revision = 2;
-    assert(!registry.SetPlan(late, changed) && registry.CurrentPlan() == one);
+    assert(!registry.SetPlan(late, changed) && currentPlan() == one);
     registry.Clear();
-    assert(!registry.SetPlan(one, changed));
+    assert(!currentPlan() && !registry.SetPlan(one, changed));
   }
+  registry.Configuration(changed);
+  plan->priceWriteEnabled = false;
+  plan->revision = request->revision;
+  assert(registry.SetPlan(plan, changed) && currentPlan() == plan);
+  ++world;
+  assert(!currentPlan());
   registry.Configure(EconomySettings{});
-  assert(!registry.CurrentPlan());
+  assert(!currentPlan());
   std::puts("PASS: invalid configuration, independent toggles and stale plan rejection");
 }

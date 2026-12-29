@@ -1431,9 +1431,19 @@ bool Overlay::Install(std::string* error) {
 
   void** vt = *(void***)probeSwap;
   void* presentAddr = vt[8];
-  void* present1Addr = vt[22];
   MH_STATUS s1 = MH_CreateHook(presentAddr, (LPVOID)&Overlay::PresentThunk, &m_origPresent);
-  MH_STATUS s2 = MH_CreateHook(present1Addr, (LPVOID)&Overlay::Present1Thunk, &m_origPresent1);
+  // Present1 belongs to the optional IDXGISwapChain1 interface, which may
+  // have a different vtable from the base swap chain.
+  IDXGISwapChain1* probeSwap1 = nullptr;
+  void* present1Addr = nullptr;
+  MH_STATUS s2 = MH_ERROR_UNSUPPORTED_FUNCTION;
+  if (SUCCEEDED(probeSwap->QueryInterface(__uuidof(IDXGISwapChain1),
+                                         reinterpret_cast<void**>(&probeSwap1))) && probeSwap1) {
+    present1Addr = (*(void***)probeSwap1)[22];
+    if (present1Addr && present1Addr != presentAddr)
+      s2 = MH_CreateHook(present1Addr, (LPVOID)&Overlay::Present1Thunk, &m_origPresent1);
+    probeSwap1->Release();
+  }
   if (s1 == MH_OK) s1 = MH_EnableHook(presentAddr);
   if (s2 == MH_OK) s2 = MH_EnableHook(present1Addr);
   m_presentHooked = (s1 == MH_OK) || (s2 == MH_OK);
@@ -2276,7 +2286,9 @@ bool Overlay::InitImGui(IDXGISwapChain* swap) {
   style.Colors[ImGuiCol_WindowBg].w = 0.94f;
 
   // Prefer a crisp UI font; fall back to the built-in atlas.
-  ImFont* font = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 18.0f);
+  constexpr const char* fontPath = "C:\\Windows\\Fonts\\segoeui.ttf";
+  ImFont* font = GetFileAttributesA(fontPath) != INVALID_FILE_ATTRIBUTES
+      ? io.Fonts->AddFontFromFileTTF(fontPath, 18.0f) : nullptr;
   if (!font) {
     V3_WARN("Segoe UI unavailable, using ImGui default font");
     io.Fonts->AddFontDefault();
@@ -2704,7 +2716,7 @@ void __fastcall Overlay::StateUpdateAccessAndImpactThunk(void* stateMarketData) 
   auto& self = Instance();
   auto* orig = reinterpret_cast<FnUpdateAccess>(self.m_origStateUpdateAccessAndImpact);
   if (orig) orig(stateMarketData);
-  const auto plan = self.m_economyWrites.CurrentPlan();
+  const auto plan = self.m_economyWrites.CurrentPlan(self.m_economyWorld, self.m_snapshotMailbox);
   if (!plan || !plan->priceWriteEnabled || !Game::Instance().Ready() || !stateMarketData) return;
   const uint64_t module = reinterpret_cast<uint64_t>(Game::Instance().Base());
   const uint64_t smd = reinterpret_cast<uint64_t>(stateMarketData);
@@ -2716,7 +2728,7 @@ void __fastcall Overlay::StateUpdateAccessAndImpactThunk(void* stateMarketData) 
   uint64_t modNode = 0;
   if (!directRead(smd - 0x18 + kStateOffModifierNode, &modNode, sizeof(modNode)) || !modNode) return;
   const auto raw = ReadNativeModifierValue(directRead, modNode + 0x10, plan->priceImpactModId);
-  if (!raw || plan != self.m_economyWrites.CurrentPlan()) return;
+  if (!raw || plan != self.m_economyWrites.CurrentPlan(self.m_economyWorld, self.m_snapshotMailbox)) return;
   *reinterpret_cast<int64_t*>(smd + 0x48) = ApplyControlledPriceImpactFixed(*raw, it->second);
   self.m_priceWriteCalls.fetch_add(1, std::memory_order_relaxed);
 }
@@ -2727,7 +2739,7 @@ void __fastcall Overlay::StateRebuildOrdersThunk(void* stateMarketData, uint8_t 
   auto& self = Instance();
   auto* orig = reinterpret_cast<FnRebuildOrders>(self.m_origStateRebuildOrders);
   if (orig) orig(stateMarketData, flag);
-  const auto plan = self.m_economyWrites.CurrentPlan();
+  const auto plan = self.m_economyWrites.CurrentPlan(self.m_economyWorld, self.m_snapshotMailbox);
   if (!plan || !plan->settleWriteEnabled || plan->transportationGoodId == UINT32_MAX ||
       !Game::Instance().Ready() || !stateMarketData) return;
   const uint64_t module = reinterpret_cast<uint64_t>(Game::Instance().Base());
@@ -2739,7 +2751,7 @@ void __fastcall Overlay::StateRebuildOrdersThunk(void* stateMarketData, uint8_t 
   if (it == plan->states.end() || it->second.settledTransportFixed <= 0) return;
   const auto injectFixed = LiveTransportOrderFixed(directRead, smd - 0x18, plan->goodCount,
                                                     plan->transportationGoodId, it->second);
-  if (injectFixed <= 0 || plan != self.m_economyWrites.CurrentPlan()) return;
+  if (injectFixed <= 0 || plan != self.m_economyWrites.CurrentPlan(self.m_economyWorld, self.m_snapshotMailbox)) return;
   struct GoodIdStub {
     uint64_t pad0 = 0;
     uint64_t pad1 = 0;
@@ -2929,15 +2941,21 @@ void Overlay::CopyAtNativeScopeEnd(uint64_t caller) {
     V3_INFO("native snapshot source bound before copy: world=%llu",(unsigned long long)request->world);
   }
   const auto start=GetTickCount64();std::string why;
-  // Entering pause captures once so inspection starts from fresh data;
-  // further paused commands reuse the last copy. Running simulation copies at
-  // most once per 30 seconds; rendering never triggers a database scan.
   const bool due=NativeCaptureDue(access->paused,m_lastNativeCommandPaused.load(),
-                                  request->world,m_lastNativeSnapshotWorld.load(),
+                                  request->world,m_lastNativeAttemptWorld.load(),
                                   request->revision,m_lastNativeRequestRevision.load(),
-                                  start,m_lastNativeSnapshotAt.load());
+                                  start,m_lastNativeAttemptAt.load(),m_lastNativeAttemptPublished.load());
   m_lastNativeCommandPaused.store(access->paused);
   if(!due)return;
+  // Count from completion even if decoding throws or publication is rejected.
+  m_lastNativeAttemptAt.store(start);
+  m_lastNativeAttemptPublished.store(false);
+  m_lastNativeAttemptWorld.store(request->world);
+  m_lastNativeRequestRevision.store(request->revision);
+  struct FinishAttempt {
+    std::atomic<uint64_t>& at;
+    ~FinishAttempt(){at.store(GetTickCount64());}
+  } finish{m_lastNativeAttemptAt};
   const uint64_t revision=++m_economyRevision;
   // Attach owned inputs before freezing the trade snapshot. Never clone its route tables on the UI thread.
   NativeCaptureRequest inputs=*request;
@@ -2961,8 +2979,7 @@ void Overlay::CopyAtNativeScopeEnd(uint64_t caller) {
     return;
   }
   if(m_snapshotMailbox.Publish(request,copy)) {
-    m_lastNativeSnapshotAt.store(GetTickCount64());m_lastNativeRequestRevision.store(request->revision);
-    m_lastNativeSnapshotWorld.store(request->world);
+    m_lastNativeAttemptPublished.store(true);
     V3_INFO("native snapshot copied: thread=%lu world=%llu revision=%llu date=%u states=%zu goods=%zu legacy_orders/rails=not_collected total=%llu ms",
         GetCurrentThreadId(),(unsigned long long)request->world,(unsigned long long)revision,
         copy->identity.date,copy->states.size(),copy->catalog.goods.size(),(unsigned long long)(GetTickCount64()-start));
@@ -3657,9 +3674,9 @@ void Overlay::DrawDiagnostics() {
         RequestNativeSnapshot(true);
         SaveSettings();
       }
-      const auto activePlan = m_economyWrites.CurrentPlan();
+      const auto activePlan = m_economyWrites.CurrentPlan(m_economyWorld, m_snapshotMailbox);
       ImGui::TextDisabled("Hooks=%d Plan=%s priceCalls=%llu settleCalls=%llu",
-                          int(m_economyHooksInstalled),
+                          int(m_economyHooksInstalled.load()),
                           activePlan ? "ACTIVE" : "OFF (read-only)",
                           (unsigned long long)m_priceWriteCalls.load(std::memory_order_relaxed),
                           (unsigned long long)m_settleWriteCalls.load(std::memory_order_relaxed));
