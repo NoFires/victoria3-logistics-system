@@ -10,6 +10,12 @@ import sys
 import tempfile
 import time
 
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except AttributeError:
+        pass
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
