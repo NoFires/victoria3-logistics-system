@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import html
 import re
+import subprocess
 import sys
 import unicodedata
 from pathlib import Path
@@ -31,6 +32,11 @@ HTML_LINK_RE = re.compile(
 REF_DEF_RE = re.compile(r"^[ ]{0,3}\[[^\]]+\]:[ \t]*<?([^\s>]+)>?")
 PATH_LEAK_RE = re.compile(
     r"(?i)(?:c:[\\/]+users[\\/]|e:[\\/]+(?:code|program)[\\/]|(?<![a-z0-9_.:/-])/users/)"
+)
+BLACKLISTED_IDENT_RE = re.compile(r"\bclaude\b|anthropic\.com", re.IGNORECASE)
+BLACKLISTED_TRAILER_RE = re.compile(
+    r"^[ \t]*co-authored-by:[ \t]*.*(?:\bclaude\b|anthropic\.com)",
+    re.IGNORECASE,
 )
 
 STARTER_DOCS = (
@@ -391,6 +397,36 @@ def check_starter_archive(root: Path, errors: list[str]) -> None:
             )
 
 
+def check_contributor_blacklist(root: Path, errors: list[str]) -> None:
+    if not (root / ".git").exists():
+        return
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(root), "log", "HEAD", "--format=%H%x00%an <%ae>%x00%cn <%ce>%x00%B%x1e"],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        errors.append(f"contributor blacklist check failed to run git log: {exc}")
+        return
+    for record in out.split("\x1e"):
+        if not record.strip():
+            continue
+        parts = record.split("\x00", 3)
+        if len(parts) != 4:
+            continue
+        sha, author, committer, body = parts
+        short = sha.strip()[:7]
+        if BLACKLISTED_IDENT_RE.search(author):
+            errors.append(f"commit {short}: blacklisted author ({author!r})")
+        if BLACKLISTED_IDENT_RE.search(committer):
+            errors.append(f"commit {short}: blacklisted committer ({committer!r})")
+        for line in body.splitlines():
+            if BLACKLISTED_TRAILER_RE.match(line):
+                errors.append(f"commit {short}: blacklisted co-author trailer ({line.strip()!r})")
+
+
 def run_checks(root: Path, tag: str | None = None) -> tuple[int, list[str]]:
     errors: list[str] = []
     pages = collect_pages(root)
@@ -398,6 +434,7 @@ def run_checks(root: Path, tag: str | None = None) -> tuple[int, list[str]]:
     check_links_and_bilingual(root, texts, errors)
     check_code_sync(root, texts, errors)
     check_starter_archive(root, errors)
+    check_contributor_blacklist(root, errors)
     if tag:
         try:
             from release_notes import render as render_release_notes

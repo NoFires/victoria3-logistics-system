@@ -52,7 +52,7 @@
 
 从 CArrow 预览与 ImGui 原型迁移到原版市场和州面板，形成双 DLL、国内 Freight 需求账、原版国际贸易、实际样条和三层缓存。四份原始说明与当时的文本校验清单见[总计划 §2.4](MASTER_PLAN.md#24-按主题重读)。历史命令仅用于追溯。
 
-需要查看整理前的完整文档时，在项目根目录用 `git show 531e4ab:docs/transport/WORKLOG.md`，同法可查当时的 `MASTER_PLAN.md`、`VIDEO_REFERENCE.md` 与 `docs/transport/ACCEPTANCE.md`。该提交的旧路径只存在于历史版本，勿恢复为当前操作指令。
+需要查看整理前的完整文档时，在项目根目录用 `git show ea89789:docs/transport/WORKLOG.md`，同法可查当时的 `MASTER_PLAN.md`、`VIDEO_REFERENCE.md` 与 `docs/transport/ACCEPTANCE.md`。该提交的旧路径只存在于历史版本，勿恢复为当前操作指令。
 
 > [!NOTE]
 > 下述 `v3-analysis/checkpoints/...` 目录为作者本机未入库的外部备份归档名称，不在公开仓库内，也不随玩家包交付。

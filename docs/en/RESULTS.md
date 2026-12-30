@@ -38,7 +38,7 @@ Separately retained `32` state views over a synthetic capacity report of the sam
 
 ## R300 offline verification · 2026-12-30
 
-Based on `531e4ab` (`1.15.3`). `native/build_tests.ps1 -Offline` passed, covering `497` capacity assertions, economy write guards, vanilla GUI templates, offscreen GPU tests, loader checks, and three isolated ABI tests. Static validation matched `25 + 6` signatures and `10` RTTI entries, and `verify_embedded.py` confirmed the core DLL embeds the five matching map files and Freight's own GUI assets. Player DLLs were not rebuilt or deployed, and no live game tests ran in this round.
+Based on `ea89789` (`1.15.3`). `native/build_tests.ps1 -Offline` passed, covering `497` capacity assertions, economy write guards, vanilla GUI templates, offscreen GPU tests, loader checks, and three isolated ABI tests. Static validation matched `25 + 6` signatures and `10` RTTI entries, and `verify_embedded.py` confirmed the core DLL embeds the five matching map files and Freight's own GUI assets. Player DLLs were not rebuilt or deployed, and no live game tests ran in this round.
 
 ### Capacity model counterexamples
 

@@ -2,3 +2,4 @@
 - 正式交互优先原版 UI 与已验证的原生函数；国际原版与国内模型分账；单机默认开启物流经济写入（`economy_beta=1`、`economy_settle=1`，可在 `freight.ini` 关闭切回只读），联机或单机身份不明始终拒写；未经验证的原生调用保持禁用；第一版验收完成前冻结第二版；游戏运行时不部署、不强退。
 - 完成任务时，把可复用的结论、适用条件、验证方法和限制补到对应中文文档，交接状态统一维护在 [当前状态](docs/STATUS.md)，历史变化归 [更新记录](docs/CHANGELOG.md)。优先更新原条目，不写工作流水账。
 - 英文仅按需更新受影响的 [docs/en/](docs/en/) 指南与 [README.en.md](README.en.md)，修改文档后运行 `python -B tools\check_docs.py`。Markdown 使用 UTF-8 无 BOM 与 LF 换行；原始日志、私人存档、构建产物和个人路径不入库。
+- 贡献者黑名单：禁止将 `Claude` / `Anthropic`（含 `Co-Authored-By: Claude ...`、`noreply@anthropic.com`）写入 Git 提交作者、提交者或 `Co-Authored-By` 尾部；`tools/check_docs.py` 与 CI 会拦截违规提交。

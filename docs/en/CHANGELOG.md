@@ -52,7 +52,7 @@ First public release, targeting Victoria 3 `1.15.3` on Windows x64. Displays log
 
 Migrated from a `CArrow` preview and ImGui prototype to vanilla Market and State panels, establishing the dual-DLL design, domestic Freight demand ledger, vanilla international trade, authored map splines, and 3-tier cache. See [Master Plan §2.4](MASTER_PLAN.md#24-re-read-by-topic) for the four original specs and their text-verification checklist. Historical commands are for traceability only.
 
-To view full pre-consolidation documents from the repository root, run `git show 531e4ab:docs/transport/WORKLOG.md` (and similarly for `MASTER_PLAN.md`, `VIDEO_REFERENCE.md`, and `docs/transport/ACCEPTANCE.md`). Those old paths exist only in Git history; do not restore them as active instructions.
+To view full pre-consolidation documents from the repository root, run `git show ea89789:docs/transport/WORKLOG.md` (and similarly for `MASTER_PLAN.md`, `VIDEO_REFERENCE.md`, and `docs/transport/ACCEPTANCE.md`). Those old paths exist only in Git history; do not restore them as active instructions.
 
 > [!NOTE]
 > The `v3-analysis/checkpoints/...` paths below refer to the author's local, non-public external backup archive names; they are not in the public repository and do not ship with player packages.
