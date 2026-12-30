@@ -1,6 +1,6 @@
 # Freight 总计划
 
-[当前优先级](transport/STATUS.md) · [贡献指南](CONTRIBUTING.md) · [验收条件](BENCHMARKING.md) · [实测结果](RESULTS.md)
+[首页](../README.md) · [English README](../README.en.md) · [当前优先级](STATUS.md) · [贡献指南](CONTRIBUTING.md) · [验收条件](BENCHMARKING.md) · [实测结果](RESULTS.md)
 
 ## 1. 产品目标
 
@@ -16,7 +16,7 @@
 
 ### 2.1 接管
 
-首次完整阅读本计划、[经济设计](ECONOMY_DESIGN.md)和下方四份原文，再读 [AGENTS](../AGENTS.md)、[贡献指南](CONTRIBUTING.md)和[当前状态](transport/STATUS.md)。按需核实[架构与数据](ARCHITECTURE.md)、[引擎适配](ENGINE_RE_NOTES.md)、[验收规程](BENCHMARKING.md)和[结果](RESULTS.md)。
+首次完整阅读本计划、[经济设计](ECONOMY_DESIGN.md)和下方四份原文，再读 [AGENTS](../AGENTS.md)、[贡献指南](CONTRIBUTING.md)和[当前状态](STATUS.md)。按需核实[架构与数据](ARCHITECTURE.md)、[引擎适配](ENGINE_RE_NOTES.md)、[验收规程](BENCHMARKING.md)和[结果](RESULTS.md)。
 
 ### 2.2 裁决
 
@@ -34,7 +34,7 @@
 
 原始 starter 包保留为历史需求。下列相对路径、原型操作和发现结果属于当时环境，现行构建步骤见[贡献指南](CONTRIBUTING.md)。
 
-[00 交接说明](archive/starter/00_START_HERE.md) · [01 原始实现要求](archive/starter/01_IMPLEMENTATION_PROMPT.md) · [02 原生发现](archive/starter/02_NATIVE_DISCOVERY.md) · [03 测试与排障](archive/starter/03_TESTING_AND_TROUBLESHOOTING.md) · [原包文本清单](archive/starter/PACKAGE_MANIFEST.txt)
+[档案说明](archive/README.md) · [00 交接说明](archive/starter/00_START_HERE.md) · [01 原始实现要求](archive/starter/01_IMPLEMENTATION_PROMPT.md) · [02 原生发现](archive/starter/02_NATIVE_DISCOVERY.md) · [03 测试与排障](archive/starter/03_TESTING_AND_TROUBLESHOOTING.md) · [原包文本清单](archive/starter/PACKAGE_MANIFEST.txt)
 
 开始新主题或 P 阶段、恢复上下文、原文或需求变化、发现 ABI 或生命周期假设错误时，按表再次完整阅读对应文件。跨主题取并集，连续小改无需重复通读。交接时写明所读范围、约束、差异与最低通过条件。
 

@@ -1,15 +1,15 @@
 # 常见问题与排查
 
-从启动、资源挂载到界面显示逐层检查。先记录本次启动时间，避免把上一局保留的日志当成当前状态。安装和卸载命令见 [README](../README.md#安装与卸载)。
+[首页](../README.md) · [English README](../README.en.md) · [实测结果](RESULTS.md) · [引擎适配](ENGINE_RE_NOTES.md) · [当前状态](STATUS.md)
+
+从启动、资源挂载到界面显示逐层检查。先记录本次启动时间，避免把上一局保留的日志当成当前状态。安装和卸载命令见 [README](../README.md)。
 
 ## 已有其他 version.dll
 
-Freight 和使用同名引导的 V3 Performance 标准安装都占用游戏的 `binaries\version.dll`。现有部署脚本不会把两者串联。要保留当前引导生效，请先不要安装 Freight。
+Freight 与采用同名引导的补丁（包括 V3 Performance 标准安装）默认都位于游戏的 `binaries\version.dll`。Freight 自带的 [部署脚本](../deploy.ps1)会检查所有 `victoria3.exe` 进程（含其他目录启动的实例），遇到无法识别的 `version.dll` 或 `freight.dll` 会立即停止安装，**不会覆盖或串联其他引导**。退出游戏后先独立备份当前引导、已有的 `version.dll.ironroad-backup` 和 `freight` 目录，并记录哈希。
 
-[部署脚本](../deploy.ps1)会检查所有 `victoria3.exe` 进程，包括其他目录启动的实例。退出游戏后先独立备份当前引导、已有的 `version.dll.ironroad-backup` 和 `freight` 目录，记录哈希。
-
-- v0.1 遇到无法识别的 `version.dll` 或 `freight.dll` 会停止安装。若决定换用 Freight，按原项目的卸载流程移除冲突引导，确认原有备份安全后再安装。两者无法共用同一个引导位置。
-- 引导与主体各自通过专属日志字符串识别。脚本以临时文件先更新主体，再更新引导。中断时分别核对两份哈希。卸载仅在引导位置空出且存在旧版备份时才恢复备份。
+- 若决定改用 Freight，请先按原项目的卸载流程移除冲突引导、确认原有备份安全后再安装。引导与主体各自通过专属日志字符串识别；脚本用临时文件先更新主体再更新引导，中断时请分别核对两份哈希。卸载仅在 `version.dll` 位置空出且存在旧版 `version.dll.ironroad-backup` 时才恢复备份。
+- **与 V3 Performance 串联共存（实验性，经由 V3 Performance 链式转发）**：完整步骤见 [README 与 V3 Performance 共存](../README.md#与-v3-performance-共存链式转发)。做法是将 Freight 的 `dist\version.dll` 改名为 `binaries\version_orig.dll`（或把自定义 `.dll` 名写入 `binaries\V3Performance\chain_dll.txt`）并放入 `binaries\freight\freight.dll`，由 V3 Performance `v0.5.3`+ 标准玩家包的 `version.dll` 转发加载，并通过 `V3Performance\Play.exe` 启动；同时核对 `v3perf_error.log`（`stage=version_chain reason=chain_ready`）与 `freight\loader.log`（`error=0`）。若事后移除 Freight，切勿只跑 `deploy.ps1 -Uninstall`（会遗留 `version_orig.dll` 导致每次启动报 `error=126`），需手工一并删除 `version_orig.dll` 与 `freight\freight.dll`。**注意三项限制**：(1) 仅搭配 V3 Performance 标准玩家版，与 **`-TaskTiming` 性能剖析构建严格不兼容**（双方挂钩相同的 `0x036AF950` 与 `0x00CB3DD0`）；(2) 请保持 Freight 默认只读（`economy_beta=0`、`economy_settle=0`）；(3) 链式共存尚未实机验收（含双份静态 MinHook 启动并发竞态，且 `v0.1` 的 `proxy.cpp` 在 `GetFileVersionInfoByHandle` 转发声明中存在已知 64 位指针截断缺陷），试用前请备份 `binaries\` 与存档。
 - v0.1 保留旧 `ironroad_arrow` 文件、启动器配置和播放集。若仍启用旧 Mod，请自行在启动器中停用。
 
 ## 市场里没有物流页
@@ -36,5 +36,13 @@ Freight 和使用同名引导的 V3 Performance 标准安装都占用游戏的 `
 在 `binaries\freight\` 下查看 `EDITING_RESOURCES.txt`。退出游戏后再编辑 `native-gui/gui/`、`native-gui/localization/` 和 `assets/gfx/`，重启生效。更新保留已修改文件，当前默认内容可在对应 `.defaults` 中对照。要恢复单个文件，先备份并把它移出编辑目录，重启再检查生成结果。不要直接编辑自动生成的 ZIP。
 
 着色器外层脚本用 `#` 注释，HLSL 的 `Code` 块内用 `//`。遇到解析错误时检查 `error.log`，先定位第一条与该资源相关的错误。
+
+## 日志速查与配置格式
+
+| 文件（位于 `binaries\freight\`） | 行为与排查要点 |
+|---|---|
+| `loader.log` | 每次启动由 `version.dll` 追加一行加载结果，**不自动轮转**。Win32 错误 `126` 表示找不到 `freight.dll` 或依赖；`193` 表示映像损坏、位数不符或被安全软件/智能应用控制拦截。 |
+| `freight.log` / `freight.old.log` | 缓冲写入（每 500 ms 或 32 KiB 刷盘，错误行立即刷盘）。启动时若 `freight.log` 超过 `8 MiB`，自动轮转覆盖 `freight.old.log`。优先核对版本校验、`native GUI` 挂载、`GORA market compatibility` 与 `economy settings`。 |
+| `freight.ini` | 仅在首次于调试面板保存、手工新建或迁移旧配置后才生成。解析器严格按 `key=value` 匹配，**不去除等号两侧空格，也不剥离 UTF-8 BOM**；手工编辑必须无空格并保存为 UTF-8 无 BOM。 |
 
 反馈问题时请附游戏与 DLL 版本、界面模组、市场或州、商品、复现步骤和脱敏后的相关错误行。保留本机原始日志，勿公开上传个人路径或私人存档。

@@ -1,6 +1,8 @@
 # 贡献指南
 
-从[当前状态](transport/STATUS.md)选择问题，按[总计划 §2.4](MASTER_PLAN.md#24-按主题重读)核对需求。玩家安装、升级前注意事项和卸载见 [README](../README.md#安装与卸载)。
+[首页](../README.md) · [English README](../README.en.md) · [当前状态](STATUS.md) · [总计划](MASTER_PLAN.md) · [架构](ARCHITECTURE.md) · [验收规程](BENCHMARKING.md)
+
+从[当前状态](STATUS.md)选择问题，按[总计划 §2.4](MASTER_PLAN.md#24-按主题重读)核对需求。玩家安装、升级前注意事项和卸载见 [README](../README.md)。
 
 ## 工作区与备份
 
@@ -26,7 +28,7 @@ Windows x64、PowerShell、MSYS2 UCRT64 的 GCC/G++（C++20、windres）、Pytho
 python -m pip install -r requirements.txt Pillow
 ```
 
-[构建](../native/build.ps1)和[测试](../native/build_tests.ps1)脚本内的 `$tools`、GPU 测试的 `COMPILER` 以及部分脚本中的 Steam 目录为固定路径，换机器先核对。部署的 `-GameRoot` 不改测试路径。手动调用 g++ 时只在本次进程把 UCRT64 的 `bin` 放到 PATH 前面。先保存 `$python = (Get-Command python).Source`，后续用 `& $python` 调用原解释器，避免误用 MSYS2 自带 Python。
+[构建](../native/build.ps1)和[测试](../native/build_tests.ps1)脚本内的 `$tools`、[离屏 GPU 测试](../tools/test_flow_gpu.py)的 `COMPILER`、[加载器测试](../tools/test_freight_loader.py)的 `GPP`、[原生 GUI 运行时测试](../tools/test_native_gui_runtime.ps1)的 `$toolchain`，以及部分脚本中的 Steam 目录均为固定路径，换机器先核对。部署的 `-GameRoot` 不改测试路径。手动调用 g++ 时只在本次进程把 UCRT64 的 `bin` 放到 PATH 前面。先保存 `$python = (Get-Command python).Source`，后续用 `& $python` 调用原解释器，避免误用 MSYS2 自带 Python（注意：当前 `native/build.ps1` 与 `native/build_tests.ps1` 在前置 MSYS2 `PATH` 后仍存在若干裸 `python` 调用，在装有 MSYS2 Python 的机器上需留意解释器遮蔽）。
 
 | 输入 | 用途 |
 |---|---|
@@ -34,6 +36,16 @@ python -m pip install -r requirements.txt Pillow
 | [data](../data) | `heights.bin`、`positions.txt`、`provinces.bin`、`splines.bin`、`terrain_names.txt` 均参与打包 |
 | [native/assets](../native/assets) · [native/third_party](../native/third_party) | GUI、着色器、ImGui 和 MinHook，均需保留 |
 | [tools](../tools) | 开发分析、生成、测试与验收工具，玩家运行时不调用 |
+
+### `tools/` 脚本分类
+
+仓库当前在 `tools/` 下维护 42 个脚本，按用途分为三类：
+
+| 类别 | 数量 | 包含脚本与说明 |
+|---|---:|---|
+| 构建、测试与发布主线 | 28 | `package_runtime.py`、`make_arrow_colors.py`、`native_gui.py`、`verify_embedded.py`、`ironpe.py`、`native_profile.py`、`recovery_core.py`、`frame_timing.py`、`agent_preflight.py`、`check_docs.py`（文档链接/编码/同步校验）、`selftest.ps1`、`test_debug_default.ps1`、`verify_native_profile.py`，以及 15 项回归脚本（`test_recovery_core.py`、`test_frame_timing.py`、`test_frame_timing_runtime.ps1`、`test_native_trade_selector.py`、`test_native_sort_abi.py`、`test_native_world_hub.py`、`test_splines.py`、`test_flow_gpu.py`、`test_flow_shader.py`、`test_freight_loader.py`、`test_freight_deploy.py`、`test_native_gui.py`、`test_native_gui_archive.py`、`test_native_gui_runtime.ps1`、`test_helpers.py`）。注：当前 `test_flow_shader.py` 与 `test_helpers.py` 仅挂接在 `build_tests.ps1 -Offline` 分支。 |
+| 开发数据生成与分析辅助 | 9 | `gen_positions.py`、`gen_provinces.py`、`gen_splines.py`、`verify_data.py`（地图数据生成与离线核验）；`discover_local.py`（只读 PE 发现）；`analyze_log.py`、`calibrate.py`、`summarize_draw_log.py`、`test_route.py`（日志摘要、高度校准与省图路由诊断）。 |
+| 历史 starter 与 1.13 遗留 | 5 | `audit_bundle.py`、`make_arrow_asset.py`、`render_model.py`（原 [starter 清单](archive/starter/PACKAGE_MANIFEST.txt)遗留；后两者仍由 `test_helpers.py` 测试，未解耦前勿删）；`Update-ModLoad.ps1`、`test_mod_load.py`（早期 1.13 播放集启用器及其单测，已被免播放集 VFS 挂载取代）。 |
 
 ## 试编与回归
 
@@ -64,13 +76,13 @@ powershell -ExecutionPolicy Bypass -File tools\test_debug_default.ps1
 
 | 要记录的问题 | 唯一维护位置 |
 |---|---|
-| 现在优先做什么、卡在哪里 | [状态与下一步](transport/STATUS.md) |
+| 现在优先做什么、卡在哪里 | [状态与下一步](STATUS.md) |
 | 哪些是需求、哪些还未立项 | [总计划](MASTER_PLAN.md) · [经济设计](ECONOMY_DESIGN.md) |
 | 实现在哪里、适用哪个构建 | [架构](ARCHITECTURE.md) · [引擎适配](ENGINE_RE_NOTES.md) |
 | 如何复测、实际测到了什么 | [验收规程](BENCHMARKING.md) · [实测结果](RESULTS.md) |
 | 玩家会遇到什么、版本改了什么 | [排障](TROUBLESHOOTING.md) · [更新记录](CHANGELOG.md) |
 
-优先更新已有条目，交代条件、反例、验证方法和限制。每个工作单元同步 [AGENTS §6](../AGENTS.md#6-进度日志) 的最近交接和当前状态，避免重复追加逐轮操作过程。中文 Markdown 使用 UTF-8 无 BOM。检查相对链接及标题锚点，运行 `git diff --check`。按任务范围本地提交，远程推送遵照用户指示。交接或退出前释放登记。
+优先更新已有条目，交代条件、反例、验证方法和限制。每个工作单元同步 [AGENTS §6](../AGENTS.md#6-进度日志) 的最近交接和当前状态，避免重复追加逐轮操作过程。中文 Markdown 使用 UTF-8 无 BOM 与 LF 换行。运行 `python -B tools\check_docs.py` 检查相对链接、标题锚点、编码换行、隐私路径及源码关键值同步，再运行 `git diff --check`。按任务范围本地提交，远程推送遵照用户指示。交接或退出前释放登记。
 
 ```powershell
 python tools\agent_preflight.py --release --owner $owner

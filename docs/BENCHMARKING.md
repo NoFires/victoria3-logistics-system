@@ -1,6 +1,6 @@
 # 验收规程
 
-[构建和回归](CONTRIBUTING.md#试编与回归) · [现有结果](RESULTS.md) · [待复验项](transport/STATUS.md)
+[首页](../README.md) · [English README](../README.en.md) · [构建和回归](CONTRIBUTING.md#试编与回归) · [现有结果](RESULTS.md) · [当前状态](STATUS.md)
 
 ## 证据如何记录
 
@@ -46,7 +46,7 @@
 - 记录 PID、启动时间与实际模块。对 `autosave_exit`、`pdx_settings`、`freight.ini`、`content_load.json`、`continue_game.json` 记录存在性和哈希。仅正常关闭自己的测试会话，核对退出码和输入。发生外部变化时先保护现状。
 - 原版与 GORA 分开。专项可用 `python -B tools\test_native_gui.py`、`python -B tools\test_flow_gpu.py` 和 `powershell -ExecutionPolicy Bypass -File tools\test_native_gui_runtime.ps1 -GoraFile '<实际模板路径>'`。另测目录与 ZIP 改图、州定义变化、同 key 换几何、省份归属与覆盖优先级。模板匹配和地图解码通过后仍需实机打开相应页面。
 - 重载前后核对世界、修订、旧任务撤回、新快照、新提交和实际可见效果。超时不能仅凭最后一张截图判通过。窗口尺寸变化不能代替真实设备丢失。
-- 单独验证安装冲突、不同工作目录、不可写目录、配置迁移、用户编辑保护及真实回滚。保留上一个正常构建，安装和卸载遵循[部署说明](../README.md#安装与卸载)。
+- 单独验证安装冲突、不同工作目录、不可写目录、配置迁移、用户编辑保护及真实回滚。保留上一个正常构建，安装和卸载遵循[部署说明](../README.md)。
 
 ## A25 计时和缓存
 

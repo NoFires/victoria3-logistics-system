@@ -15,6 +15,8 @@ __pycache__/
 /.vs/
 /.vscode/
 /.claude/
+/.dsh-project-memory/
+/.mcp.json
 .env
 .env.*
 !.env.example

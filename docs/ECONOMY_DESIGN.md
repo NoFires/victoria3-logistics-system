@@ -1,6 +1,8 @@
 # 《物流改写》经济设计
 
-第一版让本地铁路承接收发与过境需求，让物流接入度影响州内价格。**目前只推荐默认双关。** 第一版阶段 1–4 仍有[未通过项](transport/STATUS.md)，第二版冻结。本文记录 v1.4 的范围与 1.15.3 实现差异，实测数字见[结果](RESULTS.md)。
+[首页](../README.md) · [English README](../README.en.md) · [总计划](MASTER_PLAN.md) · [架构与货流](ARCHITECTURE.md) · [当前状态](STATUS.md) · [实测结果](RESULTS.md)
+
+第一版让本地铁路承接收发与过境需求，让物流接入度影响州内价格。**目前只推荐默认双关。** 第一版阶段 1–4 仍有[未通过项](STATUS.md)，第二版冻结。本文记录二期《物流改写》第一版设计规格修订 `v1.4` 与 Victoria 3 `1.15.3`（玩家发行版 `v0.1`）的实现差异（`v1.4` 为经济设计文档修订号，不同于玩家包版本 `v0.1` 与游戏版本 `1.15.3`），实测数字见[结果](RESULTS.md)。
 
 ## 0. 范围
 
@@ -100,7 +102,7 @@ D_trans = min(S_trans, Q_rail × c_trans)
 
 ## 7. 运行参数与第一版验收
 
-`freight.ini` 仅接受下列六个经济键，范围以 [EconomySettings::Read](../native/src/native_economy_write.h) 为准。`seaAccessMin=0.10` 与 `laSmoothTarget=0` 为模型参数。
+在 `binaries\freight\freight.ini` 的全部运行与调试配置键中，经济子系统仅接受下列六个 `economy_*` 键（其余渲染、校准与诊断键由 `native/src/overlay.cpp` 解析），范围以 [EconomySettings::Read](../native/src/native_economy_write.h) 为准。手工编辑请使用无空格的 `key=value` 格式并保存为 UTF-8 无 BOM（解析器不去除等号两侧空格，也不剥离 BOM）。`seaAccessMin=0.10` 与 `laSmoothTarget=0` 为模型参数。
 
 | 配置键 | 默认值 | 范围与作用 |
 |---|---:|---|

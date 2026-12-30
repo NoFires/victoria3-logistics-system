@@ -1,0 +1,11 @@
+* text=auto
+*.md text eol=lf
+docs/archive/starter/** -text
+
+*.bin binary
+*.dll binary
+*.exe binary
+*.zip binary
+*.png binary
+*.dds binary
+*.ppm binary

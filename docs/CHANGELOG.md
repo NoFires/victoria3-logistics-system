@@ -1,6 +1,15 @@
 # 更新记录
 
+[首页](../README.md) · [English README](../README.en.md) · [当前状态](STATUS.md) · [实测结果](RESULTS.md) · [引擎说明](ENGINE_RE_NOTES.md)
+
 按里程碑记录影响玩家和开发者的变化。R 编号代表项目轮次。适配版本见[引擎说明](ENGINE_RE_NOTES.md)，当前限制见[实测结果](RESULTS.md)。
+
+## 2026-12-30 · R302 文档与仓库整备
+
+- 重构 [README](../README.md) 并新增 [English README](../README.en.md)，统一 `docs/` 顶部导航与实测口径。
+- 将 `docs/transport/STATUS.md` 迁移至 [docs/STATUS.md](STATUS.md)，新增 [archive 说明](archive/README.md) 标注冻结的原始 starter 存档。
+- 新增 `.gitattributes`、双语 `.github/ISSUE_TEMPLATE/bug_report.md` 与纯标准库文档校验脚本 `tools/check_docs.py`，补充 `.gitignore` 本地配置忽略项。
+- 修正 `freight.ini` 范围说明、边费率与 `type4` 编号消歧、V3 Performance 链式转发未验证现状及硬编码工具链清单；本轮不改动 `v0.1` 二进制产物。
 
 ## [v0.1](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1) · 2026-12-30 · R301
 
@@ -9,11 +18,11 @@
 - 修复互相借道、下游阻塞后仍有运力却无法分配的问题。收发端受限时，中英文提示都引导比较两端。
 - 市场和州视图共用运力报告。采集失败后限制重试频率，经济写入前再次核对世界与快照版本。
 - 遇到未适配的游戏版本停用挂钩。核实交换链接口后才启用 `Present1`，修复单个钩子停用时的状态处理，缺少系统字体时回退。
-- 遇到其他项目的引导停止安装，保留旧 Mod、播放集与配置。详见[安装说明](../README.md#安装与卸载)。
+- 遇到其他项目的引导停止安装，保留旧 Mod、播放集与配置。详见[安装说明](../README.md)。
 
 ## 2026-12-30 · R300 文档与复核
 
-- 安装、使用与卸载合并到 [README](../README.md)。开发环境和协作规则移入[贡献指南](CONTRIBUTING.md)，[当前状态](transport/STATUS.md)只列优先级与复验条件。
+- 安装、使用与卸载合并到 [README](../README.md)。开发环境和协作规则移入[贡献指南](CONTRIBUTING.md)，[当前状态](STATUS.md)只列优先级与复验条件。
 - 按构建区分原版、GORA、历史性能和经济证据。补充其他引导冲突、停写残差及两项[容量模型反例](RESULTS.md#容量模型反例)。本轮不改变运行行为。
 
 ## 2026-12-12 至 13 · R298–R299 · Victoria 3 1.15.3
@@ -35,4 +44,7 @@
 
 需要查看整理前的完整文档时，在项目根目录用 `git show 531e4ab:docs/transport/WORKLOG.md`，同法可查当时的 `MASTER_PLAN.md`、`VIDEO_REFERENCE.md` 与 `docs/transport/ACCEPTANCE.md`。该提交的旧路径只存在于历史版本，勿恢复为当前操作指令。
 
-本机 `v3-analysis/checkpoints/` 中，`2026-12-30-r300-docs/before/` 保存本轮原件，`2026-11-12-r294-economy-stage1/before/docs_backup/docs/transport/` 保存 R1–R293 早期记录。历史证据留在仓库外，不随玩家包交付。
+> [!NOTE]
+> 下述 `v3-analysis/checkpoints/...` 目录为作者本机未入库的外部备份归档名称，不在公开仓库内，也不随玩家包交付。
+
+本机 `v3-analysis/checkpoints/` 中，`2026-12-30-r300-docs/before/` 保存 R300 原件，`2026-11-12-r294-economy-stage1/before/docs_backup/docs/transport/` 保存 R1–R293 早期记录。历史证据留在仓库外，不随玩家包交付。
