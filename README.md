@@ -147,7 +147,7 @@ Victoria 3\binaries\
 > **共存前置条件与当前限制**：
 > - **仅搭配 V3 Performance 标准玩家版**：Freight 与 V3 Performance 的 **`-TaskTiming` 性能剖析构建严格不兼容**（双方在 `0x036AF950` / `0x00CB3DD0` 存在重叠入口挂钩）。
 > - **经济写入共存说明**：物流经济写入与 V3 Performance 经济优化路径的联合效果尚未完成实机验证；如测试共存时希望先只看地图可视化，可在 `freight.ini` 中临时设置 `economy_beta=0`、`economy_settle=0`。
-> - **版本与验收提示**：`proxy.cpp` 的 `GetFileVersionInfoByHandle` 64 位参数截断缺陷已在主干修复并通过隔离加载器回归（含 `version_orig.dll` 改名加载测试），但早期 `v0.1` 二进制仍含该缺陷，建议待下个 CI 版本发布后使用；此外双份静态 MinHook 启动期并发尚未完成实机共存验收，试用前请备份 `binaries\` 与存档。详见[已有其他 version.dll](docs/TROUBLESHOOTING.md#已有其他-versiondll)。
+> - **版本与验收提示**：`proxy.cpp` 的 `GetFileVersionInfoByHandle` 64 位参数截断缺陷已在 `v0.1.1` 及之后版本修复并通过隔离加载器回归（含 `version_orig.dll` 改名加载测试），早期 `v0.1` 归档包仍含该缺陷，串联共存请使用 `v0.1.1`+；此外双份静态 MinHook 启动期并发尚未完成实机共存验收，试用前请备份 `binaries\` 与存档。详见[已有其他 version.dll](docs/TROUBLESHOOTING.md#已有其他-versiondll)。
 
 ### 启动与验证
 

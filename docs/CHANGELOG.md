@@ -4,7 +4,9 @@
 
 按里程碑记录影响玩家和开发者的变化。R 编号代表项目轮次。适配版本见[引擎说明](ENGINE_RE_NOTES.md)，当前限制见[实测结果](RESULTS.md)。
 
-## 2026-12-30 · R303 默认开启物流经济、一键解压发布包、Win64 CI、MITNC-1.1 与双语文档对齐
+## [v0.1.1](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1.1) · 2026-12-30 · R303
+
+默认开启单机物流经济、一键解压玩家包、Win64 CI 自动发版、`MITNC-1.1` 许可与全套 `docs/en/` 双语文档对齐。
 
 - 单机物流经济改为正式默认开启（不再标注为实验性）：`EconomySettings` 默认值调整为 `economy_beta=1`、`economy_settle=1`（联机或单机身份不明仍硬性拒写）；保留独立开关并在 `Insert → Diagnostics → Logistics Economy` 面板提供 `Reset economy to defaults` 与 `Read-only (off)` 快捷切换，同步更新 `native/test/economy_controls_tests.cpp` 与中英文文档。
 - 对齐 V3 Performance 的一键解压发布结构：新增 `tools/package_release.py`、`tools/release_notes.py`、`tools/test_release_packaging.py` 与 `.github/workflows/release.yml`；后续 `v*` 标签由 GitHub Actions 自动编译并打包根目录含 `version.dll` 与 `freight/`（含 `freight.dll`、`LICENSE`、`THIRD_PARTY_NOTICES.txt`）的 Win64 玩家包及 `SHA256SUMS.txt`，玩家直接解压复制到 `binaries\` 即可（配合 V3 Performance 链式转发时只需改名为 `version_orig.dll`）。

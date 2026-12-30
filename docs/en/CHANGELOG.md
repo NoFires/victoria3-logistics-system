@@ -4,7 +4,9 @@
 
 Records player-facing and developer-facing changes by milestone. `R` numbers denote project rounds. See [Engine notes](ENGINE_RE_NOTES.md) for supported game versions and [Measured results](RESULTS.md) for current limitations. Licensed under [MIT + No Capture License (MITNC-1.1)](../../LICENSE).
 
-## 2026-12-30 · R303 Default-on logistics economy, one-step release package, Win64 CI, MITNC-1.1, and bilingual docs
+## [v0.1.1](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1.1) · 2026-12-30 · R303
+
+Default-on single-player logistics economy, one-step extract release archive, Win64 CI auto-publishing, `MITNC-1.1` license, and bilingual `docs/en/` alignment.
 
 - Single-player logistics economy is now formally enabled by default (no longer framed as experimental): `EconomySettings` defaults changed to `economy_beta=1` and `economy_settle=1` (multiplayer or unverified single-player sessions remain hard-blocked); independent toggles are preserved, `Insert → Diagnostics → Logistics Economy` provides one-click `Reset economy to defaults` and `Read-only (off)` buttons, and `native/test/economy_controls_tests.cpp` plus bilingual docs were updated accordingly.
 - Aligned release packaging with V3 Performance's one-step extract-and-copy layout: added `tools/package_release.py`, `tools/release_notes.py`, `tools/test_release_packaging.py`, and `.github/workflows/release.yml`; subsequent `v*` tags build and publish Win64 player ZIPs (containing root `version.dll`, `freight/freight.dll`, `freight/LICENSE`, and `freight/THIRD_PARTY_NOTICES.txt`) plus `SHA256SUMS.txt` via GitHub Actions—extract and copy directly into `binaries\` (or rename `version.dll` to `version_orig.dll` when chaining behind V3 Performance).

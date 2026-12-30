@@ -11,7 +11,7 @@
 [![Game](https://img.shields.io/badge/Victoria%203-1.15.3%20Steam%20Win64-informational)](#installation-and-uninstallation)
 [![License](https://img.shields.io/badge/License-MITNC--1.1-orange)](LICENSE)
 
-[Download v0.1](https://github.com/NoFires/victoria3-logistics-system/releases/latest) · [In-Game Experience](#in-game-experience) · [Installation](#installation-and-uninstallation) · [V3 Performance Coexistence](#coexisting-with-v3-performance-chain-forwarding) · [Economy & Compatibility](#logistics-economy-and-compatibility) · [Troubleshooting](#troubleshooting) · [Architecture](#architecture-and-package-contents) · [Changelog](docs/en/CHANGELOG.md) · [Development](#development)
+[Download the latest release](https://github.com/NoFires/victoria3-logistics-system/releases/latest) · [In-Game Experience](#in-game-experience) · [Installation](#installation-and-uninstallation) · [V3 Performance Coexistence](#coexisting-with-v3-performance-chain-forwarding) · [Economy & Compatibility](#logistics-economy-and-compatibility) · [Troubleshooting](#troubleshooting) · [Architecture](#architecture-and-package-contents) · [Changelog](docs/en/CHANGELOG.md) · [Development](#development)
 
 </div>
 
@@ -146,7 +146,7 @@ Victoria 3\binaries\
 > **Prerequisites and current caveats**:
 > - **Standard V3 Performance player builds only**: Freight is **strictly incompatible with V3 Performance `-TaskTiming` profiling builds** (overlapping RVA hooks at `0x036AF950` and `0x00CB3DD0`).
 > - **Economy coexistence note**: Combining Freight's economy writes with V3 Performance has not yet been live-tested; if you want read-only visualization while testing coexistence, set `economy_beta=0` and `economy_settle=0` in `freight.ini`.
-> - **Version and live-test status**: The `GetFileVersionInfoByHandle` 64-bit parameter-truncation bug in `proxy.cpp` is fixed on `main` and covered by isolated loader tests (including renamed `version_orig.dll` loading), but the archived `v0.1` binary predates the fix—prefer the next CI release for chaining. End-to-end live coexistence with dual static MinHook startup has not yet been live-tested; back up `binaries\` and saves first. See [docs/en/TROUBLESHOOTING.md](docs/en/TROUBLESHOOTING.md#existing-versiondll).
+> - **Version and live-test status**: The `GetFileVersionInfoByHandle` 64-bit parameter-truncation bug in `proxy.cpp` is fixed in `v0.1.1`+ and covered by isolated loader tests (including renamed `version_orig.dll` loading); archived `v0.1` predates the fix, so use `v0.1.1`+ for chaining. End-to-end live coexistence with dual static MinHook startup has not yet been live-tested; back up `binaries\` and saves first. See [docs/en/TROUBLESHOOTING.md](docs/en/TROUBLESHOOTING.md#existing-versiondll).
 
 ### Launch and Verification
 

@@ -2,7 +2,7 @@
 
 **简体中文** | [English](en/STATUS.md) · [首页](../README.md) · [总计划](MASTER_PLAN.md) · [实测结果](RESULTS.md) · [验收规程](BENCHMARKING.md) · [更新记录](CHANGELOG.md)
 
-**2026-12-30 · R303 · [v0.1](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1) · Victoria 3 1.15.3**
+**2026-12-30 · R303 · [v0.1.1](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1.1) · Victoria 3 1.15.3**
 
 v0.1 归档玩家包已在原版 1.15.3 完成市场、筛选、州面板、地图、同档重载与短程模拟实测（当时 `v0.1` 默认双关），进程正常退出。主干自 R303 起默认开启单机物流经济（`economy_beta=1`、`economy_settle=1`，联机拒写）。第一版尚未完成全部验收，第二版冻结。
 
