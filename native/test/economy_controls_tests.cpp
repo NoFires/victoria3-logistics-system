@@ -20,10 +20,19 @@ int main() {
   copy->snapshot = snapshot;
   assert(mailbox.Publish(request, copy));
   EconomySettings cfg;
+  assert(cfg.economyBeta == 1.0f && cfg.economySettle);
   for (const auto bad : {"-1", "1.1", "1junk", "NaN", "inf", "1e20", ""}) {
     cfg.Read("economy_settle", bad);
     cfg.Read("economy_beta", bad);
-    assert(!cfg.economySettle && !cfg.economyBeta);
+    assert(cfg.economySettle && cfg.economyBeta == 1.0f);
+  }
+  cfg.Read("economy_settle", "0");
+  cfg.Read("economy_beta", "0");
+  assert(!cfg.economySettle && cfg.economyBeta == 0.0f);
+  for (const auto bad : {"-1", "1.1", "1junk", "NaN", "inf", "1e20", ""}) {
+    cfg.Read("economy_settle", bad);
+    cfg.Read("economy_beta", bad);
+    assert(cfg.economySettle && cfg.economyBeta == 1.0f);
   }
   cfg.Read("economy_k1", "NaN");
   cfg.Read("economy_c_trans", "0");
@@ -43,6 +52,7 @@ int main() {
   plan->beta = cfg.economyBeta;
   plan->priceWriteEnabled = plan->settleWriteEnabled = true;
   uint64_t initial = 0, changed = 0;
+  // Default registry has economyBeta=1.0, so a 0.5 plan must be rejected until configured.
   assert(!registry.SetPlan(plan, initial));
   registry.Configure(cfg);
   registry.Configuration(initial);
@@ -74,5 +84,5 @@ int main() {
   assert(!currentPlan());
   registry.Configure(EconomySettings{});
   assert(!currentPlan());
-  std::puts("PASS: invalid configuration, independent toggles and stale plan rejection");
+  std::puts("PASS: default-on economy settings, explicit disable, independent toggles and stale plan rejection");
 }

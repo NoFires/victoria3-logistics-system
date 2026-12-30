@@ -1,8 +1,16 @@
 # 更新记录
 
-[首页](../README.md) · [English README](../README.en.md) · [当前状态](STATUS.md) · [实测结果](RESULTS.md) · [引擎说明](ENGINE_RE_NOTES.md)
+**简体中文** | [English](en/CHANGELOG.md) · [首页](../README.md) · [当前状态](STATUS.md) · [实测结果](RESULTS.md) · [引擎说明](ENGINE_RE_NOTES.md)
 
 按里程碑记录影响玩家和开发者的变化。R 编号代表项目轮次。适配版本见[引擎说明](ENGINE_RE_NOTES.md)，当前限制见[实测结果](RESULTS.md)。
+
+## 2026-12-30 · R303 默认开启物流经济、一键解压发布包、Win64 CI、MITNC-1.1 与双语文档对齐
+
+- 单机物流经济改为正式默认开启（不再标注为实验性）：`EconomySettings` 默认值调整为 `economy_beta=1`、`economy_settle=1`（联机或单机身份不明仍硬性拒写）；保留独立开关并在 `Insert → Diagnostics → Logistics Economy` 面板提供 `Reset economy to defaults` 与 `Read-only (off)` 快捷切换，同步更新 `native/test/economy_controls_tests.cpp` 与中英文文档。
+- 对齐 V3 Performance 的一键解压发布结构：新增 `tools/package_release.py`、`tools/release_notes.py`、`tools/test_release_packaging.py` 与 `.github/workflows/release.yml`；后续 `v*` 标签由 GitHub Actions 自动编译并打包根目录含 `version.dll` 与 `freight/`（含 `freight.dll`、`LICENSE`、`THIRD_PARTY_NOTICES.txt`）的 Win64 玩家包及 `SHA256SUMS.txt`，玩家直接解压复制到 `binaries\` 即可（配合 V3 Performance 链式转发时只需改名为 `version_orig.dll`）。
+- 对齐许可与文档规范：采用与 V3 Performance 一致的 **MIT + No Capture License（`MITNC-1.1`）**（新增根目录 [LICENSE](../LICENSE)）；精简 [AGENTS.md](../AGENTS.md)；新增全套英文文档 [docs/en/](en/STATUS.md) 并在全部 `docs/*.md` 与 `tools/check_docs.py` 中接入双向中英文切换校验。
+- 修复 `native/src/proxy.cpp` 中 `GetFileVersionInfoByHandle` 的 64 位指针参数截断缺陷，并在 `tools/test_freight_loader.py` 补齐 64 位句柄转发与 `version_orig.dll` 改名加载回归。
+- 为 `native/build.ps1` 增加 `-Toolchain` / `V3_TOOLCHAIN` / `.local/toolchain.txt` 工具链自动发现、前置 `PATH` 前捕获宿主 Python，并移除 x64 构建中无用的 32 位 `hde32.c`；`.gitignore` 新增 `/.local/` 与 `/release_out/`；`tools/check_docs.py` 新增 `--tag` 校验。
 
 ## 2026-12-30 · R302 文档与仓库整备
 

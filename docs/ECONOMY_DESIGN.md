@@ -1,12 +1,12 @@
 # 《物流改写》经济设计
 
-[首页](../README.md) · [English README](../README.en.md) · [总计划](MASTER_PLAN.md) · [架构与货流](ARCHITECTURE.md) · [当前状态](STATUS.md) · [实测结果](RESULTS.md)
+**简体中文** | [English](en/ECONOMY_DESIGN.md) · [首页](../README.md) · [总计划](MASTER_PLAN.md) · [架构与货流](ARCHITECTURE.md) · [当前状态](STATUS.md) · [实测结果](RESULTS.md)
 
-第一版让本地铁路承接收发与过境需求，让物流接入度影响州内价格。**目前只推荐默认双关。** 第一版阶段 1–4 仍有[未通过项](STATUS.md)，第二版冻结。本文记录二期《物流改写》第一版设计规格修订 `v1.4` 与 Victoria 3 `1.15.3`（玩家发行版 `v0.1`）的实现差异（`v1.4` 为经济设计文档修订号，不同于玩家包版本 `v0.1` 与游戏版本 `1.15.3`），实测数字见[结果](RESULTS.md)。
+第一版让本地铁路承接收发与过境需求，让物流接入度影响州内价格。**单机模式默认开启两项经济开关（`economy_beta=1`、`economy_settle=1`），联机自动拒写，可在 `freight.ini` 设为 `0` 切回纯只读。** 第一版阶段 1–4 仍有[未通过项](STATUS.md)，第二版冻结。本文记录二期《物流改写》第一版设计规格修订 `v1.4` 与 Victoria 3 `1.15.3` 的实现差异（`v1.4` 为经济设计文档修订号，不同于玩家包版本 `v0.1` 与游戏版本 `1.15.3`），实测数字见[结果](RESULTS.md)。
 
 ## 0. 范围
 
-原版继续决定买卖需求、国际贸易和航线。模型计算可承运量与缺口。原版界面筛选、悬停和配色只改变视图。经济试验只有两个写入点，分别是 `state_market_access_price_impact` 的派生价格影响和本地 `transportation` 额外买单。两个开关独立生效，联机及无法确认单机状态时拒写。
+原版继续决定买卖需求、国际贸易和航线。模型计算可承运量与缺口。原版界面筛选、悬停和配色只改变视图。物流经济只有两个写入点，分别是 `state_market_access_price_impact` 的派生价格影响和本地 `transportation` 额外买单。两个开关默认开启且独立生效，联机及无法确认单机状态时拒写。
 
 ## 1. 原版参数参考
 
@@ -106,8 +106,8 @@ D_trans = min(S_trans, Q_rail × c_trans)
 
 | 配置键 | 默认值 | 范围与作用 |
 |---|---:|---|
-| `economy_beta` | 0 | 0–1，控制价格影响 |
-| `economy_settle` | 0 | 仅 `1` 开启运力结算 |
+| `economy_beta` | 1 | 0–1，控制价格影响（`0` 关闭） |
+| `economy_settle` | 1 | `1` 开启 / `0` 关闭运力结算 |
 | `economy_k1` | 20 | 非负，0 关闭免费基础运力 |
 | `economy_c_trans` | 0.05 | 0.01–100，每单位铁路货流消耗的运力，`k2=1/c_trans` |
 | `economy_impact_min` | 0.15 | 0–1，价格影响下限再乘 β |

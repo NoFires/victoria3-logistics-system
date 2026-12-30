@@ -3656,7 +3656,7 @@ void Overlay::DrawDiagnostics() {
       }
     }
 
-    if (ImGui::CollapsingHeader("Economy Rewrite (MVP)")) {
+    if (ImGui::CollapsingHeader("Logistics Economy")) {
       auto slider = [](const char* label, float* value, float lo, float hi, const char* format) {
         ImGui::SliderFloat(label, value, lo, hi, format, ImGuiSliderFlags_AlwaysClamp);
         return ImGui::IsItemDeactivatedAfterEdit();
@@ -3665,8 +3665,14 @@ void Overlay::DrawDiagnostics() {
       econChanged |= ImGui::Checkbox("Settle rail D_trans (Stage 3B)", &m_settings.economySettle);
       econChanged |= slider("Base k1 (infra->freight)", &m_settings.economyK1, 0.0f, 50.0f, "%.1f");
       econChanged |= slider("Rail c_trans (trans/freight)", &m_settings.economyTransportPerFreight, 0.01f, 2.0f, "%.2f");
-      if (ImGui::Button("Reset economy to read-only defaults")) {
+      if (ImGui::Button("Reset economy to defaults")) {
         static_cast<EconomySettings&>(m_settings) = {};
+        econChanged = true;
+      }
+      ImGui::SameLine();
+      if (ImGui::Button("Read-only (off)")) {
+        m_settings.economyBeta = 0.0f;
+        m_settings.economySettle = false;
         econChanged = true;
       }
       if (econChanged) {

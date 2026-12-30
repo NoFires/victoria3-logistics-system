@@ -280,8 +280,19 @@ def check_links_and_bilingual(root: Path, texts: dict[Path, str], errors: list[s
         errors.append("README.md: file missing")
     if not en_readme.is_file():
         errors.append("README.en.md: file missing")
+    pairs: list[tuple[Path, Path]] = []
     if zh_readme.is_file() and en_readme.is_file():
-        for src, dst in ((zh_readme, en_readme), (en_readme, zh_readme)):
+        pairs.append((zh_readme, en_readme))
+    en_docs_dir = (root / "docs/en").resolve()
+    for page in sorted(links):
+        if page.parent == en_docs_dir:
+            source = (page.parent.parent / page.name).resolve()
+            if not source.is_file():
+                errors.append(f"{page.relative_to(root.resolve()).as_posix()}: missing Chinese source {source.name}")
+            else:
+                pairs.append((source, page))
+    for zh_page, en_page in pairs:
+        for src, dst in ((zh_page, en_page), (en_page, zh_page)):
             src_links = links.get(src, [])
             resolved = {
                 (src.parent / url.partition("#")[0]).resolve()
@@ -289,7 +300,10 @@ def check_links_and_bilingual(root: Path, texts: dict[Path, str], errors: list[s
                 if url.partition("#")[0]
             }
             if dst not in resolved:
-                errors.append(f"Missing bilingual language switch: {src.name} -> {dst.name}")
+                errors.append(
+                    f"Missing bilingual language switch: "
+                    f"{src.relative_to(root.resolve()).as_posix()} -> {dst.relative_to(root.resolve()).as_posix()}"
+                )
 
 
 def extract_1153_sha256(root: Path) -> str:
@@ -377,22 +391,30 @@ def check_starter_archive(root: Path, errors: list[str]) -> None:
             )
 
 
-def run_checks(root: Path) -> tuple[int, list[str]]:
+def run_checks(root: Path, tag: str | None = None) -> tuple[int, list[str]]:
     errors: list[str] = []
     pages = collect_pages(root)
     texts = check_encoding_and_privacy(root, pages, errors)
     check_links_and_bilingual(root, texts, errors)
     check_code_sync(root, texts, errors)
     check_starter_archive(root, errors)
+    if tag:
+        try:
+            from release_notes import render as render_release_notes
+
+            render_release_notes(tag, f"Victoria3-Logistics-System-{tag}-win64-v3-1.15.3.zip", "owner/repo", root)
+        except Exception as exc:
+            errors.append(f"release notes check for tag {tag!r}: {exc}")
     return len(pages), errors
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT, help="Repository root to validate")
+    parser.add_argument("--tag", help="Verify matching docs/CHANGELOG.md entry for a release tag")
     args = parser.parse_args()
     root = args.root.resolve()
-    count, errors = run_checks(root)
+    count, errors = run_checks(root, tag=args.tag)
     if errors:
         for err in errors:
             print(f"FAIL: {err}", file=sys.stderr)

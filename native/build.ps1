@@ -1,15 +1,39 @@
-# Build the Ironroad loader DLL with the local MSYS2 UCRT64 toolchain.
-# Usage:  powershell -ExecutionPolicy Bypass -File native\build.ps1 [-Clean]
+# Build the Ironroad loader DLL with the MSYS2 UCRT64 toolchain.
+# Usage:  powershell -ExecutionPolicy Bypass -File native\build.ps1 [-Clean] [-Toolchain <bin>]
 param([switch]$Clean, [switch]$ResourcesOnly, [switch]$Offline,
-      [ValidateSet('1.15.1','1.15.3')][string]$Profile = '1.15.3')
+      [ValidateSet('1.15.1','1.15.3')][string]$Profile = '1.15.3',
+      [string]$Toolchain = $env:V3_TOOLCHAIN)
 
 $ErrorActionPreference = 'Stop'
-$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$here = $PSScriptRoot
 $root = Split-Path -Parent $here
-$tools = 'E:\Program\C Compiler\MSYS2\ucrt64\bin'
+# Capture the host Python before prepending MSYS2 to PATH (MSYS2 may ship its own python.exe).
+$pythonCmd = Get-Command python -ErrorAction SilentlyContinue
+if (-not $pythonCmd) { $pythonCmd = Get-Command python3 -ErrorAction SilentlyContinue }
+if (-not $pythonCmd) { throw 'Python not found in PATH.' }
+$python = $pythonCmd.Source
+
+$tools = $Toolchain
+if (-not $tools) {
+  $localHint = Join-Path $root '.local\toolchain.txt'
+  if (Test-Path -LiteralPath $localHint) {
+    $tools = (Get-Content -LiteralPath $localHint | Where-Object { $_.Trim() } | Select-Object -First 1)
+    if ($tools) { $tools = $tools.Trim() }
+  }
+}
+if (-not $tools -and (Test-Path -LiteralPath 'E:\Program\C Compiler\MSYS2\ucrt64\bin\g++.exe')) {
+  $tools = 'E:\Program\C Compiler\MSYS2\ucrt64\bin'
+}
+if (-not $tools) {
+  $gxx = Get-Command g++.exe -ErrorAction SilentlyContinue
+  if ($gxx) { $tools = Split-Path -Parent $gxx.Source }
+}
+if (-not $tools) { $tools = 'C:\msys64\ucrt64\bin' }
 $gpp = Join-Path $tools 'g++.exe'
 $gcc = Join-Path $tools 'gcc.exe'
-if (-not (Test-Path $gpp)) { throw "Toolchain not found: $gpp" }
+if (-not (Test-Path -LiteralPath $gpp)) {
+  throw "MSYS2 UCRT64 g++.exe not found in '$tools'. Pass -Toolchain, set V3_TOOLCHAIN, or write the path to .local/toolchain.txt."
+}
 $env:Path = "$tools;$env:Path"
 
 $build = Join-Path $here 'build'
@@ -92,12 +116,11 @@ Compile-C "$here\third_party\minhook\src\buffer.c"      "$build\mh_buffer.o"
 Compile-C "$here\third_party\minhook\src\hook.c"        "$build\mh_hook.o"
 Compile-C "$here\third_party\minhook\src\trampoline.c"  "$build\mh_trampoline.o"
 Compile-C "$here\third_party\minhook\src\hde\hde64.c"   "$build\hde64.o"
-Compile-C "$here\third_party\minhook\src\hde\hde32.c"   "$build\hde32.o"
 
 $runtime = Join-Path $dist 'freight'
 New-Item -ItemType Directory -Force $runtime | Out-Null
 $out = Join-Path $runtime 'freight.dll'
-& python (Join-Path $root 'tools\package_runtime.py') --output $build
+& $python (Join-Path $root 'tools\package_runtime.py') --output $build
 if ($LASTEXITCODE -ne 0) { throw 'embedded runtime packaging failed' }
 & (Join-Path $tools 'windres.exe') (Join-Path $build 'embedded.rc') -O coff -o (Join-Path $build 'embedded_resources.o')
 if ($LASTEXITCODE -ne 0) { throw 'embedded resource compilation failed' }

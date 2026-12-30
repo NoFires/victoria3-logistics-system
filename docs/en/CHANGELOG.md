@@ -1,0 +1,58 @@
+# Changelog
+
+[简体中文](../CHANGELOG.md) | **English** · [Home](../../README.en.md) · [Status](STATUS.md) · [Results](RESULTS.md) · [Engine notes](ENGINE_RE_NOTES.md)
+
+Records player-facing and developer-facing changes by milestone. `R` numbers denote project rounds. See [Engine notes](ENGINE_RE_NOTES.md) for supported game versions and [Measured results](RESULTS.md) for current limitations. Licensed under [MIT + No Capture License (MITNC-1.1)](../../LICENSE).
+
+## 2026-12-30 · R303 Default-on logistics economy, one-step release package, Win64 CI, MITNC-1.1, and bilingual docs
+
+- Single-player logistics economy is now formally enabled by default (no longer framed as experimental): `EconomySettings` defaults changed to `economy_beta=1` and `economy_settle=1` (multiplayer or unverified single-player sessions remain hard-blocked); independent toggles are preserved, `Insert → Diagnostics → Logistics Economy` provides one-click `Reset economy to defaults` and `Read-only (off)` buttons, and `native/test/economy_controls_tests.cpp` plus bilingual docs were updated accordingly.
+- Aligned release packaging with V3 Performance's one-step extract-and-copy layout: added `tools/package_release.py`, `tools/release_notes.py`, `tools/test_release_packaging.py`, and `.github/workflows/release.yml`; subsequent `v*` tags build and publish Win64 player ZIPs (containing root `version.dll`, `freight/freight.dll`, `freight/LICENSE`, and `freight/THIRD_PARTY_NOTICES.txt`) plus `SHA256SUMS.txt` via GitHub Actions—extract and copy directly into `binaries\` (or rename `version.dll` to `version_orig.dll` when chaining behind V3 Performance).
+- Aligned license and documentation conventions with V3 Performance: adopted **MIT + No Capture License (`MITNC-1.1`)** (new root [LICENSE](../../LICENSE)); streamlined [AGENTS.md](../../AGENTS.md); added the full English companion guide set under [docs/en/](STATUS.md) and enabled bidirectional Chinese/English switch checks across all `docs/*.md` and `tools/check_docs.py`.
+- Fixed the 64-bit pointer-truncation bug in `GetFileVersionInfoByHandle` in `native/src/proxy.cpp` and added 64-bit handle forwarding and renamed `version_orig.dll` loader regressions to `tools/test_freight_loader.py`.
+- Added `-Toolchain` / `V3_TOOLCHAIN` / `.local/toolchain.txt` toolchain auto-discovery and pre-`PATH` host Python capture to `native/build.ps1`, and removed unused 32-bit `hde32.c` from x64 builds; added `/.local/` and `/release_out/` to `.gitignore`; added `--tag` validation to `tools/check_docs.py`.
+
+## 2026-12-30 · R302 Documentation and repository hygiene
+
+- Overhauled [README](../../README.md) and added [README.en.md](../../README.en.md), unifying top navigation and verified evidence framing across `docs/`.
+- Moved `docs/transport/STATUS.md` to [docs/STATUS.md](../STATUS.md) (English companion: [STATUS.md](STATUS.md)) and added the [archive guide](../archive/README.md) documenting the frozen original starter specs.
+- Added `.gitattributes`, bilingual `.github/ISSUE_TEMPLATE/bug_report.md`, and stdlib-only `tools/check_docs.py`, and expanded `.gitignore` for local configs.
+- Corrected `freight.ini` range descriptions, edge-rate and `type4` numbering disambiguation, V3 Performance chain-forwarding verification status, and hardcoded toolchain inventory; did not alter `v0.1` binary artifacts.
+
+## [v0.1](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1) · 2026-12-30 · R301
+
+First public release, targeting Victoria 3 `1.15.3` on Windows x64. Displays logistics routes, goods filters, and Logistics access directly inside vanilla Market and State panels. Economy writes default to OFF.
+
+- Fixed stranded capacity after mutual cross-transit and downstream bottlenecks. Bilingual tooltips for endpoint limits now guide comparing both ends.
+- Market and State views share a single capacity report. Rate-limited repeated capture failures and added world and snapshot revision checks before economy writes.
+- Disables hooks on unsupported game versions; enables `Present1` only after verifying the swap-chain interface, fixes per-hook disable state handling, and falls back when system fonts are missing.
+- Stops installation if another project's loader occupies `version.dll`, preserving legacy Mods, playsets, and configs. See [Installation and Uninstallation](../../README.en.md#installation-and-uninstallation).
+
+## 2026-12-30 · R300 Documentation consolidation and audit
+
+- Consolidated installation, usage, and uninstallation into [README](../../README.md) and [README.en.md](../../README.en.md). Moved development setup and collaboration rules to [Contributing](CONTRIBUTING.md), keeping [Status](STATUS.md) focused on priorities and re-verification gates.
+- Separated vanilla, GORA, historical performance, and economy evidence by build. Documented third-party loader conflicts, stop-write residuals, and two [capacity model counterexamples](RESULTS.md#capacity-model-counterexamples). No runtime changes.
+
+## 2026-12-12 to 13 · R298–R299 · Victoria 3 1.15.3
+
+- Switched default profile to `1.15.3` while keeping `1.15.1` as a separate profile. Routed international trade by vanilla per-state exports and counterparty country, allowing orientable partial sea routes to render.
+- Added compatibility for exact-matching loose directory-mounted GORA UI+ `1.4.9` market templates. Reduced goods-table reads and skipped empty draws while the debug panel is hidden.
+- Fixed stale plans, exact-`2%` cap acceptance, missing denominators, and unsubtracted vanilla extra buy orders. Separated transport demand, planned writes, and actual writes. Price recovery after disabling both switches remained unpassed.
+- Made capacity solving incremental per state, split timing into formal Present and map-pass intervals, and ran same-save reload and 20-round cache checks.
+
+## 2026-11-12 to 13 · R294–R297 · Victoria 3 1.15.1
+
+- Introduced non-rail net infrastructure, sea-side limits, endpoint priority over transit, Logistics access, and five shortfall causes. Added opt-in price impact and local transportation buy-order settlement.
+- Surfaced Logistics access and tooltips in vanilla panels, renamed the English single-good button to `Single good`, and logged corrupt-core load failures while suppressing system modal dialogs.
+- Narrowed older performance, caching, and recovery conclusions after subsequent audits; see [Historical baselines and evidence index](RESULTS.md#historical-baselines-and-evidence-index).
+
+## Early development and original materials
+
+Migrated from a `CArrow` preview and ImGui prototype to vanilla Market and State panels, establishing the dual-DLL design, domestic Freight demand ledger, vanilla international trade, authored map splines, and 3-tier cache. See [Master Plan §2.4](MASTER_PLAN.md#24-re-read-by-topic) for the four original specs and their text-verification checklist. Historical commands are for traceability only.
+
+To view full pre-consolidation documents from the repository root, run `git show 531e4ab:docs/transport/WORKLOG.md` (and similarly for `MASTER_PLAN.md`, `VIDEO_REFERENCE.md`, and `docs/transport/ACCEPTANCE.md`). Those old paths exist only in Git history; do not restore them as active instructions.
+
+> [!NOTE]
+> The `v3-analysis/checkpoints/...` paths below refer to the author's local, non-public external backup archive names; they are not in the public repository and do not ship with player packages.
+
+Under local `v3-analysis/checkpoints/`, `2026-12-30-r300-docs/before/` stores R300 pre-edit originals and `2026-11-12-r294-economy-stage1/before/docs_backup/docs/transport/` stores R1–R293 records. Historical evidence stays outside the repository and is not bundled in player packages.

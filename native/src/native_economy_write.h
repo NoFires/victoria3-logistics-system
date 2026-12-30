@@ -16,8 +16,8 @@
 namespace v3 {
 
 struct EconomySettings {
-  float economyBeta = 0.0f;
-  bool economySettle = false;
+  float economyBeta = 1.0f;
+  bool economySettle = true;
   float economyK1 = 20.0f;
   float economyTransportPerFreight = 0.05f;
   float economyImpactMin = 0.15f;
@@ -42,8 +42,12 @@ struct EconomySettings {
              value >= lo && value <= hi ? value : fallback;
     };
     const EconomySettings defaults;
-    if (key == "economy_beta") economyBeta = number(0, 1, 0);
-    else if (key == "economy_settle") economySettle = text == "1";
+    if (key == "economy_beta") economyBeta = number(0, 1, defaults.economyBeta);
+    else if (key == "economy_settle") {
+      if (text == "1") economySettle = true;
+      else if (text == "0") economySettle = false;
+      else economySettle = defaults.economySettle;
+    }
     else if (key == "economy_k1") economyK1 = number(0, std::numeric_limits<float>::max(), defaults.economyK1);
     else if (key == "economy_c_trans") economyTransportPerFreight = number(0.01f, 100, defaults.economyTransportPerFreight);
     else if (key == "economy_impact_min") economyImpactMin = number(0, 1, defaults.economyImpactMin);

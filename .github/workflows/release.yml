@@ -1,0 +1,199 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional tag name to build and package (e.g. v0.1.1)'
+        required: false
+        default: ''
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    name: Docs and metadata
+    runs-on: ubuntu-latest
+    outputs:
+      scope: ${{ steps.changes.outputs.scope }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Select PR checks
+        id: changes
+        if: github.event_name == 'pull_request'
+        shell: python
+        run: |
+          import os, subprocess
+
+          diff = subprocess.check_output(['git', 'diff', '--no-renames', '--name-only', '-z', 'HEAD^1', 'HEAD'])
+          paths = [p for p in diff.split(b'\0') if p and not p.endswith(b'.md')]
+          scope = 'all'
+          if not paths:
+              scope = 'docs'
+          elif all(p.endswith(b'.py') and p not in (
+              b'tools/package_runtime.py',
+              b'tools/make_arrow_colors.py',
+              b'tools/native_gui.py',
+              b'tools/verify_embedded.py',
+              b'tools/test_freight_loader.py',
+              b'tools/package_release.py',
+          ) for p in paths):
+              scope = 'python'
+          print('PR checks:', scope)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('scope=' + scope, file=output)
+      - name: Check documentation and release metadata
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            python -B tools/check_docs.py --tag "$GITHUB_REF_NAME"
+          else
+            python -B tools/check_docs.py
+          fi
+
+  tests:
+    name: Python and deployment tests
+    needs: docs
+    if: needs.docs.outputs.scope != 'docs'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run offline Python and sandbox deployment tests
+        shell: pwsh
+        run: |
+          python -B tools/verify_data.py
+          python -B tools/test_recovery_core.py
+          python -B tools/test_frame_timing.py
+          python -B tools/test_flow_shader.py
+          python -B tools/test_helpers.py
+          python -B tools/test_freight_deploy.py
+          python -B tools/test_release_packaging.py
+
+  win64:
+    name: Win64 Release Build
+    needs: docs
+    if: needs.docs.outputs.scope != 'docs' && needs.docs.outputs.scope != 'python'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Setup MSYS2 UCRT64 toolchain
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build Win64 bootstrap and Freight core DLLs
+        shell: pwsh
+        run: |
+          $toolchain = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'ucrt64\bin'
+          ./native/build.ps1 -Toolchain $toolchain
+      - name: Verify embedded resources and proxy forwarding
+        shell: pwsh
+        run: |
+          $toolchain = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'ucrt64\bin'
+          $env:V3_TOOLCHAIN = $toolchain
+          python -m pip install --quiet numpy==1.26.4
+          python -B tools/verify_embedded.py
+          python -B tools/test_freight_loader.py
+      - name: Package one-step release ZIP and SHA256SUMS.txt
+        id: package
+        if: github.event_name != 'pull_request'
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        shell: pwsh
+        run: |
+          $tag = $env:INPUT_TAG
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+          }
+          if (-not $tag) {
+            $tag = 'dev-' + '${{ github.sha }}'.Substring(0, 7)
+          }
+          if ($tag -notmatch '^[A-Za-z0-9._-]+$') { throw "Invalid archive tag: $tag" }
+          $zipName = "Victoria3-Logistics-System-$tag-win64-v3-1.15.3.zip"
+          python -B tools/package_release.py --tag $tag --output-dir release_out
+          if ($LASTEXITCODE -ne 0) { throw "Release packaging failed" }
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "zip_name=$zipName" >> $env:GITHUB_OUTPUT
+      - name: Upload build artifact
+        if: steps.package.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Victoria3-Logistics-System-${{ steps.package.outputs.tag }}-win64
+          path: |
+            release_out/${{ steps.package.outputs.zip_name }}
+            release_out/SHA256SUMS.txt
+
+  publish:
+    name: Publish version tag
+    needs: [tests, win64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: Victoria3-Logistics-System-${{ github.ref_name }}-win64
+          path: release_out
+      - name: Publish GitHub Release on version tag
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $zipName = "Victoria3-Logistics-System-$tag-win64-v3-1.15.3.zip"
+          $zipPath = "release_out/$zipName"
+          $sumsPath = "release_out/SHA256SUMS.txt"
+          $notesFile = "release_out/NOTES.md"
+          if (-not (Test-Path -LiteralPath $zipPath)) { throw "Missing release archive: $zipPath" }
+          python -B tools/release_notes.py $tag $zipName $env:GITHUB_REPOSITORY $notesFile
+          if ($LASTEXITCODE -ne 0) { throw "Release notes generation failed" }
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+          if ($exists) {
+            gh release upload $tag $zipPath $sumsPath --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+            gh release edit $tag --title "Victoria 3 Logistics System $tag (Victoria 3 1.15.3 Win64)" --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+          } else {
+            gh release create $tag $zipPath $sumsPath --title "Victoria 3 Logistics System $tag (Victoria 3 1.15.3 Win64)" --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          }

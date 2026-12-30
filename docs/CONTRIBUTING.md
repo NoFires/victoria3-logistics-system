@@ -1,6 +1,6 @@
 # 贡献指南
 
-[首页](../README.md) · [English README](../README.en.md) · [当前状态](STATUS.md) · [总计划](MASTER_PLAN.md) · [架构](ARCHITECTURE.md) · [验收规程](BENCHMARKING.md)
+**简体中文** | [English](en/CONTRIBUTING.md) · [首页](../README.md) · [当前状态](STATUS.md) · [总计划](MASTER_PLAN.md) · [架构](ARCHITECTURE.md) · [验收规程](BENCHMARKING.md)
 
 从[当前状态](STATUS.md)选择问题，按[总计划 §2.4](MASTER_PLAN.md#24-按主题重读)核对需求。玩家安装、升级前注意事项和卸载见 [README](../README.md)。
 
@@ -28,7 +28,7 @@ Windows x64、PowerShell、MSYS2 UCRT64 的 GCC/G++（C++20、windres）、Pytho
 python -m pip install -r requirements.txt Pillow
 ```
 
-[构建](../native/build.ps1)和[测试](../native/build_tests.ps1)脚本内的 `$tools`、[离屏 GPU 测试](../tools/test_flow_gpu.py)的 `COMPILER`、[加载器测试](../tools/test_freight_loader.py)的 `GPP`、[原生 GUI 运行时测试](../tools/test_native_gui_runtime.ps1)的 `$toolchain`，以及部分脚本中的 Steam 目录均为固定路径，换机器先核对。部署的 `-GameRoot` 不改测试路径。手动调用 g++ 时只在本次进程把 UCRT64 的 `bin` 放到 PATH 前面。先保存 `$python = (Get-Command python).Source`，后续用 `& $python` 调用原解释器，避免误用 MSYS2 自带 Python（注意：当前 `native/build.ps1` 与 `native/build_tests.ps1` 在前置 MSYS2 `PATH` 后仍存在若干裸 `python` 调用，在装有 MSYS2 Python 的机器上需留意解释器遮蔽）。
+[构建](../native/build.ps1)与[加载器测试](../tools/test_freight_loader.py)已支持 `-Toolchain` / `V3_TOOLCHAIN` / `.local/toolchain.txt` / `PATH` 自动发现（无指定时回落到本机默认路径或 `C:\msys64\ucrt64\bin`），且 `native/build.ps1` 会在前置 MSYS2 `PATH` 前先捕获宿主 Python。[测试脚本](../native/build_tests.ps1)内的 `$tools`、[离屏 GPU 测试](../tools/test_flow_gpu.py)的 `COMPILER`、[原生 GUI 运行时测试](../tools/test_native_gui_runtime.ps1)的 `$toolchain`，以及部分脚本中的 Steam 目录仍为固定路径，换机器先核对。部署的 `-GameRoot` 不改测试路径。手动调用 g++ 时只在本次进程把 UCRT64 的 `bin` 放到 PATH 前面，并先保存 `$python = (Get-Command python).Source` 避免误用 MSYS2 自带 Python。
 
 | 输入 | 用途 |
 |---|---|
@@ -39,11 +39,11 @@ python -m pip install -r requirements.txt Pillow
 
 ### `tools/` 脚本分类
 
-仓库当前在 `tools/` 下维护 42 个脚本，按用途分为三类：
+仓库当前在 `tools/` 下维护 45 个脚本，按用途分为三类：
 
 | 类别 | 数量 | 包含脚本与说明 |
 |---|---:|---|
-| 构建、测试与发布主线 | 28 | `package_runtime.py`、`make_arrow_colors.py`、`native_gui.py`、`verify_embedded.py`、`ironpe.py`、`native_profile.py`、`recovery_core.py`、`frame_timing.py`、`agent_preflight.py`、`check_docs.py`（文档链接/编码/同步校验）、`selftest.ps1`、`test_debug_default.ps1`、`verify_native_profile.py`，以及 15 项回归脚本（`test_recovery_core.py`、`test_frame_timing.py`、`test_frame_timing_runtime.ps1`、`test_native_trade_selector.py`、`test_native_sort_abi.py`、`test_native_world_hub.py`、`test_splines.py`、`test_flow_gpu.py`、`test_flow_shader.py`、`test_freight_loader.py`、`test_freight_deploy.py`、`test_native_gui.py`、`test_native_gui_archive.py`、`test_native_gui_runtime.ps1`、`test_helpers.py`）。注：当前 `test_flow_shader.py` 与 `test_helpers.py` 仅挂接在 `build_tests.ps1 -Offline` 分支。 |
+| 构建、测试与发布主线 | 31 | `package_runtime.py`、`make_arrow_colors.py`、`native_gui.py`、`verify_embedded.py`、`ironpe.py`、`native_profile.py`、`recovery_core.py`、`frame_timing.py`、`agent_preflight.py`、`check_docs.py`（文档链接/编码/同步校验）、`package_release.py`（一键解压玩家包与 `SHA256SUMS.txt` 打包）、`release_notes.py`（按 `CHANGELOG.md` 生成双语 Release 正文）、`selftest.ps1`、`test_debug_default.ps1`、`verify_native_profile.py`，以及 16 项回归脚本（`test_recovery_core.py`、`test_frame_timing.py`、`test_frame_timing_runtime.ps1`、`test_native_trade_selector.py`、`test_native_sort_abi.py`、`test_native_world_hub.py`、`test_splines.py`、`test_flow_gpu.py`、`test_flow_shader.py`、`test_freight_loader.py`、`test_freight_deploy.py`、`test_release_packaging.py`、`test_native_gui.py`、`test_native_gui_archive.py`、`test_native_gui_runtime.ps1`、`test_helpers.py`）。注：当前 `test_flow_shader.py` 与 `test_helpers.py` 仅挂接在 `build_tests.ps1 -Offline` 分支。 |
 | 开发数据生成与分析辅助 | 9 | `gen_positions.py`、`gen_provinces.py`、`gen_splines.py`、`verify_data.py`（地图数据生成与离线核验）；`discover_local.py`（只读 PE 发现）；`analyze_log.py`、`calibrate.py`、`summarize_draw_log.py`、`test_route.py`（日志摘要、高度校准与省图路由诊断）。 |
 | 历史 starter 与 1.13 遗留 | 5 | `audit_bundle.py`、`make_arrow_asset.py`、`render_model.py`（原 [starter 清单](archive/starter/PACKAGE_MANIFEST.txt)遗留；后两者仍由 `test_helpers.py` 测试，未解耦前勿删）；`Update-ModLoad.ps1`、`test_mod_load.py`（早期 1.13 播放集启用器及其单测，已被免播放集 VFS 挂载取代）。 |
 
@@ -82,7 +82,7 @@ powershell -ExecutionPolicy Bypass -File tools\test_debug_default.ps1
 | 如何复测、实际测到了什么 | [验收规程](BENCHMARKING.md) · [实测结果](RESULTS.md) |
 | 玩家会遇到什么、版本改了什么 | [排障](TROUBLESHOOTING.md) · [更新记录](CHANGELOG.md) |
 
-优先更新已有条目，交代条件、反例、验证方法和限制。每个工作单元同步 [AGENTS §6](../AGENTS.md#6-进度日志) 的最近交接和当前状态，避免重复追加逐轮操作过程。中文 Markdown 使用 UTF-8 无 BOM 与 LF 换行。运行 `python -B tools\check_docs.py` 检查相对链接、标题锚点、编码换行、隐私路径及源码关键值同步，再运行 `git diff --check`。按任务范围本地提交，远程推送遵照用户指示。交接或退出前释放登记。
+优先更新已有条目，交代条件、反例、验证方法和限制。交接状态统一更新在[当前状态](STATUS.md)，协作约定见 [AGENTS.md](../AGENTS.md)，避免重复追加逐轮操作过程。中文文档为主源，英文指南（[docs/en/](en/CONTRIBUTING.md) 与 [README.en.md](../README.en.md)）按需同步受影响页面。Markdown 使用 UTF-8 无 BOM 与 LF 换行。运行 `python -B tools\check_docs.py` 检查相对链接、标题锚点、双语互链、编码换行、隐私路径及源码关键值同步，再运行 `git diff --check`。按任务范围本地提交，远程推送遵照用户指示。交接或退出前释放登记。
 
 ```powershell
 python tools\agent_preflight.py --release --owner $owner
@@ -90,6 +90,6 @@ python tools\agent_preflight.py --release --owner $owner
 
 ## 发布检查
 
-- 源码提交不含 `dist/`、`native/build/`、游戏 EXE、存档、原始日志、转储、个人信息或私有分析资料。不要直接打包整个工作目录。
-- 项目尚未选定许可证。核对[第三方声明](../THIRD_PARTY_NOTICES.txt)与派生数据、界面和着色器的范围。玩家包只收录 `deploy.ps1`、`dist/version.dll`、`dist/freight/freight.dll`、安装说明与第三方声明。链接时去除调试信息，保留本地目标文件。生成 ZIP 的 SHA256，解压后在独立目录验证安装与卸载。
+- 源码提交不含 `dist/`、`native/build/`、`release_out/`、`.local/`、游戏 EXE、存档、原始日志、转储、个人信息或私有分析资料。不要直接打包整个工作目录。
+- 本项目源码采用 **MIT + No Capture License（`MITNC-1.1`）**，详见 [LICENSE](../LICENSE)；核对[第三方声明](../THIRD_PARTY_NOTICES.txt)与派生数据、界面和着色器的范围。标准一键解压玩家包通过 `python -B tools\package_release.py --tag <tag>`（或 `.github/workflows/release.yml` 推送 `v*` 标签自动构建）生成，仅收录根目录 `version.dll`、`freight/freight.dll`、`freight/LICENSE` 与 `freight/THIRD_PARTY_NOTICES.txt` 以及配套 `SHA256SUMS.txt`；链接时去除调试信息。推送 `v*` 标签前先在 `docs/CHANGELOG.md` 添加对应条目并通过 `python -B tools\check_docs.py --tag <tag>`。
 - 玩家交付物只需两份 DLL。附上适配版本、SHA256、安装和恢复办法、默认经济设置与实测限制。原始 starter 清单只描述当时的文本包，不用于判断当前文件可否删除。

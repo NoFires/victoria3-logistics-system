@@ -1,6 +1,6 @@
 # 验收规程
 
-[首页](../README.md) · [English README](../README.en.md) · [构建和回归](CONTRIBUTING.md#试编与回归) · [现有结果](RESULTS.md) · [当前状态](STATUS.md)
+**简体中文** | [English](en/BENCHMARKING.md) · [首页](../README.md) · [构建和回归](CONTRIBUTING.md#试编与回归) · [现有结果](RESULTS.md) · [当前状态](STATUS.md)
 
 ## 证据如何记录
 

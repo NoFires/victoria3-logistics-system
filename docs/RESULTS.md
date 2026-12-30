@@ -1,6 +1,6 @@
 # 实测结果与已知限制
 
-[首页](../README.md) · [English README](../README.en.md) · [当前优先级](STATUS.md) · [构建身份](ENGINE_RE_NOTES.md) · [验收与复测](BENCHMARKING.md) · [更新记录](CHANGELOG.md)
+**简体中文** | [English](en/RESULTS.md) · [首页](../README.md) · [当前优先级](STATUS.md) · [构建身份](ENGINE_RE_NOTES.md) · [验收与复测](BENCHMARKING.md) · [更新记录](CHANGELOG.md)
 
 > [!NOTE]
 > 本文档记录《维多利亚 3》`1.15.3`（Windows x64）各轮构建的实机验证、离线回归与性能基准。文中行内代码标注的 `v3-analysis/checkpoints/...` 与 `perf2-*.json` 为作者本机未入库的原始验证归档标识，并非公开仓库中的缺失文件。

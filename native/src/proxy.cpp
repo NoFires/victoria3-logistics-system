@@ -144,10 +144,10 @@ __declspec(dllexport) DWORD APIENTRY GetFileVersionInfoSizeExW(DWORD flags, LPCW
   auto fn = RealProc<decltype(&GetFileVersionInfoSizeExW)>("GetFileVersionInfoSizeExW");
   return fn ? fn(flags, file, handle) : 0;
 }
-__declspec(dllexport) BOOL APIENTRY GetFileVersionInfoByHandle(HANDLE file, LPCWSTR filename,
-                                                               DWORD len, LPVOID data) {
-  auto fn = RealProc<BOOL(APIENTRY*)(HANDLE, LPCWSTR, DWORD, LPVOID)>("GetFileVersionInfoByHandle");
-  return fn ? fn(file, filename, len, data) : FALSE;
+__declspec(dllexport) BOOL APIENTRY GetFileVersionInfoByHandle(DWORD flags, HANDLE file,
+                                                               LPVOID* data, PDWORD len) {
+  auto fn = RealProc<BOOL(APIENTRY*)(DWORD, HANDLE, LPVOID*, PDWORD)>("GetFileVersionInfoByHandle");
+  return fn ? fn(flags, file, data, len) : FALSE;
 }
 
 }  // extern "C"

@@ -1,6 +1,6 @@
 # 引擎适配与构建身份
 
-[首页](../README.md) · [English README](../README.en.md) · [数据流](ARCHITECTURE.md) · [实测范围](RESULTS.md) · [当前状态](STATUS.md)
+**简体中文** | [English](en/ENGINE_RE_NOTES.md) · [首页](../README.md) · [数据流](ARCHITECTURE.md) · [实测范围](RESULTS.md) · [当前状态](STATUS.md)
 
 ## 1.15.3 交付基线
 

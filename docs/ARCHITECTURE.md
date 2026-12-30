@@ -1,6 +1,6 @@
 # 架构与货流口径
 
-[首页](../README.md) · [English README](../README.en.md) · [总计划](MASTER_PLAN.md) · [容量与经济写入](ECONOMY_DESIGN.md) · [引擎约束](ENGINE_RE_NOTES.md) · [验收规程](BENCHMARKING.md)
+**简体中文** | [English](en/ARCHITECTURE.md) · [首页](../README.md) · [总计划](MASTER_PLAN.md) · [容量与经济写入](ECONOMY_DESIGN.md) · [引擎约束](ENGINE_RE_NOTES.md) · [验收规程](BENCHMARKING.md)
 
 ## 从一次选择到一条线路
 

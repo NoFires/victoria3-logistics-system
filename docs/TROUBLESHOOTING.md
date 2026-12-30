@@ -1,6 +1,6 @@
 # 常见问题与排查
 
-[首页](../README.md) · [English README](../README.en.md) · [实测结果](RESULTS.md) · [引擎适配](ENGINE_RE_NOTES.md) · [当前状态](STATUS.md)
+**简体中文** | [English](en/TROUBLESHOOTING.md) · [首页](../README.md) · [实测结果](RESULTS.md) · [引擎适配](ENGINE_RE_NOTES.md) · [当前状态](STATUS.md)
 
 从启动、资源挂载到界面显示逐层检查。先记录本次启动时间，避免把上一局保留的日志当成当前状态。安装和卸载命令见 [README](../README.md)。
 
@@ -9,7 +9,7 @@
 Freight 与采用同名引导的补丁（包括 V3 Performance 标准安装）默认都位于游戏的 `binaries\version.dll`。Freight 自带的 [部署脚本](../deploy.ps1)会检查所有 `victoria3.exe` 进程（含其他目录启动的实例），遇到无法识别的 `version.dll` 或 `freight.dll` 会立即停止安装，**不会覆盖或串联其他引导**。退出游戏后先独立备份当前引导、已有的 `version.dll.ironroad-backup` 和 `freight` 目录，并记录哈希。
 
 - 若决定改用 Freight，请先按原项目的卸载流程移除冲突引导、确认原有备份安全后再安装。引导与主体各自通过专属日志字符串识别；脚本用临时文件先更新主体再更新引导，中断时请分别核对两份哈希。卸载仅在 `version.dll` 位置空出且存在旧版 `version.dll.ironroad-backup` 时才恢复备份。
-- **与 V3 Performance 串联共存（实验性，经由 V3 Performance 链式转发）**：完整步骤见 [README 与 V3 Performance 共存](../README.md#与-v3-performance-共存链式转发)。做法是将 Freight 的 `dist\version.dll` 改名为 `binaries\version_orig.dll`（或把自定义 `.dll` 名写入 `binaries\V3Performance\chain_dll.txt`）并放入 `binaries\freight\freight.dll`，由 V3 Performance `v0.5.3`+ 标准玩家包的 `version.dll` 转发加载，并通过 `V3Performance\Play.exe` 启动；同时核对 `v3perf_error.log`（`stage=version_chain reason=chain_ready`）与 `freight\loader.log`（`error=0`）。若事后移除 Freight，切勿只跑 `deploy.ps1 -Uninstall`（会遗留 `version_orig.dll` 导致每次启动报 `error=126`），需手工一并删除 `version_orig.dll` 与 `freight\freight.dll`。**注意三项限制**：(1) 仅搭配 V3 Performance 标准玩家版，与 **`-TaskTiming` 性能剖析构建严格不兼容**（双方挂钩相同的 `0x036AF950` 与 `0x00CB3DD0`）；(2) 请保持 Freight 默认只读（`economy_beta=0`、`economy_settle=0`）；(3) 链式共存尚未实机验收（含双份静态 MinHook 启动并发竞态，且 `v0.1` 的 `proxy.cpp` 在 `GetFileVersionInfoByHandle` 转发声明中存在已知 64 位指针截断缺陷），试用前请备份 `binaries\` 与存档。
+- **与 V3 Performance 串联共存（经由 V3 Performance 链式转发）**：完整步骤见 [README 与 V3 Performance 共存](../README.md#与-v3-performance-共存链式转发)。将玩家包中的 `version.dll` 改名为 `binaries\version_orig.dll`（或把自定义 `.dll` 名写入 `binaries\V3Performance\chain_dll.txt`）并与 `freight\` 文件夹一起复制到 `binaries\`，由 V3 Performance `v0.5.3`+ 标准玩家包的 `version.dll` 转发加载，并通过 `V3Performance\Play.exe` 启动；同时核对 `v3perf_error.log`（`stage=version_chain reason=chain_ready`）与 `freight\loader.log`（`error=0`）。若事后移除 Freight，请直接删除 `version_orig.dll` 与 `freight\freight.dll`（切勿只跑 `deploy.ps1 -Uninstall`，会遗留 `version_orig.dll` 导致每次启动报 `error=126`）。**注意三项限制**：(1) 仅搭配 V3 Performance 标准玩家版，与 **`-TaskTiming` 性能剖析构建严格不兼容**（双方挂钩相同的 `0x036AF950` 与 `0x00CB3DD0`）；(2) 物流经济写入与 V3 Performance 联合运行未经实机验证（如想先只做只读可视化测试，可在 `freight.ini` 中临时设 `economy_beta=0`、`economy_settle=0`）；(3) `proxy.cpp` 的 `GetFileVersionInfoByHandle` 64 位截断缺陷已在主干修复（旧 `v0.1` 二进制仍含该缺陷），但双份静态 MinHook 启动期并发尚未完成实机共存验收，试用前请备份 `binaries\` 与存档。
 - v0.1 保留旧 `ironroad_arrow` 文件、启动器配置和播放集。若仍启用旧 Mod，请自行在启动器中停用。
 
 ## 市场里没有物流页
@@ -27,9 +27,9 @@ Freight 与采用同名引导的补丁（包括 V3 Performance 标准安装）�
 
 ## 如何恢复只读
 
-打开 `Insert → Diagnostics → Economy Rewrite (MVP)`，选择 `Reset economy to read-only defaults` 可重置并保存全部经济设置。若要保留其他校准值，退出游戏后将 `freight.ini` 中 `economy_beta=0` 和 `economy_settle=0` 同时设好，使用无空格的 `key=value`，保存为 UTF-8 无 BOM。
+打开 `Insert → Diagnostics → Logistics Economy`，选择 `Read-only (off)` 可一键关闭两项经济写入并保存，选择 `Reset economy to defaults` 可恢复默认开启配置（`economy_beta=1`、`economy_settle=1`）。若要保留其他校准值，退出游戏后将 `freight.ini` 中 `economy_beta=0` 和 `economy_settle=0` 同时设好，使用无空格的 `key=value`，保存为 UTF-8 无 BOM。
 
-没有旧配置时可以直接使用默认值，首次保存后才可能看到文件。重装前检查保留的设置，启动后核对 `freight.log` 的 `economy settings`。计划变为 `OFF` 表示不再按该计划写入。已经改变的经济和缓存不会保证立即复原。需要原始对照时使用试验前的存档副本。[停写观察](RESULTS.md#经济写入与停写)
+没有旧配置时会按默认开启值运行，首次保存后才可能看到文件。重装前检查保留的设置，启动后核对 `freight.log` 的 `economy settings`。计划变为 `OFF` 表示不再按该计划写入。已经改变的经济和缓存不会保证立即复原。需要原始对照时使用原版存档副本。[停写观察](RESULTS.md#经济写入与停写)
 
 ## 修改了界面或颜色
 

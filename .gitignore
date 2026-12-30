@@ -1,6 +1,7 @@
-# Reproducible local build / test products.
+# Reproducible local build / test / release products.
 /native/build/
 /dist/
+/release_out/
 
 # Python analysis caches and local environments.
 __pycache__/
@@ -12,6 +13,7 @@ __pycache__/
 *.log
 
 # Local editor settings and credentials.
+/.local/
 /.vs/
 /.vscode/
 /.claude/

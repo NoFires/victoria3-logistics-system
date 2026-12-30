@@ -1,10 +1,10 @@
 # 当前状态与下一步
 
-[首页](../README.md) · [English README](../README.en.md) · [总计划](MASTER_PLAN.md) · [实测结果](RESULTS.md) · [验收规程](BENCHMARKING.md) · [更新记录](CHANGELOG.md)
+**简体中文** | [English](en/STATUS.md) · [首页](../README.md) · [总计划](MASTER_PLAN.md) · [实测结果](RESULTS.md) · [验收规程](BENCHMARKING.md) · [更新记录](CHANGELOG.md)
 
-**2026-12-30 · R302 · [v0.1](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1) · Victoria 3 1.15.3**
+**2026-12-30 · R303 · [v0.1](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1) · Victoria 3 1.15.3**
 
-v0.1 玩家包已在原版 1.15.3 完成市场、筛选、州面板、地图、同档重载与短程模拟实测，进程正常退出。保持经济双关。第一版尚未完成验收，第二版冻结。
+v0.1 归档玩家包已在原版 1.15.3 完成市场、筛选、州面板、地图、同档重载与短程模拟实测（当时 `v0.1` 默认双关），进程正常退出。主干自 R303 起默认开启单机物流经济（`economy_beta=1`、`economy_settle=1`，联机拒写）。第一版尚未完成全部验收，第二版冻结。
 
 [v0.1 构建](ENGINE_RE_NOTES.md)修复过境运力闲置和扩建建议误导。收发、过境和海运容量回归已通过。市场与州共享报告，经济写入前校验世界和快照版本。安装会拒绝覆盖其他引导。部署前核对当前安装，避免影响 V3 Performance。
 
@@ -20,4 +20,4 @@ v0.1 玩家包已在原版 1.15.3 完成市场、筛选、州面板、地图、�
 
 ## 最近交接
 
-**R302** 完成文档与仓库规范整备（不改 `v0.1` 运行时二进制）：将 `docs/transport/STATUS.md` 迁移至本文件，新增 [archive 索引](archive/README.md)、重构中英文 README、统一 `docs/` 导航并修正文档口径差异，补充 `.gitattributes`、双语问题模板、`.gitignore` 与 `tools/check_docs.py`。后续源码与工程清理待办（尚未修改代码）：(1) 修复 `native/src/proxy.cpp` 中 `GetFileVersionInfoByHandle` 的 64 位参数截断缺陷，再实机验证与 V3 Performance 链式转发的共存；(2) 修复 `native/build.ps1` / `native/build_tests.ps1` 的 MSYS2 Python 遮蔽并参数化固定工具链/Steam 路径，将 `test_flow_shader.py` 接入全量回归；(3) 经用户确认后再清理 `native/third_party/` 冗余文件、历史遗留脚本及本地忽略目录。`v0.1` 实测范围见[结果](RESULTS.md)，历史见[更新记录](CHANGELOG.md)。
+**R303** 全面对齐 `V3 performance improve` 规范（一键解压安装、Win64 CI 自动发版、`MITNC-1.1` 许可、`AGENTS.md` 与 `docs/en/` 双语文档），并将单机物流经济开关改为正式默认开启（`economy_beta=1`、`economy_settle=1`，非实验性，联机仍硬性拒写，支持在 `freight.ini` 或调试面板切回只读）：更新 `native/src/native_economy_write.h`、`native/src/overlay.cpp`、`native/test/economy_controls_tests.cpp`；修复 `native/src/proxy.cpp` 中 `GetFileVersionInfoByHandle` 的 64 位参数截断缺陷并在 `tools/test_freight_loader.py` 增加 `GetFileVersionInfoByHandle` 对等测试与 `version_orig.dll` 改名加载回归；为 `native/build.ps1` 补齐 `-Toolchain` / `V3_TOOLCHAIN` 自动发现、宿主 Python 捕获并移除冗余 32 位 `hde32.c`；新增根目录 `LICENSE`（`MITNC-1.1`）、全套 `docs/en/` 英文文档、`tools/package_release.py`、`tools/release_notes.py`、`tools/test_release_packaging.py` 与 `.github/workflows/release.yml`（推送 `v*` 标签自动编译并发布含 `version.dll` 与 `freight/` 的一键解压包与 `SHA256SUMS.txt`），精简 `AGENTS.md` 并同步更新中英文 README。未改本地 `dist/` 中已签发的 `v0.1` 二进制（新主干已通过离线构建与单测回归，待发新版本后实机复验默认开启经济与 V3 Performance 链式共存）。`v0.1` 实测范围见[结果](RESULTS.md)，历史见[更新记录](CHANGELOG.md)。
