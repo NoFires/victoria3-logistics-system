@@ -6,6 +6,39 @@
 using namespace v3;
 void Check(bool ok,const char* why){if(!ok){std::printf("FAIL: %s\n",why);std::exit(1);}}
 int main(){
+  {
+    NativeEconomyClock clock;
+    Check(clock.Begin(1,1,168),"first observation builds a plan");
+    clock.Commit({{7,.2}});
+    Check(clock.Begin(1,1,336),"next game week advances the baseline");
+    for(uint64_t request=1;request<=3;++request){
+      if(request>1)Check(clock.Begin(1,request,336),"a settings change can rebuild this week");
+      const double la=clock.Previous().at(7)+.1;
+      Check(la<.301 && la>.299,"rebuilding three times in one week advances LA just once");
+      clock.Commit({{7,la}});
+      Check(!clock.Begin(1,request,336),"a paused command never recollects the same plan");
+    }
+    Check(!clock.Begin(1,3,498) && clock.Begin(1,3,504),"use game hours and not elapsed seconds");
+    Check(!clock.Begin(1,3,504) && clock.Begin(1,3,510),"retry a failed copy only after time advances");
+    Check(clock.Previous().at(7)<.301,"retry keeps the previous committed week");
+    clock.Commit({{7,.4}});
+    clock.Retry();
+    Check(!clock.Begin(1,3,510) && clock.Begin(1,3,516) && clock.Previous().at(7)<.301,
+          "an interrupted plan retries without consuming another LA step");
+    Check(clock.Begin(1,3,504) && clock.Previous().empty(),"date rollback retires old state");
+    clock.Commit({{7,.9}});
+    Check(clock.Begin(2,3,672) && clock.Previous().empty(),"changed world has no price history");
+    auto replay=[](int commands){
+      NativeEconomyClock c;
+      std::vector<uint32_t> dates;
+      for(uint32_t h=0;h<=168*12;h+=6)for(int i=0;i<commands;++i)if(c.Begin(1,1,h)){
+        dates.push_back(h);
+        c.Commit({{7,1.}});
+      }
+      return dates;
+    };
+    Check(replay(1).size()==13 && replay(1)==replay(5),"extra commands do not change weekly copies");
+  }
   Check(!NativeCaptureDue(false,false,1,1,2,2,30999,1000) && NativeCaptureDue(false,false,1,1,2,2,31000,1000),
       "running collection waits 30 seconds, including the exact boundary");
   Check(NativeCaptureDue(true,false,1,1,2,2,1001,1000),"entering pause captures once so inspection starts fresh");

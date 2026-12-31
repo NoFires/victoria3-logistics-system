@@ -50,12 +50,14 @@ Transportable target H = A + disconnected + sea + land + transit gaps
 rawLA                  = 1                              if H <= 1e-12
                        = clamp((A + s) / (H + s), 0, 1) otherwise
 LA                     = clamp(rawLA, prev_LA - step, prev_LA + step)
-delta                  = beta * (LA - base_price_impact)
+delta                  = beta * (LA - 0.75)
 price_impact           = clamp(vanilla_modifier_sum + delta, beta * impact_min, 1)  when beta > 0
 price_weight           = vanilla_market_access * price_impact
 ```
 
-`s` is the model smoothing target (default `0`). Without prior history, `LA` starts at `rawLA`; subsequent snapshots clamp change to `step`. Market `LA` cards weight states by `H`, while state badges show the local value. A same-market flow creates endpoint demand at both ends, whereas the trade volume card counts it once.
+`s` is the model smoothing target (default `0`). Without prior history, `LA` starts at `rawLA`. Single-player writes use a fixed baseline for each 168-hour game period, including retries and settings changes. A world change or date rollback clears the history. Saves do not preserve it yet. Market `LA` cards weight states by `H`, while state badges show the local value. A same-market flow creates endpoint demand at both ends, whereas the trade volume card counts it once.
+
+Version 1 uses 0.75 as its fixed LA reference and reads the live state total including Workshop modifiers. The first direct modifier may be an additive term. A missing price key or invalid cache blocks price writes and restoration for that state. Verified rail capacity and transport orders remain available. Independent freight quotes are still offline tests.
 
 Setting `beta = 0` disables price-impact writes while leaving transport settlement governed by its own switch. At `beta = 1` and `LA = 1`, vanilla technology and law modifiers still apply (for example, net `-0.10` in Section 6 yields `90%` final price impact). Zero vanilla market access still yields zero price weight.
 
@@ -113,7 +115,7 @@ Out of all runtime and debug keys in `binaries\freight\freight.ini`, the economy
 | `economy_k1` | `20` | Non-negative (`>= 0`); `0` disables free base capacity |
 | `economy_c_trans` | `0.05` | `0.01`–`100`; `transportation` consumed per unit of rail freight (`k2 = 1 / c_trans`) |
 | `economy_impact_min` | `0.15` | `0`–`1`; price-impact floor factor (`floor = beta * economy_impact_min`) |
-| `economy_max_la_step` | `0.10` | `0.01`–`1`; maximum `LA` damping step per snapshot |
+| `economy_max_la_step` | `0.10` | `0.01`–`1`, maximum `LA` change per game week for single-player writes |
 
 | Stage | Acceptance criteria |
 |---|---|

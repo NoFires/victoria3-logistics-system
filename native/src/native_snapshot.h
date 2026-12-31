@@ -17,7 +17,31 @@ namespace v3 {
 inline bool IsNativeCapturePoint(uint64_t caller,const NativeAccessObservation& s) {
   return caller==kRvaCommandScopeReturn && s.phase==4 && s.access==2 && !s.hidden && s.owns==1 && s.context==1;
 }
-// A completed command captures when that command enters pause, when the world
+// Used only by the command owner. Freeze the last committed LA for an entire
+// game week, including retries and configuration changes within that week.
+class NativeEconomyClock {
+ public:
+  bool Begin(uint64_t world,uint64_t request,uint32_t hour) {
+    const bool reset=!m_world || world!=m_world || hour<m_hour;
+    const bool newWeek=hour/168!=m_hour/168;
+    const bool due=reset || newWeek || request!=m_request || (!m_ready && hour!=m_hour);
+    m_hour=hour;
+    if(!due)return false;
+    if(reset){m_previous.clear();m_latest.clear();}
+    else if(newWeek && !m_latest.empty()){m_previous=std::move(m_latest);m_latest.clear();}
+    m_world=world;m_request=request;m_ready=false;
+    return true;
+  }
+  const std::map<uint32_t,double>& Previous()const{return m_previous;}
+  void Retry(){m_ready=false;}
+  void Commit(std::map<uint32_t,double> values){m_latest=std::move(values);m_ready=true;}
+ private:
+  uint64_t m_world=0,m_request=0;
+  uint32_t m_hour=0;
+  bool m_ready=false;
+  std::map<uint32_t,double> m_previous,m_latest;
+};
+// Read-only inspection captures when that command enters pause, when the world
 // or request changed, or 30 s after the last copy. Commands while already
 // paused reuse the last snapshot: repeating whole-world copies at the same
 // date blocked the command thread ~390 ms each (four copies in one second).

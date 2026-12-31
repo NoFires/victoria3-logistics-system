@@ -133,7 +133,6 @@ class Overlay {
   void EnsureEconomyWriteHooks();
   void RefreshEconomyWritePlan(const std::shared_ptr<const EconomySnapshot>& snapshot,
                                const EconomySettings& settings, uint64_t generation);
-  void PollEconomyWritePlan();
   static LRESULT CALLBACK WndProcThunk(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
   // D3D
@@ -174,23 +173,7 @@ class Overlay {
   void* m_origStateRebuildOrders = nullptr;
   std::atomic<bool> m_economyHooksInstalled{false};
   EconomyWriteRegistry m_economyWrites;
-  struct EconomyPlanInput {
-    std::shared_ptr<const EconomySnapshot> snapshot;
-    bool priceWrite = false;
-    bool settleWrite = false;
-    uint64_t generation = 0;
-  };
-  struct EconomyPlanOutput {
-    uint64_t world = 0, revision = 0, generation = 0;
-    std::shared_ptr<const EconomyWritePlan> plan;
-    std::map<uint32_t, double> dampedLa;
-  };
-  std::unique_ptr<LatestWorker<EconomyPlanInput, EconomyPlanOutput>> m_economyWriteWorker;
-  uint64_t m_economyWriteAppliedGen = 0;
-  uint64_t m_economyPlanRevision = 0;
-  Mutex m_previousLaMutex;
-  std::map<uint32_t, double> m_previousStateLa;
-  uint64_t m_previousStateLaWorld = 0;
+  NativeEconomyClock m_economyClock;
   std::atomic<uint64_t> m_priceWriteCalls{0}, m_settleWriteCalls{0};
   std::atomic<bool> m_nativeCaptureHooked{false};
   bool m_inAppend = false;

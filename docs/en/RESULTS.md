@@ -5,6 +5,12 @@
 > [!NOTE]
 > This document records live checks, offline regressions, and performance benchmarks across builds targeting Victoria 3 `1.15.3` (Windows x64). Inline archive identifiers such as `v3-analysis/checkpoints/...` and `perf2-*.json` refer to the author's local, non-public verification archives, not missing files in this repository.
 
+## R309 game weeks and freight quotes
+
+Using the original Steam 1.15.3 installation and V3 Performance 0.5.4, the same 1837 single-player save ran for 14 game days at each of speeds 1, 3 and 5 and with pauses to switch from 3 to 5 and back. All three plan digests and 13 fields per state at start and end matched across the four runs. The command thread spent 422–500 ms on each capture and plan. A25 performance acceptance remains open. The empty playset did not cover the save's missing mods.
+
+The offline suite passed. With the same locked origin price and a 60% buyer freight share, expanding rail capacity from 20 to 60 units lowered the illustrative bill from £440 to £320. Changing MAPI alone left the offline quote unchanged. The game still uses v1 controlled writes. See [measurements and scope](../RESULTS.md#r309-按游戏周计算与运费试算).
+
 ## R305 economy and chain testing
 
 The unreleased build ran on the Steam installation of Victoria 3 1.15.3 with V3 Performance 0.5.4. Both sessions used the same 1836 Great Britain save. For binary hashes and test limits see the [Chinese results](../RESULTS.md#r305-经济修复与联合验证).

@@ -1254,6 +1254,7 @@ bool Overlay::Install(std::string* error) {
           MH_EnableHook(retire)==MH_OK &&
           MH_CreateHook(end,(LPVOID)&Overlay::AccessScopeEndThunk,&m_origAccessScopeEnd)==MH_OK &&
           MH_EnableHook(end)==MH_OK) {
+        if (m_settings.economyBeta > 0 || m_settings.economySettle) EnsureEconomyWriteHooks();
         m_nativeCaptureHooked.store(true);
         RequestNativeSnapshot();
         V3_INFO("native world retirement and completed command snapshot hooks installed");
@@ -2755,7 +2756,7 @@ void __fastcall Overlay::StateRebuildOrdersThunk(void* stateMarketData, uint8_t 
   if (it == plan->states.end() || it->second.settledTransportFixed <= 0) return;
   const auto injectFixed = LiveTransportOrderFixed(directRead, smd - 0x18, plan->goodCount,
                                                     plan->transportationGoodId, it->second);
-  if (injectFixed <= 0 || plan != self.m_economyWrites.CurrentPlan(self.m_economyWorld, self.m_snapshotMailbox)) return;
+  if (injectFixed <= 0) return;
   struct GoodIdStub {
     uint64_t pad0 = 0;
     uint64_t pad1 = 0;
@@ -2763,9 +2764,10 @@ void __fastcall Overlay::StateRebuildOrdersThunk(void* stateMarketData, uint8_t 
     int32_t pad2 = 0;
   } stub{0, 0, static_cast<int32_t>(plan->transportationGoodId), 0};
   auto* addCounter = reinterpret_cast<FnGoodsCounterAdd>(module + kRvaGoodsCounterAdd);
-  addCounter(reinterpret_cast<void*>(smd + 0x258), &stub, injectFixed);
-  addCounter(reinterpret_cast<void*>(smd + 0x68), &stub, injectFixed);
-  self.m_settleWriteCalls.fetch_add(1, std::memory_order_relaxed);
+  if (self.m_economyWrites.CommitTransport(plan, self.m_economyWorld, self.m_snapshotMailbox, [&] {
+        addCounter(reinterpret_cast<void*>(smd + 0x258), &stub, injectFixed);
+        addCounter(reinterpret_cast<void*>(smd + 0x68), &stub, injectFixed);
+      })) self.m_settleWriteCalls.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Overlay::EnsureEconomyWriteHooks() {
@@ -2792,112 +2794,74 @@ void Overlay::EnsureEconomyWriteHooks() {
 
 void Overlay::RefreshEconomyWritePlan(const std::shared_ptr<const EconomySnapshot>& snapshot,
                                       const EconomySettings& settings, uint64_t generation) {
-  const bool priceWrite = settings.economyBeta > 0.0f;
-  const bool settleWrite = settings.economySettle;
-  if (!priceWrite && !settleWrite) {
-    m_economyWrites.Clear();
-    return;
-  }
-  EnsureEconomyWriteHooks();
   if (!m_economyHooksInstalled || !snapshot || !snapshot->nativeTrade ||
-      snapshot->nativeTrade->stateCapacities.empty()) {
-    m_economyWrites.Clear();
+      snapshot->nativeTrade->stateCapacities.empty()) return;
+  const auto& trade = *snapshot->nativeTrade;
+  const auto& first = trade.stateCapacities.front();
+  if (!first.world) return;
+  const auto stale = [&] {
+    return snapshot->world != m_economyWorld.load() ||
+           snapshot->revision != m_snapshotMailbox.LatestRevision();
+  };
+  // Only owned data is used here. Finish at the command boundary so WM_TIMER,
+  // frame rate and worker completion order never decide which plan takes effect.
+  std::string why;
+  const auto facts = BuildNativeTradeFacts(*snapshot, stale, &why);
+  if (!facts || !facts->capacity || stale()) {
+    if (!why.empty()) V3_WARN("economy plan unavailable: %s", why.c_str());
     return;
   }
-  if (!m_economyWriteWorker) {
-    m_economyWriteWorker = std::make_unique<LatestWorker<EconomyPlanInput, EconomyPlanOutput>>(
-        [](const EconomyPlanInput& in, const std::function<bool()>& cancelled) -> EconomyPlanOutput {
-          EconomyPlanOutput out;
-          out.generation = in.generation;
-          if (!in.snapshot || !in.snapshot->nativeTrade || cancelled()) return out;
-          std::string err;
-          const auto facts = BuildNativeTradeFacts(*in.snapshot, cancelled, &err);
-          if (!facts || !facts->capacity || cancelled()) return out;
-          uint64_t nativeWorld = 0;
-          uint16_t priceModId = 0xFFFF;
-          if (!in.snapshot->nativeTrade->stateCapacities.empty()) {
-            nativeWorld = in.snapshot->nativeTrade->stateCapacities.front().world;
-            priceModId = in.snapshot->nativeTrade->stateCapacities.front().priceImpactModId;
-          }
-          uint32_t transGoodId = UINT32_MAX;
-          for (const auto& g : in.snapshot->goods) {
-            if (g.key == "transportation") { transGoodId = g.id; break; }
-          }
-          if (!nativeWorld || priceModId == 0xFFFF) return out;
-          auto plan = std::make_shared<EconomyWritePlan>(BuildEconomyWritePlan(
-              in.snapshot->world, nativeWorld, in.snapshot->revision,
-              in.snapshot->nativeTrade->capacityParams, *facts->capacity,
-              priceModId, transGoodId, in.priceWrite, in.settleWrite));
-          plan->goodCount = static_cast<uint32_t>(in.snapshot->goods.size());
-          out.world = in.snapshot->world;
-          out.revision = in.snapshot->revision;
-          out.plan = std::move(plan);
-          for (const auto& [sid, st] : facts->capacity->states) {
-            out.dampedLa.emplace(sid, st.dampedLa);
-          }
-          return out;
-        });
+  uint32_t transGoodId = UINT32_MAX;
+  for (const auto& g : snapshot->goods) {
+    if (g.key == "transportation") { transGoodId = g.id; break; }
   }
-  m_economyWriteWorker->Submit(EconomyPlanInput{snapshot, priceWrite, settleWrite, generation});
-}
-
-void Overlay::PollEconomyWritePlan() {
-  if (m_logisticsSession) {
-    if (const auto frame = m_logisticsSession->Frame();
-        frame && frame->nativeFacts && frame->nativeFacts->capacity &&
-        frame->world == m_economyWorld.load() && frame->economyRevision > m_economyPlanRevision) {
-      LockGuard lock(m_previousLaMutex);
-      m_previousStateLaWorld = frame->world;
-      m_previousStateLa.clear();
-      for (const auto& [sid, st] : frame->nativeFacts->capacity->states) {
-        m_previousStateLa.emplace(sid, st.dampedLa);
-      }
-      m_economyPlanRevision = frame->economyRevision;
-    }
-  }
-  if (!m_economyWriteWorker) return;
-  auto ready = m_economyWriteWorker->Poll();
-  if (!ready || ready->generation <= m_economyWriteAppliedGen) return;
-  m_economyWriteAppliedGen = ready->generation;
-  if (!ready->value.plan) {
-    m_economyWrites.Clear();
-    return;
-  }
-  if (ready->value.world != m_economyWorld.load() ||
-      ready->value.revision != m_snapshotMailbox.LatestRevision() ||
-      !m_economyWrites.SetPlan(ready->value.plan, ready->value.generation)) return;
-  {
-    LockGuard lock(m_previousLaMutex);
-    m_previousStateLaWorld = ready->value.world;
-    m_previousStateLa = ready->value.dampedLa;
-    m_economyPlanRevision = std::max(m_economyPlanRevision, ready->value.revision);
-  }
-  uint32_t plannedStates = 0, limited = 0;
+  auto plan = std::make_shared<EconomyWritePlan>(BuildEconomyWritePlan(
+      snapshot->world, first.world, snapshot->revision, trade.capacityParams, *facts->capacity,
+      first.priceImpactModId, transGoodId, settings.economyBeta > 0, settings.economySettle));
+  plan->goodCount = static_cast<uint32_t>(snapshot->goods.size());
+  std::map<uint32_t,double> la;
+  for (const auto& [id, st] : facts->capacity->states) la.emplace(id, st.dampedLa);
+  if (stale() || !m_economyWrites.SetPlan(plan, generation)) return;
+  m_economyClock.Commit(std::move(la));
+  uint32_t plannedStates = 0, limited = 0, unknownPrice = 0;
+  // Compare ordered, applied plan fields across speeds, never pointer values or padding.
+  uint64_t digest = 14695981039346656037ull;
+  const auto mix = [&](uint64_t v) { digest = (digest ^ v) * 1099511628211ull; };
   double totalPlannedFixed = 0;
-  for (const auto& [sid, e] : ready->value.plan->states) {
+  for (const auto& [sid, e] : plan->states) {
+    mix(sid); mix(e.priceDeltaFixed); mix(e.floorImpactFixed); mix(e.priceImpactUnreliable);
+    mix(e.settledTransportFixed); mix(e.transitTransportFixed); mix(e.transportLimited);
+    if (e.priceImpactUnreliable) ++unknownPrice;
     if (e.settledTransportFixed > 0) { ++plannedStates; totalPlannedFixed += e.settledTransportFixed; }
     if (e.transportLimited) ++limited;
   }
-  V3_INFO("economy write plan active: world=%llu rev=%llu price=%d(beta=%.2f) settle=%d states=%zu planned_states=%u d_trans_planned=%.2f limited=%u",
-          (unsigned long long)ready->value.world, (unsigned long long)ready->value.revision,
-          int(ready->value.plan->priceWriteEnabled), ready->value.plan->beta,
-          int(ready->value.plan->settleWriteEnabled), ready->value.plan->states.size(),
-          plannedStates, double(totalPlannedFixed) / 100000.0, limited);
+  size_t verified = 0, detours = 0;
+  for (const auto& row : facts->domesticCarriage) {
+    if (!row.flow) continue;
+    ++verified;
+    if (row.detourFreight > 0) ++detours;
+  }
+  V3_INFO("economy write plan active: world=%llu rev=%llu price=%d(beta=%.2f) settle=%d states=%zu planned_states=%u d_trans_planned=%.2f limited=%u price_unknown=%u routes=%zu/%zu detours=%zu plan=%016llx",
+          (unsigned long long)plan->world, (unsigned long long)plan->revision,
+          int(plan->priceWriteEnabled), plan->beta,
+          int(plan->settleWriteEnabled), plan->states.size(),
+          plannedStates, double(totalPlannedFixed) / 100000.0, limited, unknownPrice,
+          verified, facts->domesticCarriage.size(), detours, (unsigned long long)digest);
 }
 
 void __fastcall Overlay::DestroyNativeWorldThunk(void* nativeWorld) {
   Overlay& o=Instance();
-  o.m_economyWrites.Clear();
-  PublishNativeLogisticsSort(nullptr);
   try {
     const auto world=o.m_snapshotMailbox.RetireWorld(reinterpret_cast<uint64_t>(nativeWorld),o.m_economyWorld);
     if(world) {
+      PublishNativeLogisticsSort(nullptr);
       o.m_nativeRecoveryStatusDirty.store(true);
       V3_INFO("native world retirement event: thread=%lu next world=%llu; source retired before original destruction",
               GetCurrentThreadId(),(unsigned long long)world);
     }
   } catch(...) {
     ++o.m_economyWorld;o.m_snapshotMailbox.Retire();
+    PublishNativeLogisticsSort(nullptr);
     V3_WARN("native world retirement handoff failed; old requests discarded");
   }
   reinterpret_cast<void(__fastcall*)(void*)>(o.m_origDestroyNativeWorld)(nativeWorld);
@@ -2909,8 +2873,8 @@ void __fastcall Overlay::AccessScopeEndThunk(void* scope) {
       reinterpret_cast<uint64_t>(Game::Instance().Base());
   if(caller==kRvaCommandScopeReturn && o.m_nativeCaptureHooked.load()) {
     try {o.CopyAtNativeScopeEnd(caller);}
-    catch(const std::exception& e){V3_WARN("completed command copy failed: %s",e.what());}
-    catch(...){V3_WARN("completed command copy failed");}
+    catch(const std::exception& e){o.m_economyClock.Retry();o.m_economyWrites.Clear();V3_WARN("completed command copy failed: %s",e.what());}
+    catch(...){o.m_economyClock.Retry();o.m_economyWrites.Clear();V3_WARN("completed command copy failed");}
   }
   reinterpret_cast<void(__fastcall*)(void*)>(o.m_origAccessScopeEnd)(scope);
 }
@@ -2945,12 +2909,18 @@ void Overlay::CopyAtNativeScopeEnd(uint64_t caller) {
     V3_INFO("native snapshot source bound before copy: world=%llu",(unsigned long long)request->world);
   }
   const auto start=GetTickCount64();std::string why;
-  const bool due=NativeCaptureDue(access->paused,m_lastNativeCommandPaused.load(),
+  uint64_t generation=0;
+  const auto config=m_economyWrites.Configuration(generation);
+  const bool active=m_economyHooksInstalled.load() && (config.economyBeta>0 || config.economySettle) &&
+      ValidateEconomySession(memory,base,access->world);
+  const bool due=active ? m_economyClock.Begin(world,request->revision,access->date) :
+      NativeCaptureDue(access->paused,m_lastNativeCommandPaused.load(),
                                   request->world,m_lastNativeAttemptWorld.load(),
                                   request->revision,m_lastNativeRequestRevision.load(),
                                   start,m_lastNativeAttemptAt.load(),m_lastNativeAttemptPublished.load());
   m_lastNativeCommandPaused.store(access->paused);
   if(!due)return;
+  if(!active)m_economyClock.Retry();
   // Count from completion even if decoding throws or publication is rejected.
   m_lastNativeAttemptAt.store(start);
   m_lastNativeAttemptPublished.store(false);
@@ -2963,12 +2933,8 @@ void Overlay::CopyAtNativeScopeEnd(uint64_t caller) {
   const uint64_t revision=++m_economyRevision;
   // Attach owned inputs before freezing the trade snapshot. Never clone its route tables on the UI thread.
   NativeCaptureRequest inputs=*request;
-  uint64_t generation=0;
-  inputs.capacityParams=m_economyWrites.Configuration(generation).CapacityParams();
-  {
-    LockGuard lock(m_previousLaMutex);
-    if(m_previousStateLaWorld==inputs.world)inputs.previousLa=m_previousStateLa;
-  }
+  inputs.capacityParams=config.CapacityParams();
+  if(active)inputs.previousLa=m_economyClock.Previous();
   auto copy=CopyNativeSnapshot(memory,base,tls,caller,std::move(inputs),revision,[&]{
     return m_snapshotMailbox.Current(request) && request->world==m_economyWorld.load();
   },&why,[](uint64_t worldMarket,uint32_t source,uint32_t destination,uint64_t country){
@@ -2984,7 +2950,11 @@ void Overlay::CopyAtNativeScopeEnd(uint64_t caller) {
   }
   if(m_snapshotMailbox.Publish(request,copy)) {
     m_lastNativeAttemptPublished.store(true);
-    const auto restored = m_economyWrites.RestorePrices(memory, base, m_economyWorld, access->world);
+    const auto restored = m_economyWrites.RestorePrices(memory, base, m_economyWorld, access->world,
+                                                           copy->snapshot->nativeTrade->stateCapacities);
+    if(active && NativeCaptureMatches(*copy,*access,world,m_snapshotMailbox.LatestRevision(),
+                                     ReadNativeStateObject(memory,base,copy->anchorId)))
+      RefreshEconomyWritePlan(copy->snapshot,config,generation);
     if (restored) V3_INFO("restored controlled price impacts: states=%zu", restored);
     V3_INFO("native snapshot copied: thread=%lu world=%llu revision=%llu date=%u states=%zu goods=%zu legacy_orders/rails=not_collected total=%llu ms",
         GetCurrentThreadId(),(unsigned long long)request->world,(unsigned long long)revision,
@@ -3022,7 +2992,7 @@ void Overlay::CollectRealEconomy() {
   if(!phase.available || !phase.ingame)return;
   const auto error=m_snapshotMailbox.TakeError();
   if(!error.empty()) {
-    m_economyWrites.Clear();
+    // A failed publication already invalidated its revision. A later plan may be live.
     m_goodsMetadataUnavailable.store(true);
     if(m_logisticsSession)m_nativeMarketOwner.Close(*m_logisticsSession);
     if(m_logisticsSession)m_nativeStateOwner.Close(*m_logisticsSession);
@@ -3035,15 +3005,12 @@ void Overlay::CollectRealEconomy() {
   const auto snapshot=capture->snapshot;
   const auto anchor=ReadNativeStateObject(memory,reinterpret_cast<uint64_t>(base),capture->anchorId);
   if(!identity || !NativeCaptureMatches(*capture,*identity,m_economyWorld.load(),m_snapshotMailbox.LatestRevision(),anchor)){
-    m_economyWrites.Clear();
     V3_INFO("native snapshot handoff rejected: retired source identity");RequestNativeSnapshot();return;
   }
   uint64_t generation = 0;
   const auto config = m_economyWrites.Configuration(generation);
-  if (!snapshot->nativeTrade || snapshot->nativeTrade->capacityParams != config.CapacityParams()) {
-    RequestNativeSnapshot(true);
-    return;
-  }
+  // The settings owner already requested a replacement. A late UI handoff must not retire it.
+  if (!snapshot->nativeTrade || snapshot->nativeTrade->capacityParams != config.CapacityParams()) return;
   const auto& catalog=capture->catalog;
   const int states=int(capture->states.size());
   std::map<uint32_t,int> marketCounts;
@@ -3206,7 +3173,6 @@ void Overlay::CollectRealEconomy() {
     }
   }
   PublishRealEconomy(snapshot,capture->laneAccessEpoch,capture->laneAccessGeneration);
-  RefreshEconomyWritePlan(snapshot, config, generation);
 }
 
 void Overlay::CheckWorldLifecycle(bool force) {
@@ -3222,7 +3188,8 @@ void Overlay::CheckWorldLifecycle(bool force) {
   };
   const auto state=ReadNativeStateObject(read,reinterpret_cast<uint64_t>(base),m_economyAnchorId);
   if(state && reinterpret_cast<void*>(state)==m_economyAnchor)return;
-  InvalidateEconomy("world changed");
+  // Losing one UI anchor does not establish a world change. The command owner binds the source.
+  ApplyEconomyWorld(m_economyWorld.load(),"state anchor retired");
 }
 
 void Overlay::InvalidateEconomy(const char* why) {
@@ -3232,14 +3199,8 @@ void Overlay::InvalidateEconomy(const char* why) {
 }
 
 void Overlay::ApplyEconomyWorld(uint64_t world,const char* why) {
-  m_economyWrites.Clear();
-  {
-    LockGuard lock(m_previousLaMutex);
-    if (m_previousStateLaWorld != world) {
-      m_previousStateLa.clear();
-      m_previousStateLaWorld = world;
-    }
-  }
+  // A command may already have committed a plan for this world. The registry
+  // rejects old worlds without a delayed UI reset clearing the new plan.
   // The pool is no longer ready for this world. Its render-side recovery must
   // verify retained registration/resources; never destruct or reconstruct it.
   m_uiEconomyWorld=world;
@@ -3683,6 +3644,7 @@ void Overlay::DrawDiagnostics() {
       }
       if (econChanged) {
         m_economyWrites.Configure(m_settings);
+        if (m_settings.economyBeta > 0 || m_settings.economySettle) EnsureEconomyWriteHooks();
         RequestNativeSnapshot(true);
         SaveSettings();
       }
@@ -3860,7 +3822,6 @@ LRESULT CALLBACK Overlay::WndProcThunk(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
     return 0;
   }
   if (msg == WM_TIMER && wp == 0x4953) {
-    o.PollEconomyWritePlan();
     o.PollNativeMarketPanel();
     return 0;
   }

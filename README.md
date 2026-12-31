@@ -195,7 +195,7 @@ economy_settle=1
 | `economy_k1` | `20` | `>= 0` | 非铁路净基础设施转免费基础运力的系数（`0` 关闭免费基础池） |
 | `economy_c_trans` | `0.05` | `0.01`–`100` | 每单位铁路货流消耗的运力（`k2 = 1 / economy_c_trans`） |
 | `economy_impact_min` | `0.15` | `0`–`1` | 价格影响下限因子（实际下限为 `beta × economy_impact_min`） |
-| `economy_max_la_step` | `0.10` | `0.01`–`1` | 每次快照允许的最大物流接入度（LA）阻尼步长 |
+| `economy_max_la_step` | `0.10` | `0.01`–`1` | 物流接入度（LA）的最大变化。v0.1.1 按快照限幅，R309 主干单机写入按游戏周限幅 |
 
 - **切换只读或恢复默认**：游戏内按 `Insert` → `Diagnostics` → `Logistics Economy`，点击 `Read-only (off)` 可一键关闭两项经济写入并保存，点击 `Reset economy to defaults` 恢复默认开启配置；也可退出游戏后手动编辑 `freight.ini`。详见[如何切换只读与恢复默认](docs/TROUBLESHOOTING.md#如何恢复只读)与[经济设计](docs/ECONOMY_DESIGN.md)。
 - **写入保护**：双关时不挂载经济写钩子；开启后，若处于多人联机或无法确认单机状态一律拒写，且方案 3B 额外买单价值严格限制在州建筑销售总值的 `2%` 以下。界面筛选、悬停与隐藏线路不会切换经济开关。

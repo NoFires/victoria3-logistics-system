@@ -1,4 +1,5 @@
 #include "native_trade_view.h"
+#include "freight_quote.h"
 #include "freight_engine.h"
 #include "logistics_session.h"
 #include "native_state_owner.h"
@@ -75,13 +76,71 @@ int main(){
           facts->capacity->states.at(300).transitCarried==20 &&
           facts->capacity->states.at(200).fulfilledIn==100 && facts->capacity->states.at(100).rawLa==1,
           "the old road carries the remaining 80 without double-counting the rail shipment");
+    Check(facts->domesticCarriage.size()==1,"one carriage record per allocated shipment");
+    const auto& carried=facts->domesticCarriage.front();
+    Check(carried.flow==0 && carried.primaryFreight==20 && carried.detourFreight==80 &&
+          carried.detour.size()==1 && carried.detour.front().forward &&
+          facts->domestic->edgeStates.at(carried.detour.front().id)==std::array<uint32_t,2>{100,200},
+          "the primary freight follows the two rail legs and only the extra freight uses the road");
+    FreightFilter filter;filter.market=7;
+    auto view=BuildNativeTradeView(input,*facts,filter);
+    Check(view && view->domesticMarketQuantity==10000000 && view->segments.size()==2,
+          "the order map retains the original allocation without adding a second shipment");
     const auto& settled=facts->capacity->states.at(100);
     Check(settled.plannedTransportFixed==4000000 && std::abs(settled.effectivePriceWeight-0.6)<1e-9,
           "transport and price use final throughput and only one LA step");
+    // R308: one freight unit per order here. The prices are fixture inputs,
+    // never monetary interpretations of the router's relative edge costs.
+    dom->orders[1].consumption=150000;
+    dom->orders.push_back({100,UINT32_MAX,7,2,100000,0});
+    dom->orders.push_back({400,UINT32_MAX,7,1,100000,0}); // disconnected
+    const auto quote=[&]{
+      auto f=BuildNativeTradeFacts(input);
+      Check(f && f->domestic && f->domesticCarriage.size()==1 && f->domesticCarriage[0].flow,
+            "require one verified domestic shipment");
+      const auto& shipment=f->domestic->allocation.shipments.front();
+      int64_t demand=0,supply=0;
+      for(const auto& b:f->domestic->allocation.balances){
+        if(b.good!=shipment.good || b.market!=shipment.market ||
+           (b.state!=shipment.source && b.state!=shipment.destination && b.state!=300))continue;
+        demand+=b.targetImport;supply+=b.availableExport;
+      }
+      const auto share=NextFreightBuyerShareFixed(demand,supply);
+      Check(share==60000,"the offer uses pre-match supply and demand, not delivered volumes");
+      const auto& r=f->domesticCarriage.front();
+      Check((r.primaryFreight+r.detourFreight)*kQuantityScale==shipment.quantity,
+            "the whole fixture lot was delivered at one freight unit per order");
+      const auto fee=std::llround((r.primaryFreight*2+r.detourFreight*5)*100000);
+      return QuoteFreight({shipment.quantity,2750000,fee,320000000,0,*share});
+    };
+    const auto oldBase=source.basePriceImpactFixed;
+    for(int mapi=0;mapi<=100000;mapi+=5000){
+      source.basePriceImpactFixed=mapi;
+      const auto bill=quote();
+      Check(bill && bill->buyerPaidFixed==301400000 && bill->sellerReceivedFixed==257400000,
+            "MAPI does not enter the domestic quote or charge a second time");
+    }
+    source.basePriceImpactFixed=oldBase;
+    trade->stateCapacities[2].grossInfrastructureFixed=300000;
+    const auto expanded=quote();
+    Check(expanded && expanded->buyerPaidFixed==294200000 && expanded->sellerReceivedFixed==262200000,
+          "an actual capacity change affects both sides of the quote");
+    trade->stateCapacities[2].grossInfrastructureFixed=100000;
+    dom->orders.resize(2);
+    dom->orders[1].consumption=100000;
+    trade->stateCapacities[1].seaAccessFactorFixed=trade->stateCapacities[3].seaAccessFactorFixed=100000;
+    dom->orders.push_back({400,UINT32_MAX,7,2,10000,0});dom->orders.push_back({200,UINT32_MAX,7,2,0,10000});
+    facts=BuildNativeTradeFacts(input);
+    Check(facts && facts->capacity && facts->capacity->flows.size()==2 && facts->domesticCarriage.size()==1 &&
+          facts->domesticCarriage[0].flow==1 && facts->domesticCarriage[0].detourFreight==80 &&
+          facts->capacity->flows[1].good==1,"estimated sea freight does not take the domestic route's identity");
+    dom->orders.resize(2);
+    trade->stateCapacities[1].seaAccessFactorFixed=trade->stateCapacities[3].seaAccessFactorFixed=0;
     dom->land.erase(dom->land.begin());
     link(100,400,false);link(401,200,false);
     facts=BuildNativeTradeFacts(input);
-    Check(facts && facts->capacity && facts->capacity->states.at(200).fulfilledIn==20,
+    Check(facts && facts->capacity && facts->capacity->states.at(200).fulfilledIn==20 &&
+          facts->domesticCarriage[0].primaryFreight==20 && facts->domesticCarriage[0].detour.empty(),
           "two physically separate hubs in one state cannot provide a detour");
     dom->portAccess={{1,500,{400,401},{{{500000,800000},{600000,800000}}},100000}};
     facts=BuildNativeTradeFacts(input);
@@ -93,6 +152,10 @@ int main(){
     Check(facts && facts->capacity && facts->capacity->states.at(100).fulfilledIn==40 &&
           facts->capacity->states.at(400).seaCarried==20 && facts->capacity->states.at(400).transitCarried==20,
           "a reverse detour respects the transfer's sea gate and counts each state once");
+    const auto& reverse=facts->domesticCarriage[0].detour;
+    Check(reverse.size()==3 && !reverse[0].forward && !reverse[1].forward && !reverse[2].forward &&
+          facts->domestic->edgeStates.at(reverse[0].id)[1]==200 && facts->domestic->seaEdges.at(reverse[1].id) &&
+          facts->domestic->edgeStates.at(reverse[2].id)[0]==100,"detour edges are ordered in travel direction");
     dom->portAccess.clear();
     for(auto& o:dom->orders)std::swap(o.production,o.consumption);
     dom->land.pop_back();link(400,200,false);
@@ -105,6 +168,29 @@ int main(){
           "a second transit bottleneck limits the rerouted quantity");
     for(const auto& f:facts->capacity->flows)
       Check(f.allocated==40 && f.lostTransitCapacity==60,"both goods share the remaining corridor");
+    for(size_t i=0;i<facts->domesticCarriage.size();++i){
+      const auto& row=facts->domesticCarriage[i];
+      Check(row.flow && facts->capacity->flows.at(*row.flow).good==facts->domestic->allocation.shipments[i].good &&
+            row.primaryFreight==10 && row.detourFreight==30,"the unmet part never appears on a carried path");
+    }
+    source.grossInfrastructureFixed=source.availableTransportSupplyFixed=0;
+    facts=BuildNativeTradeFacts(input);
+    Check(facts && facts->domesticCarriage[0].flow && facts->domesticCarriage[0].primaryFreight==0 &&
+          facts->domesticCarriage[0].detour.empty(),"a blocked route records known zero carriage");
+    source.grossInfrastructureFixed=1000000;
+    trade->stateCapacities[2].capacityUnreliable=true;
+    facts=BuildNativeTradeFacts(input);
+    Check(facts && facts->capacity && facts->capacity->states.at(400).transitCarried==60 &&
+          !facts->domesticCarriage[0].flow && facts->domesticCarriage[0].detour.empty(),
+          "an unreliable gate preserves the estimate but cannot attest the shipment");
+    trade->stateCapacities.resize(2);
+    facts=BuildNativeTradeFacts(input);
+    Check(facts && facts->capacity && !facts->domesticCarriage[0].flow,
+          "endpoint capacity alone cannot establish carriage through an unknown transit state");
+    trade->stateCapacities.clear();
+    facts=BuildNativeTradeFacts(input);
+    Check(facts && facts->domesticCarriage.size()==2 && !facts->domesticCarriage[0].flow,
+          "without capacity data actual carriage remains unknown");
   }
   {
     auto input=Snapshot();
@@ -154,7 +240,8 @@ int main(){
     auto trade=std::make_shared<NativeWorldTradeSnapshot>(*input.nativeTrade);input.nativeTrade=trade;
     for(const auto& state:trade->states)trade->stateCapacities.push_back({.state=state.id,.world=input.world});
     auto facts=BuildNativeTradeFacts(input);
-    Check(facts && facts->capacity && !facts->capacity->flows.empty(),"snapshot produces a capacity report with flows");
+    Check(facts && facts->capacity && !facts->capacity->flows.empty() && facts->domesticCarriage.empty(),
+          "native international flows are not domestic carriage");
     FreightFilter filter;filter.market=7;
     auto market=BuildNativeTradeView(input,*facts,filter);
     filter.kind=FreightViewKind::State;filter.state=100;

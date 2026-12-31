@@ -255,6 +255,7 @@ int main() {
   auto decode = [&] {
     return DecodeNativeStateCapacities(read, module, world, {{fullHandle}}, goods, [] { return true; });
   };
+  // The railway remains usable even when the direct price modifier list is absent.
   const auto capacities = decode();
   CHECK(capacities && capacities->size() == 1);
   const auto& capacity = capacities->front();
@@ -262,7 +263,64 @@ int main() {
   CHECK(capacity.localTransPriceFixed == 3000000 && capacity.stateOutputValueFixed == 4000000000LL);
   CHECK(capacity.availableTransportSupplyFixed == 1700000);
   CHECK(capacity.railInfrastructureFixed == 2000000 && !ToStateCapacityInput(capacity).grossInfraFallback);
+  CHECK(capacity.priceImpactUnreliable);
 
+  // An unreadable MAPI aggregate must not erase 92 free + 34 rail freight or suppress railway orders.
+  constexpr uint64_t direct = 0x250000, baseMod = 0x260000;
+  put(node + 0x50, direct);
+  put(node + 0x58, uint32_t(1));
+  put(node + 0x5C, uint32_t(1));
+  put(direct, int64_t(100000));
+  put(direct + 0x20, baseMod);
+  auto checkPriceFailure = [&] {
+    const auto copied = decode();
+    CHECK(copied && !copied->front().capacityUnreliable);
+    const auto input = ToStateCapacityInput(copied->front());
+    const auto report = EvaluateLogisticsCapacity(params, {states[0], input},
+        {{4, 1, 0, 118}, {fullHandle, 1, 118, 0}}, {{1, 4, fullHandle, 118, {{4}, {fullHandle}}}});
+    CHECK(report && report->states.at(fullHandle).totalCapacity == 126);
+    const auto plan = BuildEconomyWritePlan(1, world, 3, params, *report, copied->front().priceImpactModId, 1, true, true);
+    CHECK(plan.states.at(fullHandle).settledTransportFixed == 1300000);
+    CHECK(plan.states.at(fullHandle).priceImpactUnreliable);
+    const auto prices = BuildEconomyWritePlan(1, world, 3, params, *report, copied->front().priceImpactModId, 1, true, false);
+    CHECK(!prices.states.contains(fullHandle));
+    CHECK(prices.states.contains(4) == (copied->front().priceImpactModId != 0xFFFF));
+  };
+  checkPriceFailure();
+  put(baseMod, std::array<uint8_t, 0x20>{});
+  // A live 1.15.3 state has a valid aggregate but no MAPI key on the first direct item.
+  put(node + 0x18, node + 0x400);
+  put(node + 0x400, std::array<uint8_t, 24>{});
+  put(node + 0x404, uint8_t(1));
+  put(node + 0x408, uint16_t(153));
+  put(node + 0x410, int64_t(90000));
+  const auto indirect = decode();
+  CHECK(indirect && !indirect->front().priceImpactUnreliable);
+  CHECK(indirect->front().basePriceImpactFixed + indirect->front().scriptPriceModifiersFixed == 90000);
+  put(baseMod + 8, baseMod + 0x100);
+  put(baseMod + 0x100, std::array<uint8_t, 24>{});
+  put(baseMod + 0x104, uint8_t(1));
+  put(baseMod + 0x108, uint16_t(153));
+  // A live 1.15.3 state can start with a -10% additive modifier.
+  for (int64_t first : {-10000, 0, 5000, 80000, 100001}) {
+    put(baseMod + 0x110, first);
+    const auto valid = decode();
+    CHECK(valid && !valid->front().priceImpactUnreliable);
+    CHECK(valid->front().basePriceImpactFixed == 75000 && valid->front().scriptPriceModifiersFixed == 15000);
+  }
+  for (uint64_t at : {module + ProfileValue(0x0540B430, 0x0543A3C4), stateObj + 0x58, stateObj + 0x60}) {
+    auto missing = mem.extract(at);
+    checkPriceFailure();
+    mem.insert(std::move(missing));
+  }
+
+  put(node + 0x410, int64_t(0));
+  const auto explicitZero = decode();
+  CHECK(explicitZero && !explicitZero->front().priceImpactUnreliable);
+  CHECK(explicitZero->front().scriptPriceModifiersFixed == -75000 && ReadLivePriceImpact(read, stateObj, 153) == 0);
+  put(node + 0x18, uint64_t(0));
+  CHECK(!ReadLivePriceImpact(read, stateObj, 153));
+  checkPriceFailure(); // Without the aggregate, even a valid direct item is insufficient.
   // Other buildings still sell transportation when the railway sells none.
   counter(railSales - stateObj, 0, 0);
   const auto zero = decode();
@@ -390,9 +448,13 @@ int main() {
   CHECK(reg.SetPlan(std::make_shared<EconomyWritePlan>(plan1), gen));
   const auto held = currentPlan();
   CHECK(held && mailbox.Take() && currentPlan() == held);
+  int orders = 0;
+  auto add = [&] { ++orders; };
+  CHECK(reg.CommitTransport(held, epoch, mailbox, add) && orders == 1);
   // Another copy arrived while a hook still owns the old plan. No UI poll yet.
   publish(plan1.revision + 1);
   CHECK(!currentPlan());
+  CHECK(!reg.CommitTransport(held, epoch, mailbox, add) && orders == 1);
   auto next = std::make_shared<EconomyWritePlan>(plan1);
   ++next->revision;
   CHECK(reg.SetPlan(next, gen) && currentPlan() == next && currentPlan() != held);
@@ -402,6 +464,10 @@ int main() {
   retry->revision += 2;
   publish(retry->revision);
   CHECK(reg.SetPlan(retry, gen) && currentPlan() == retry);
+  reg.Configure(cfg);
+  CHECK(!reg.CommitTransport(retry, epoch, mailbox, add) && orders == 1);
+  reg.Configuration(gen);
+  CHECK(reg.SetPlan(retry, gen));
   auto refresh = std::make_shared<NativeCaptureRequest>(*request);
   refresh->revision = retry->revision + 1;
   mailbox.Ensure(refresh, true);

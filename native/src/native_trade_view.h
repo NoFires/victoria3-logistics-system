@@ -11,6 +11,11 @@ struct NativeTradeShape {
   std::optional<NativeTradeGeometry> geometry;
   std::string unavailable;
 };
+struct NativeDomesticCarriage {
+  std::optional<size_t> flow; // capacity->flows index, absent if carriage is unknown
+  double primaryFreight=0,detourFreight=0; // capacity units, together equal the flow's allocated amount
+  std::vector<TravelEdge> detour; // source to destination; primary path stays in Shipment::route
+};
 struct NativeTradeFacts {
   uint64_t world=0,revision=0;
   std::shared_ptr<const NativeWorldTradeSnapshot> source;
@@ -20,6 +25,7 @@ struct NativeTradeFacts {
   std::optional<NativeDomesticModel> domestic;
   std::optional<std::map<uint32_t,double>> builtRailMapLengths; // unique strips, both endpoints in market
   std::shared_ptr<const LogisticsCapacityReport> capacity;
+  std::vector<NativeDomesticCarriage> domesticCarriage; // same indices as domestic->allocation.shipments
 };
 struct NativeGoodQuantity {uint32_t good=0;int64_t quantity=0;};
 struct NativeSegmentQuantity {

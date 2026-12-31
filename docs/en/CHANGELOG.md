@@ -4,6 +4,12 @@
 
 Records player-facing and developer-facing changes by milestone. `R` numbers denote project rounds. See [Engine notes](ENGINE_RE_NOTES.md) for supported game versions and [Measured results](RESULTS.md) for current limitations. Licensed under [MIT + No Capture License (MITNC-1.1)](../../LICENSE).
 
+## Unreleased · R309 · 2026-12-31
+
+- Single-player plans now follow game weeks. Pausing, retrying a capture or refreshing the UI cannot compound Logistics Access changes within the week. World capture and planning still block simulation.
+- Read the aggregate state price modifier independently of physical capacity. Missing price data no longer discards verified rail capacity or orders.
+- Record domestic allocations on primary routes and detours separately. Supply-sensitive freight quotes remain offline tests. The game still uses v1 prices and transport orders.
+
 ## Unreleased · R305 · 2026-12-31
 
 - Fixed access penalties from rounding, allocation jumps under redundant constraints, railway capacity accounting and sea shares for disconnected states. Domestic transit shortfalls get one additional routing pass.

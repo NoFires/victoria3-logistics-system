@@ -194,7 +194,7 @@ All six logistics economy keys parsed by [native_economy_write.h](native/src/nat
 | `economy_k1` | `20` | `>= 0` | Non-rail net infrastructure → base capacity multiplier (`0` disables free base pool) |
 | `economy_c_trans` | `0.05` | `0.01`–`100` | `transportation` consumed per unit of rail freight (`k2 = 1 / economy_c_trans`) |
 | `economy_impact_min` | `0.15` | `0`–`1` | Price-impact floor factor (`floor = beta × economy_impact_min`) |
-| `economy_max_la_step` | `0.10` | `0.01`–`1` | Maximum Logistics Access (`LA`) damping change per snapshot |
+| `economy_max_la_step` | `0.10` | `0.01`–`1` | Maximum Logistics Access (`LA`) change per snapshot in v0.1.1 and per game week for single-player writes on R309 main |
 
 - **Switch to read-only or reset**: Press `Insert` → `Diagnostics` → `Logistics Economy`, click `Read-only (off)` to disable both economy switches and save, or click `Reset economy to defaults` to restore default-on settings; you can also edit `freight.ini` while the game is closed. See [docs/en/TROUBLESHOOTING.md](docs/en/TROUBLESHOOTING.md#restoring-read-only-defaults) and [docs/en/ECONOMY_DESIGN.md](docs/en/ECONOMY_DESIGN.md).
 - **Write guards**: When both switches are `0`, economy write hooks are never installed. When enabled, writes are refused in multiplayer or whenever single-player state cannot be verified, and Scheme 3B extra buy orders are strictly capped below `2%` of state building sales. UI filters, hovering, and hiding routes never toggle economy flags.

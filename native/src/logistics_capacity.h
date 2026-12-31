@@ -38,6 +38,7 @@ struct StateCapacityInput {
   std::optional<double> previousLa;
   int64_t stateOutputValueFixed = 0;
   int64_t localTransPriceFixed = 0;
+  bool priceImpactUnreliable = false;
 };
 
 // For positive fixed-point integers, 50 * quantity * price < sales * 1e5.
@@ -111,6 +112,7 @@ struct StateCapacityOutcome {
   double finalPriceImpact = 0.75;
   double effectivePriceWeight = 0.75;
   UnmetBreakdown unmet;
+  bool priceImpactUnreliable = false;
   double TargetTotal() const { return targetIn + targetOut; }
   double FulfilledTotal() const { return fulfilledIn + fulfilledOut; }
 };
@@ -413,6 +415,7 @@ inline std::optional<LogisticsCapacityReport> EvaluateLogisticsCapacity(
     StateCapacityOutcome row;
     row.state = s.state;
     row.grossInfraFallback = s.grossInfraFallback;
+    row.priceImpactUnreliable = s.priceImpactUnreliable;
     const double deductions = s.grossInfraFallback ? 0.0 : (s.railInfrastructure + s.infrastructureUsage);
     row.nonRailNetInfrastructure = std::max(0.0, *s.grossInfrastructure - deductions);
     row.baseCapacity = row.nonRailNetInfrastructure * params.k1;

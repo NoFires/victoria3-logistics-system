@@ -135,7 +135,14 @@ int main() {
   priced->states[id].priceDeltaFixed = -43901;
   EconomySettings disabled;
   disabled.economyBeta = 0;
-  auto restore = [&] {return registry.RestorePrices(read, module, world, nativeWorld);};
+  std::vector<NativeStateCapacitySnapshot> capacities{{.state=id, .world=nativeWorld, .priceImpactModId=153}};
+  auto restore = [&] {return registry.RestorePrices(read, module, world, nativeWorld, capacities);};
+  auto unpriced = std::make_shared<EconomyWritePlan>(*priced);
+  unpriced->states[id].priceImpactUnreliable = true;
+  registry.Configuration(changed);
+  assert(registry.SetPlan(unpriced, changed));
+  cache = 95000;
+  assert(!registry.CommitPrice(unpriced, world, mailbox, id, 95000, cache) && cache == 95000);
   auto writeThenDisable = [&] {
     registry.Configure(EconomySettings{});
     registry.Configuration(changed);
@@ -147,6 +154,15 @@ int main() {
     assert(!registry.CommitPrice(priced, world, mailbox, id, 95000, cache));
   };
   writeThenDisable();
+  capacities.front().priceImpactModId = 0xFFFF;
+  assert(restore() == 0 && cache == 51099);
+  capacities.front().priceImpactModId = 153;
+  capacities.front().priceImpactUnreliable = true;
+  assert(restore() == 0 && cache == 51099);
+  capacities.front().priceImpactUnreliable = false;
+  put(bucket + 4, uint8_t(0));
+  assert(restore() == 0 && cache == 51099);
+  put(bucket + 4, uint8_t(1));
   put(machine + 0x148, uint8_t(1));
   assert(restore() == 0 && cache == 51099);
   put(machine + 0x148, uint8_t(0));

@@ -33,6 +33,7 @@ struct NativeStateCapacitySnapshot {
   int64_t vanillaMarketAccessFixed = 100000;
   int64_t stateOutputValueFixed = 0;
   int64_t localTransPriceFixed = 0;
+  bool priceImpactUnreliable = false;
   bool operator==(const NativeStateCapacitySnapshot&) const = default;
 };
 
@@ -41,7 +42,8 @@ namespace detail {
 // Exact Robin-Hood lookup matching CModifier::GetValue (1.15.1 RVA 0x0084C930).
 template <class ReadFn>
 inline bool LookupNativeModifier(const ReadFn& read, uint64_t cmodifierAddr, uint16_t modId,
-                                 int64_t* outValue) {
+                                 int64_t* outValue, bool* found = nullptr) {
+  if (found) *found = false;
   if (!cmodifierAddr || modId == 0xFFFF || !outValue) return false;
   std::array<uint8_t, 0x20> hdr{};
   if (!read(cmodifierAddr, hdr.data(), hdr.size())) return false;
@@ -65,6 +67,7 @@ inline bool LookupNativeModifier(const ReadFn& read, uint64_t cmodifierAddr, uin
     std::memcpy(&key, entry.data() + 8, 2);
     if (key == modId) {
       std::memcpy(outValue, entry.data() + 0x10, 8);
+      if (found) *found = true;
       return true;
     }
   }
@@ -146,6 +149,7 @@ inline StateCapacityInput ToStateCapacityInput(const NativeStateCapacitySnapshot
   StateCapacityInput in;
   in.state = raw.state;
   in.grossInfraFallback = raw.capacityUnreliable;
+  in.priceImpactUnreliable = raw.priceImpactUnreliable;
   in.grossInfrastructure = raw.capacityUnreliable ? 0.0 : double(raw.grossInfrastructureFixed) / 100000.0;
   in.railInfrastructure = std::max(0.0, double(raw.railInfrastructureFixed) / 100000.0);
   in.infrastructureUsage = std::max(0.0, double(raw.infrastructureUsageFixed) / 100000.0);
@@ -183,10 +187,10 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
   };
 
   uint16_t modPriceImpact = 0xFFFF, modInfraAdd = 0xFFFF, modInfraMult = 0xFFFF;
-  if (!field(module, ProfileValue(0x0540B430, 0x0543A3C4), modPriceImpact) ||
-      !field(module, ProfileValue(0x0540B38C, 0x0543A388), modInfraAdd) ||
+  if (!field(module, ProfileValue(0x0540B430, 0x0543A3C4), modPriceImpact)) modPriceImpact = 0xFFFF;
+  if (!field(module, ProfileValue(0x0540B38C, 0x0543A388), modInfraAdd) ||
       !field(module, ProfileValue(0x0540B3C4, 0x0543A404), modInfraMult) ||
-      modPriceImpact == 0xFFFF || modInfraAdd == 0xFFFF || modInfraMult == 0xFFFF) {
+      modInfraAdd == 0xFFFF || modInfraMult == 0xFFFF) {
     return fail("unreadable modifier type handles");
   }
 
@@ -285,46 +289,35 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
     row.state = s.id;
     row.world = world;
     row.priceImpactModId = modPriceImpact;
-    int64_t cachedPriceImpactFixed = 75000;
-    if (!field(obj, 0x58, row.vanillaMarketAccessFixed) ||
-        !field(obj, 0x60, cachedPriceImpactFixed) ||
-        !field(obj, 0x68, row.seaAccessFactorFixed) ||
+    if (!field(obj, 0x68, row.seaAccessFactorFixed) ||
         !field(obj, ProfileValue(0x1DC0, 0x1D98), row.grossInfrastructureFixed) ||
         !field(obj, ProfileValue(0x1DF0, 0x1DC8), row.infrastructureUsageFixed)) {
       return fail("unreadable CState capacity scalars");
     }
 
     uint64_t modNode = 0;
-    int64_t rawPriceImpactFixed = 75000, rawInfraMultFixed = 0;
-    if (!field(obj, kStateOffModifierNode, modNode) || !modNode ||
-        !detail::LookupNativeModifier(read, modNode + 0x10, modPriceImpact, &rawPriceImpactFixed) ||
+    int64_t rawInfraMultFixed = 0;
+    if (!field(obj, kStateOffModifierNode, modNode) || !modNode || modNode > UINT64_MAX - 0x10 ||
         !detail::LookupNativeModifier(read, modNode + 0x10, modInfraMult, &rawInfraMultFixed)) {
       row.capacityUnreliable = true;
+      row.priceImpactUnreliable = true;
       out.push_back(row);
       continue;
     }
 
-    // Read runtime base_values price_impact from direct static modifier list [modNode + 0x50].
-    uint64_t directData = 0;
-    uint32_t directCap = 0, directCnt = 0;
-    if (field(modNode, 0x50, directData) && field(modNode, 0x58, directCap) &&
-        field(modNode, 0x5C, directCnt) && directData && directCnt > 0 &&
-        directCnt <= directCap && directCnt <= 256) {
-      int64_t scale0 = 0;
-      uint64_t mod0 = 0;
-      if (field(directData, 0x00, scale0) && field(directData, 0x20, mod0) && mod0 && scale0 > 0) {
-        int64_t val0 = 0;
-        if (!detail::LookupNativeModifier(read, mod0, modPriceImpact, &val0)) {
-          row.capacityUnreliable = true;
-        } else if (val0 > 0) {
-          const auto base = __int128(val0) * scale0 / 100000;
-          if (base > 100000) row.capacityUnreliable = true;
-          else row.basePriceImpactFixed = int64_t(base);
-        }
-      }
-    }
-    if (rawPriceImpactFixed < INT64_MIN + row.basePriceImpactFixed) row.capacityUnreliable = true;
-    else row.scriptPriceModifiersFixed = rawPriceImpactFixed - row.basePriceImpactFixed;
+    // Validate the legacy price signal independently of physical rail capacity.
+    auto readPriceImpact = [&]() {
+      int64_t cached = 0, raw = 0;
+      bool hasRaw = false;
+      if (modPriceImpact == 0xFFFF || !field(obj, 0x58, row.vanillaMarketAccessFixed) ||
+          !field(obj, 0x60, cached) || cached < 0 || cached > 100000 ||
+          !detail::LookupNativeModifier(read, modNode + 0x10, modPriceImpact, &raw, &hasRaw) || !hasRaw ||
+          raw < INT64_MIN + row.basePriceImpactFixed) return false;
+      // The first direct item may be additive. Keep the v1 LA reference separate from the live sum.
+      row.scriptPriceModifiersFixed = raw - row.basePriceImpactFixed;
+      return true;
+    };
+    row.priceImpactUnreliable = !readPriceImpact();
 
     const bool haveBldgSell = detail::ReadGoodsCounterValues(read, obj + 0x1D0, goodCount, bldgSell);
     const bool haveTotalSell = detail::ReadGoodsCounterValues(read, obj + 0xD0, goodCount, totalSell);
@@ -413,7 +406,7 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
       }
       return true;
     };
-    row.capacityUnreliable = row.capacityUnreliable || !readRailCapacity();
+    row.capacityUnreliable = !readRailCapacity();
     out.push_back(row);
   }
 

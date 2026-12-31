@@ -8,11 +8,11 @@
 |---|---|---|
 | 加载与资源 | [proxy.cpp](../native/src/proxy.cpp) → [dllmain.cpp](../native/src/dllmain.cpp) → [embedded_assets.cpp](../native/src/embedded_assets.cpp) | 引导转发系统导出，主体在加载器锁外初始化。资源、设置和日志集中在 `binaries/freight/`。 |
 | 原版面板 | [native_gui.cpp](../native/src/native_gui.cpp) · [模板与本地化](../tools/native_gui.py) · [原版排序](../native/src/native_logistics_sort.cpp) | 在 VFS 冻结前挂载本机派生资源。复用原版控件、商品详情、右键及窗口生命周期。 |
-| 采集 | [native_snapshot.h](../native/src/native_snapshot.h) · [native_world_trade.h](../native/src/native_world_trade.h) · [州容量](../native/src/native_state_capacity.h) | 在验证窗口内复制世界、州、市场、商品和路网，前后复核身份。离开窗口丢弃引擎对象指针。同一世界和请求采集失败后等 1 秒再试，换档、新请求和刚暂停可立即尝试。 |
+| 采集 | [native_snapshot.h](../native/src/native_snapshot.h) · [native_world_trade.h](../native/src/native_world_trade.h) · [州容量](../native/src/native_state_capacity.h) | 在验证窗口内复制世界、州、市场、商品和路网，前后复核身份。只读查看按 30 秒刷新，失败等 1 秒重试，换档、新请求和刚暂停可立即采集。经济写入按游戏时间调度。 |
 | 计算 | [freight_worker.cpp](../native/src/freight_worker.cpp) · [native_trade_view.cpp](../native/src/native_trade_view.cpp) | `BuildNativeTradeFacts` 汇集原版记录、国内分配及容量输入。后台只读自有快照，过期结果丢弃。一个快照的市场与州视图共享同一份只读运力报告。 |
 | 呈现 | [logistics_ui.cpp](../native/src/logistics_ui.cpp) · [logistics_session.cpp](../native/src/logistics_session.cpp) | `BuildNativeTradeView` 派生筛选结果，正式面板按当前可见窗口持有视图，悬停仅临时覆盖选择。 |
 | 地图 | [ribbon_cache.h](../native/src/ribbon_cache.h) · [game.cpp](../native/src/game.cpp) · [overlay.cpp](../native/src/overlay.cpp) | 在验证过的渲染窗口更新对象，利用当前原生 pass 的上下文提交。ImGui 隐藏时正式地图仍可用。 |
-| 可选经济试验 | [logistics_capacity.h](../native/src/logistics_capacity.h) → [native_economy_write.h](../native/src/native_economy_write.h) | 独立生成价格与运力计划。筛选、悬停和配色无权改变经济数据。 |
+| 单机经济 | [logistics_capacity.h](../native/src/logistics_capacity.h) → [native_economy_write.h](../native/src/native_economy_write.h) | 按游戏小时整除 168 分期。每期首次有效命令结束时，在同一线程用自有数据计算并提交计划。采集失败后等游戏时间推进再试。界面和后台结果不参与提交。 |
 
 ## 商品数量从哪里来
 
