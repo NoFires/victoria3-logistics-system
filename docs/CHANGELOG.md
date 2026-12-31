@@ -4,6 +4,13 @@
 
 按里程碑记录影响玩家和开发者的变化。R 编号代表项目轮次。适配版本见[引擎说明](ENGINE_RE_NOTES.md)，当前限制见[实测结果](RESULTS.md)。
 
+## 未发布 · R312 · 2026-12-31
+
+- **经济与写安全**：新增 `kRvaGameIsMultiplayer`（`1.15.3` 为 `0x05C9D6D0`，`1.15.1` 置 `0` fail-closed）；`CommitPrice` 改用 `std::atomic_ref<int64_t>`；`RestorePrices` 复验会话并返回 `PriceRestoreStats`；挂钩部分失败时执行 `MH_DisableHook + MH_RemoveHook` 回滚；`EconomySettings::Read` 与 `LoadSettings` 剥离首行 UTF-8 BOM、裁剪键值空白、`economy_settle` 支持布尔词，遇非法开关 fail-closed。修复 `grossInfraFallback` 纯模型归零、`hasSeaAccess` 内陆 `std::nullopt`、等容量覆盖与环网唯一最紧门 `P1 > P2`、绕行单调性与单端缺容五因守恒（容量单测增至 `1,120` 项通过）。
+- **只读报价与 R308 影子闭环**：`1.15.3` 商品目录保留非正基价为 `0`（不伪造 `£1`）；取消整市场 × 整商品排除，扣除可核对 `statePairs` 并保留 `1e5` `externalRemainders`、标 `[mix]`/`[est]` 且不污染 `buyerShares` 基线；改用确定性千分单与余数追踪。新增 `freight_goods_profile.h`、`domestic_shadow_economy.h`、`shadow_state_store.h` 及两套单测（接入 `build_tests.ps1` 与 CI），实现 5 类物理参数、A/75-25/动态 C 并排对照、库存/停产链、`ShadowValuationSnapshot` 与 `<freightDir>/state/<world_key>/` 旁路检查点持久化。现行成交价、买单与 AI 估价不变。
+- **性能与生命周期（待同构建实机重验）**：`CopyNativeSnapshot` 与 `BuildNativeTradeFacts` 增加分段计时，`SetPrecomputedFacts` 消除命令线程与 worker 双跑，`EconomyReadWindow` 去重合并；`variable_probe` 新增区间缓存与 Robin-Hood 桶探测；隐藏 ImGui 时跳过绘制并每 10 s 采样 `VRAM PERF`；筛选瞬态容忍防闪烁；满池驱逐计入帧预算。补齐 `ResizeBuffers` / 设备丢失池重建、原子状态与 `V3Performance/chain_dll.txt` 自定义链名读取。
+- **工具链、部署与文档**：5 份构建/测试脚本清除个人路径并统一发现工具链，`build_tests.ps1` 新增 `-GameRoot`/`-CoreOnly` 并接入 CI 离线 C++ 核心单测；`deploy.ps1` 改为分块流式识别、SHA-256 核验与事务回滚；`package_release.py` 实现可复现原子 ZIP 与纯标准库 PE/RCDATA 校验；`release_notes.py` 支持双语渲染与按 tag 区分默认经济状态；`check_docs.py` 扩展源码路径与贡献者黑名单扫描，`agent_preflight.py` 加文件锁；补齐 `docs/en/ECONOMY_PROPOSAL.md`。
+
 ## 未发布 · R311 · 2026-12-31
 
 - 市场和州的商品货运提示增加[国内报价试算](ECONOMY_PROPOSAL.md#在游戏里查看独立报价)，显示到手价、卖方净价、单位运费和覆盖笔数。报价跟随实际订单和承运量，沿用单机游戏周更新。

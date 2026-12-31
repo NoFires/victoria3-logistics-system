@@ -4,7 +4,7 @@
 
 ## 1.15.3 Delivery Baseline
 
-Windows x64. The first two DLL rows are the files shipped in the [v0.1 release](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1); the last two rows record the historical R299 live-test baseline. Each core DLL targets exactly one game build, and any rebuild requires recording new hashes. Verify workspace outputs, installed files, and loaded process modules separately.
+Windows x64. The first two DLL rows are the files shipped in the [v0.1 release](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1); the last two rows record the historical R299 live-test baseline. The current public release is [`v0.1.1`](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1.1) (`b4fa29d`), while R305–R312 remain unreleased on `main` (see [Results](RESULTS.md) for R304–R311 build hashes: R304 core `b4b6ed93…`, R305 core `42ca3742…`, R309 core `ffcd036c…`, R310 core `8cf058d7…`, R311 core `ae6f2ed5…`). Each core DLL targets exactly one game build, and any rebuild requires recording new hashes. Verify workspace outputs, installed files, and loaded process modules separately.
 
 | File | Bytes | SHA-256 |
 |---|---:|---|
@@ -35,11 +35,15 @@ The legacy `-Profile 1.15.1` build targets the `100,221,048`-byte EXE with SHA-2
 | Read window | Copies run inside the completed-command scope and re-verify full handles, world, goods table, shipping, and graph identity. Conditional yields do not prove all tasks finished. Merged adjacent reads still re-verify every segment and discard the entire batch on any change. |
 | International trade | `1.15.3` uses per-state details and counterparty-aware vanilla route selection. Do not reuse `1.15.1` standalone export-table checks; matching keys alone do not prove quantity-field equivalence. Offline replays without native callbacks must list unrouted flows separately. |
 | Land/sea continuity | Unkeyed land segments require current reference witnesses. Distinguish built railways, port access, and non-port roles; sea-zone membership alone cannot orient a shore end. When a state's `portTransfers` is missing, keep verifiable segments and quantities without fabricating coastlines. |
-| Economy writes | [Write guards](../../native/src/native_economy_write.h) verify scene phase, native world, machine state, and state handles; `1.15.3` also checks the full multiplayer flag. Unknown fields refuse writes. Setting changes invalidate prior plans, and real recovery requires tracking vanilla recalculation. |
+| Economy writes | [Write guards](../../native/src/native_economy_write.h) verify scene phase, native world, machine state, and state handles; `1.15.3` also checks the full multiplayer flag via `kRvaGameIsMultiplayer` (`0x05C9D6D0`, set to `0` on `1.15.1` to fail closed at compile time). `CommitPrice` uses `std::atomic_ref<int64_t>` and `RestorePrices` reports `PriceRestoreStats` residuals. Unknown fields refuse writes. Setting changes invalidate prior plans, and real recovery requires tracking vanilla recalculation. |
 
 ### Domestic price evidence in 1.15.3
 
-The state loop at RVA `0xDAECF0` builds a pricing context, obtains the final price and passes it to the counter at state offset `0x9E8`. The base price is a signed 16-bit value at goods offset `0x44` with a minimum of 1. Flag `0x04` at offset `0x40` selects fixed prices. The investment fast path may build its own context. These static observations identify neither actual payers nor carriers. R311 uses copied data only and leaves these entry points untouched.
+All addresses below are RVAs for this baseline. The per-good loop in `0xDAECF0` builds a pricing context for the state and good at `0xDAEE3E`, obtains the final price at `0xDAEE50`, and passes the result via `0x148AAB0` to the counter at state market data `+0x9D0` (corresponding to state offset `+0x9E8`). `0xDACDD0` updates access and weights only; modifying it alone cannot price goods independently.
+
+`0xC8DA50` reads the signed 16-bit base price at goods offset `+0x44` (non-positive clamped to `1` in vanilla; on R312 `main`, `goods_catalog.h` preserves `<= 0` as `0` so invalid prices are never fabricated as `£1`) and takes the fixed-price branch for bit `0x04` at `+0x40`. `0xC8CED0` returns zero blend weight for local-only goods and reads pricing context `+0x60/+0x68` otherwise. The performance patch's investment valuation also constructs this context and can bypass vanilla initialization; compare both vanilla and patched paths when verifying investment deltas.
+
+[Independent domestic quotes](ECONOMY_PROPOSAL.md) use copied data only and never call or mutate these entry points. The supply/demand curve uses default parameters and does not replicate extra price-cap branches. Cached values cannot identify the payer and carrier of a specific shipment and do not authorize settlement.
 
 ### GUI Variable Bridge (D17/D18)
 
@@ -50,7 +54,7 @@ The [variable probe](../../native/src/variable_probe.h) verifies getter, entry l
 - Independently verify constructor, type registration, object size and alignment, path points and context, allocator, capacity, buffer replacement, and ownership on free. Reject invalid counts, non-finite coordinates, degenerate paths, or stale worlds. Point and context storage must outlive native references.
 - Base classes may not enable per-object constant uploads. Check vtable slots against army and supply arrow types; duplicate stub implementations cannot be resolved by first hit. Limit adaptations to verified per-object copies. Never patch shared tables, reconstruct registered objects in place, or invoke unverified destructors.
 - Pass the current call's complete context before the native pass consumes it—omitting context on append caused crashes. Preserve original arguments and target calls, guard against recursion, deduplicate target passes per frame, and never resubmit in Present or reuse stale contexts.
-- Test world reload, return to main menu, resize, device lost/reset, and exit separately. Clearing a view only stops owned submissions and must not free slots still referenced by the engine. Close the game before replacing DLLs.
+- Test world reload, return to main menu, resize (`ResizeBuffers` hook at `vt[13]` on R312 `main`), device lost/reset (clearing retired pools and monitoring `IDXGIAdapter3::QueryVideoMemoryInfo` via `VRAM PERF`), and exit separately. Clearing a view only stops owned submissions and must not free slots still referenced by the engine. Close the game before replacing DLLs.
 
 ## Version Porting
 

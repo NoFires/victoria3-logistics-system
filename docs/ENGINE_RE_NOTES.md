@@ -4,7 +4,7 @@
 
 ## 1.15.3 交付基线
 
-Windows x64。前两份 DLL 为 [v0.1 发布包](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1)中的文件，最后两行为 R299 实测历史基线。每份主体只匹配一个目标构建，重新编译后另记哈希。工作区产物、安装目录和进程实际加载的模块要分别核对。
+Windows x64。前两份 DLL 为 [v0.1 发布包](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1)中的文件，随后两行为 R299 实测历史基线。已发布的 [v0.1.1](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1.1)（`b4fa29d`）为 CI 一键解压包（含 `proxy.cpp` 64 位截断修复与默认开启单机经济），在 [RESULTS.md](RESULTS.md) 中无独立实机章节；未发布主干 R305/R309/R310/R311 实测主体 SHA-256 依次为 `42ca3742…` / `ffcd036c…` / `8cf058d7…` / `ae6f2ed5…`（完整哈希见[实测结果](RESULTS.md)）；R312 尚待全量构建链接与同构建实机重绑。每份主体只匹配一个目标构建，重新编译后另记哈希。工作区产物、安装目录和进程实际加载的模块要分别核对。
 
 | 文件 | 字节 | SHA256 |
 |---|---:|---|
@@ -35,7 +35,7 @@ Get-Process -Name victoria3 -ErrorAction SilentlyContinue | Select-Object Id, Pa
 | 读取窗口 | 命令完成作用域内复制，复核完整句柄、世界、商品表、航运和图身份。条件 yield 无法证明任务已全部结束。合并相邻读取仍要逐段复核，一旦变化整批丢弃。 |
 | 国际贸易 | 1.15.3 采用逐州明细和含对方国家的原版选路。不能沿用 1.15.1 的独立出口总表校验。只有键一致也不能认定数量字段等价。无原生回调的离线回放应单列未选路。 |
 | 海陆接续 | 无 key 陆段需当前引用见证。区分已建铁路、港口接入和非港口角色。海区成员关系不能单独定向。缺本州 `portTransfers` 时保留可核实片段和数量，不补造岸线。 |
-| 经济写入 | [写入检查](../native/src/native_economy_write.h)核对场景阶段、原生世界、机器状态、州句柄，1.15.3 另查完整联机标志。字段不明时拒写。配置变更使旧计划失效，实际恢复要跟踪原版重算。 |
+| 经济写入 | [写入检查](../native/src/native_economy_write.h)核对场景阶段、原生世界、机器状态、州句柄，并通过 `kRvaGameIsMultiplayer`（`1.15.3` 为 `0x05C9D6D0`，`1.15.1` 置 `0` compile-time fail-closed；`verify_native_profile.py` 校验 `GameIsMultiplayer` `0x2038B70` 精确 3 指令与 `.data` 边界）检查完整联机标志。字段不明时拒写。缓存写入使用 `std::atomic_ref<int64_t>`，配置变更使旧计划失效，实际恢复要跟踪原版重算。 |
 
 ### 1.15.3 国内报价与原生价格
 

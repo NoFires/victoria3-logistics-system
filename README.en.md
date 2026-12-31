@@ -22,7 +22,7 @@ Victoria 3 Logistics System adds a **Logistics** view directly inside the vanill
 **Read [Installation and Uninstallation](#installation-and-uninstallation) before copying files.** Close the game and launcher, and inspect `binaries\` for any existing `version.dll` before installing—never overwrite another project's DLL.
 
 > [!NOTE]
-> **Single-player logistics economy is enabled by default (`economy_beta=1`, `economy_settle=1`); multiplayer or unverified sessions automatically block all writes.** Price impact and local transportation settlement modify state prices and demand (in an earlier `1.15.3` test, 100 states still held cached price-impact differences 50 game days after disabling writes), so back up important saves before playing. Set both keys to `0` in `freight.ini` if you only want read-only visualization.
+> **Single-player logistics economy is enabled by default (`economy_beta=1`, `economy_settle=1`); multiplayer or unverified sessions automatically block all writes.** Price impact and local transportation settlement modify state prices and demand (in the R304 `1.15.3` test, 40 states still held cached price-impact differences 365 game days after disabling writes; R305 restored 265 states in a short run, and R312 adds `PriceRestoreStats` diagnostics offline), so back up important saves before playing. Set both keys to `0` in `freight.ini` if you only want read-only visualization.
 
 ## In-Game Experience
 
@@ -36,9 +36,9 @@ Victoria 3 Logistics System adds a **Logistics** view directly inside the vanill
 - **Width tiers and legend**: Ribbon width uses eight absolute bands over positive segment quantities (`10 / 50 / 200 / 500 / 2,000 / 5,000 / 20,000`, relative widths `0.5` to `6`). Zero quantities and unmet demand never widen ribbons. Single-good mode uses deterministic per-good colors, and net direction controls arrowheads (equal bidirectional flows omit one-way markers).
 - **Geometry and units**: When a sea route lacks a verifiable port shore-end, only orientable segments are drawn (no fabricated straight lines) while preserving known quantities. `MU` measures built railway length (excluding unbuilt railway splines), and `--` indicates unavailable data. See [docs/en/ARCHITECTURE.md](docs/en/ARCHITECTURE.md).
 
-### v0.1 Verified Scope and Known Limitations
+### Verified Scope and Known Limitations (`v0.1.1` public release · R312 `main`)
 
-Summary of live and offline evidence for **`v0.1` (R301)** on Steam Windows x64 `1.15.3` alongside current unverified or failed gates. See [docs/en/RESULTS.md](docs/en/RESULTS.md) and [docs/en/STATUS.md](docs/en/STATUS.md) (full experiment notes in [docs/RESULTS.md](docs/RESULTS.md)).
+The latest public release is [`v0.1.1`](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1.1) (`b4fa29d`); R305–R312 remain unreleased on `main`. The table summarizes `v0.1` (R301) baseline live checks alongside R304–R312 progress and open gates. See [docs/en/RESULTS.md](docs/en/RESULTS.md) and [docs/en/STATUS.md](docs/en/STATUS.md) (full experiment notes in [docs/RESULTS.md](docs/RESULTS.md)).
 
 | Area | Verified on `v0.1` | Known limitations & open items |
 |---|---|---|
@@ -46,7 +46,7 @@ Summary of live and offline evidence for **`v0.1` (R301)** on Steam Windows x64 
 | **Same-save reload & 48h simulation**<br>48 in-game hours simulated | Reloading retired world 1 and re-captured world 2 (`210` routes visible); 48h simulation advanced to snapshot v4 with clean exit code `0`; 9 protected inputs stayed hash-identical | Cross-save switching and real DXGI device lost/reset recovery (A24) are not yet live-verified |
 | **Capacity model & offline regressions**<br>R301 test suite & deploy sandbox | `779` capacity assertions + `36,000` random networks (`341,534` flows, seed `2026123001`), bilingual tooltips, stale-plan discard, embedded-resource checks, and `deploy.ps1` conflict/upgrade/rollback tests passed | R301 eliminated `18 → 0` stranded-capacity routes at `+12.8%` offline first-compute median (`316.70 → 357.10 ms`); global optimality on arbitrary cyclic graphs is unproven |
 | **GORA UI+ `1.4.9` & partial sea routes** | `v0.1` passed exact directory-mounted `1.4.9` template regression; partial sea routes render orientable segments without fabricated lines | Full 4-mod live run was performed on an earlier R299 build (`e76df7cc…`); missing port shore-end cases (A12) remain open |
-| **Performance (A25) & economy writes**<br>R299 paired benchmarks | R299 three-pair 65s+ runs kept simulation slowdown `< 0.04%` (under the `5%` ceiling); Scheme 3B extra buy orders peaked at `1.5182%` of state sales (`< 2%`, `0` oversell) | **A25 NOT passed** (map-pass P95 delta `+3.72` to `+7.86 ms` vs `<= 2 ms` target, foreground Present samples missing); `100` states still showed price-impact residuals 50 days after disabling; 10-year live 3B simulation is unverified |
+| **Performance (A25) & economy writes**<br>R299–R312 benchmarks & fixes | R299 three-pair 65s+ runs kept simulation slowdown `< 0.04%` (`<= 5%`); R304–R311 kept Scheme 3B extra buy orders `< 2%` (`0` oversell); R310 cut weekly capture+plan median `476.5 → 312.5 ms`; R312 adds read-only [shadow-economy](docs/en/ECONOMY_PROPOSAL.md) loop, stage timings, Robin-Hood variable probing, hidden-ImGui skip, `ResizeBuffers`/device-loss cleanup, and `VRAM PERF` offline | **A25 NOT passed** (R299 map-pass P95 delta `+3.72` to `+7.86 ms` vs `<= 2 ms` target, foreground Present samples missing); R304 showed `40` residual states 365 days after stop-write; live multiplayer write refusal, 10-year 3B, and R312 live re-verification remain open |
 
 [Detailed results](docs/en/RESULTS.md) · [Acceptance protocol A01–A27](docs/en/BENCHMARKING.md) · [Current priorities](docs/en/STATUS.md)
 
@@ -145,8 +145,8 @@ Victoria 3\binaries\
 > [!WARNING]
 > **Prerequisites and current caveats**:
 > - **Standard V3 Performance player builds only**: Freight is **strictly incompatible with V3 Performance `-TaskTiming` profiling builds** (overlapping RVA hooks at `0x036AF950` and `0x00CB3DD0`).
-> - The unreleased R305 build completed a [short single-player comparison](docs/en/RESULTS.md#r305-economy-and-chain-testing) with V3 Performance 0.5.4. The default chain delays graphics initialization by nine seconds. Startup on other machines and long-term effects remain unverified. For read-only visualization, set `economy_beta=0` and `economy_settle=0` in `freight.ini`.
-> - **Version and live-test status**: The `GetFileVersionInfoByHandle` 64-bit parameter-truncation bug in `proxy.cpp` is fixed in `v0.1.1`+ and covered by isolated loader tests (including renamed `version_orig.dll` loading); archived `v0.1` predates the fix, so use `v0.1.1`+ for chaining. The published package predates R305. Back up `binaries\` and saves first. See [docs/en/TROUBLESHOOTING.md](docs/en/TROUBLESHOOTING.md#existing-versiondll).
+> - Unreleased R305–R311 builds completed [short single-player comparisons](docs/en/RESULTS.md#r305-economy-and-chain-testing) with V3 Performance `0.5.4` (17-export forwarding; default chain delays graphics initialization by 9 seconds on the bootstrap thread). R312 `main` detects custom filenames from `V3Performance\chain_dll.txt`. Startup on other machines, Workshop combinations, and long-term effects remain unverified. For read-only visualization, set `economy_beta=0` and `economy_settle=0` in `freight.ini`.
+> - **Version status**: The `GetFileVersionInfoByHandle` 64-bit parameter-truncation bug in `proxy.cpp` is fixed in `v0.1.1`+ and covered by isolated loader tests (including renamed `version_orig.dll` loading); archived `v0.1` predates the fix, so use `v0.1.1`+ for chaining. Public `v0.1.1` predates R305–R312. Back up `binaries\` and saves first. See [docs/en/TROUBLESHOOTING.md](docs/en/TROUBLESHOOTING.md#existing-versiondll).
 
 ### Launch and Verification
 
@@ -185,7 +185,7 @@ economy_settle=1
 
 ### freight.ini Economy Keys
 
-All six logistics economy keys parsed by [native_economy_write.h](native/src/native_economy_write.h) (invalid values fall back to defaults):
+All six logistics economy keys parsed by [native_economy_write.h](native/src/native_economy_write.h) (on R312 `main`, parsing strips a leading UTF-8 BOM, trims whitespace, accepts case-insensitive `1/true/yes/on` vs `0/false/no/off` for `economy_settle`, and fails closed to `0`/`false` on invalid `economy_beta`/`economy_settle`):
 
 | Key | Default | Valid range | Purpose |
 |---|---:|---|---|
@@ -217,7 +217,7 @@ Note the current launch time and inspect `<Victoria 3>\binaries\freight\loader.l
 | `unsupported Victoria 3 build` or missing Logistics tab | Installed `victoria3.exe` does not match Steam `1.15.3` (`e7fe351a…`), or `native GUI` mounting failed in `freight.log`. Check game version and hashes. |
 | `GORA market compatibility disabled` | GORA UI+ is not loose-mounted `1.4.9`, its template was modified, or `native-gui\` was edited. Compare against vanilla in an isolated test copy and inspect `error.log` / `gui.log`. |
 | Trade volume appears, but no map arrows | Check the Show toggle, search/category filters, and state direction/land-sea filters; Single-good mode requires hovering a market row or clicking a state **Trade** button. `--` means unavailable; partial coastlines draw orientable segments only. |
-| Economy did not revert immediately after disabling | Verify `freight.ini` is UTF-8 without BOM with no spaces and both `economy_beta=0` and `economy_settle=0` show `OFF` in `freight.log`. Cached price-impact residuals do not guarantee immediate recovery—compare against a pre-test save copy. |
+| Economy did not revert immediately after disabling | Verify `freight.ini` has both `economy_beta=0` and `economy_settle=0` showing `OFF` in `freight.log` (prefer clean UTF-8 without BOM and no spaces; R312 `main` strips BOM/whitespace and fails closed on invalid toggles). Cached price-impact residuals do not guarantee immediate recovery—compare against a pre-test save copy. |
 | Custom UI or colors fail to load | Read `binaries\freight\EDITING_RESOURCES.txt`, compare with `.defaults\`, and edit only plain files while the game is closed—never edit generated `.zip` caches. |
 
 See the full [troubleshooting guide](docs/en/TROUBLESHOOTING.md). To [report an issue](https://github.com/NoFires/victoria3-logistics-system/issues/new?template=bug_report.md), include the game and DLL versions, active UI/map mods, `freight.ini` economy settings, reproduction steps, and redacted log excerpts.
@@ -291,6 +291,7 @@ English guides cover the main workflows. The Chinese references in `docs/` hold 
 | [Benchmarking](docs/en/BENCHMARKING.md) | A01–A27 acceptance matrix, isolated live testing, A25 QPC timing, economy test protocol |
 | [Architecture](docs/en/ARCHITECTURE.md) | Data pipeline, international/domestic accounting, width/heat legend, threading & 3-tier cache |
 | [Economy Design](docs/en/ECONOMY_DESIGN.md) | Vanilla `1.15` references, state/sea capacity, P1/P2 priority, LA formulas, Scheme 3B & v2 roadmap |
+| [Economy Proposal](docs/en/ECONOMY_PROPOSAL.md) | R308/R311/R312 domestic freight pricing proposal, read-only quotes, shadow-economy loop & switchover gates |
 | [Engine RE Notes](docs/en/ENGINE_RE_NOTES.md) | `1.15.3` / `1.15.1` hashes, capability boundaries, GUI variable bridge, CArrow lifetime & porting |
 | [Master Plan](docs/en/MASTER_PLAN.md) | Product goals, doc precedence, confirmed tradeoffs, §2.4 starter re-read map, P0–P7 gates |
 | [Contributing](docs/en/CONTRIBUTING.md) | Preflight claims, external backups, toolchain, offline/full test commands, `tools/` index & release checklist |

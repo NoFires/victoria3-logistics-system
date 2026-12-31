@@ -23,7 +23,7 @@ Victoria 3 Logistics System 在《维多利亚 3》的原版市场与州面板�
 **首次安装请先看[安装与卸载](#安装与卸载)**。关闭游戏和启动器，先检查 `binaries\` 中是否已有其他项目的 `version.dll`，切勿直接覆盖。
 
 > [!NOTE]
-> **单机模式默认开启物流经济（`economy_beta=1`、`economy_settle=1`），联机或单机身份不明时自动拒写。** 价格影响与本地运力结算会改变州内价格和运力需求（此前 `1.15.3` 测试中关闭写入 50 日后仍有 100 州保留价格影响缓存差值），建议游玩前备份重要存档；若仅需纯只读可视化，可在 `freight.ini` 中将两项设为 `0`。
+> **单机模式默认开启物流经济（`economy_beta=1`、`economy_settle=1`），联机或单机身份不明时自动拒写。** 价格影响与本地运力结算会改变州内价格和运力需求；停写恢复已于主干 R305 改进（48 日双开停写后次日恢复 `265/272` 州、12.25 日后仍余 `6` 州缓存差异；旧 R299 未含该修复时停写 50 日后仍有 `100` 州差异），**跨年停写对照与十年实机验收尚未完成**，游玩前建议备份重要存档；若仅需纯只读可视化，可在 `freight.ini` 中将两项设为 `0`。
 
 ## 在游戏里看什么
 
@@ -39,7 +39,7 @@ Victoria 3 Logistics System 在《维多利亚 3》的原版市场与州面板�
 
 ### v0.1 实测范围与已知限制
 
-下表汇总当前公开版本 **`v0.1`（R301）** 在 Steam Windows x64 `1.15.3` 上的实际验证范围与尚未通过或未覆盖的限制，详见[实测结果](docs/RESULTS.md)与[当前优先级](docs/STATUS.md)。
+下表汇总归档版本 **`v0.1`（R301）** 在 Steam Windows x64 `1.15.3` 上的实际验证范围与尚未通过或未覆盖的限制。当前已发布版本为 **`v0.1.1`**（含 `proxy.cpp` 64 位截断修复与默认开启单机经济）；未发布主干 **R305–R312** 新增停写恢复改进、按游戏周调度、独立国内报价（只读试算）与影子闭环等，尚待统一重绑 A01–A27 实机验收，详见[实测结果](docs/RESULTS.md)与[当前优先级](docs/STATUS.md)。
 
 | 场景 | 已验证范围 | 已知限制与待补验项 |
 |---|---|---|
@@ -146,8 +146,8 @@ Victoria 3\binaries\
 > [!WARNING]
 > **共存前置条件与当前限制**：
 > - **仅搭配 V3 Performance 标准玩家版**：Freight 与 V3 Performance 的 **`-TaskTiming` 性能剖析构建严格不兼容**（双方在 `0x036AF950` / `0x00CB3DD0` 存在重叠入口挂钩）。
-> - 主干 R305 已与 V3 Performance 0.5.4 完成[单机短程联跑和只读对照](docs/RESULTS.md#r305-经济修复与联合验证)。默认链会推迟 9 秒初始化图形界面，其他启动速度和长期经济效果待验证。仅需只读时，在 `freight.ini` 中设置 `economy_beta=0`、`economy_settle=0`。
-> - **版本与验收提示**：`proxy.cpp` 的 `GetFileVersionInfoByHandle` 64 位参数截断缺陷已在 `v0.1.1` 及之后版本修复并通过隔离加载器回归（含 `version_orig.dll` 改名加载测试），早期 `v0.1` 归档包仍含该缺陷，串联共存请使用 `v0.1.1`+；已发布包未包含 R305 修复，试用前请备份 `binaries\` 与存档。详见[已有其他 version.dll](docs/TROUBLESHOOTING.md#已有其他-versiondll)。
+> - 主干 R305–R311 已与 V3 Performance `0.5.4` 完成[短程单机默认双开、切速与只读对照](docs/RESULTS.md#r305-经济修复与联合验证)；R312 进一步支持读取 `V3Performance\chain_dll.txt` 自定义链名。默认链会推迟 9 秒初始化图形界面，其他启动速度和长期经济效果待验证。仅需只读时，在 `freight.ini` 中设置 `economy_beta=0`、`economy_settle=0`。
+> - **版本与验收提示**：`proxy.cpp` 的 `GetFileVersionInfoByHandle` 64 位参数截断缺陷已在 `v0.1.1` 及之后版本修复并通过隔离加载器回归（含 `version_orig.dll` 改名加载测试），早期 `v0.1` 归档包仍含该缺陷，串联共存请使用 `v0.1.1`+；**当前已发布包（`v0.1.1`）尚未包含 R305–R312 修复与独立报价**，试用前请备份 `binaries\` 与存档。详见[已有其他 version.dll](docs/TROUBLESHOOTING.md#已有其他-versiondll)。
 
 ### 启动与验证
 
@@ -186,7 +186,7 @@ economy_settle=1
 
 ### freight.ini 配置项
 
-`freight.ini` 中的六个物流经济键由 [native_economy_write.h](native/src/native_economy_write.h) 解析（非法值自动回退默认）：
+`freight.ini` 中的六个物流经济键由 [native_economy_write.h](native/src/native_economy_write.h) 解析（R312 主干自动剥离首行 UTF-8 BOM、裁剪键值空白，非法 `economy_beta`/`economy_settle` fail-closed 归零/关闭；为兼容已发布的 `v0.1.1`，手工编辑仍推荐无空格与 UTF-8 无 BOM）：
 
 | 配置键 | 默认值 | 有效范围 | 作用 |
 |---|---:|---|---|
@@ -195,7 +195,7 @@ economy_settle=1
 | `economy_k1` | `20` | `>= 0` | 非铁路净基础设施转免费基础运力的系数（`0` 关闭免费基础池） |
 | `economy_c_trans` | `0.05` | `0.01`–`100` | 每单位铁路货流消耗的运力（`k2 = 1 / economy_c_trans`） |
 | `economy_impact_min` | `0.15` | `0`–`1` | 价格影响下限因子（实际下限为 `beta × economy_impact_min`） |
-| `economy_max_la_step` | `0.10` | `0.01`–`1` | 物流接入度（LA）的最大变化。v0.1.1 按快照限幅，R309 主干单机写入按游戏周限幅 |
+| `economy_max_la_step` | `0.10` | `0.01`–`1` | 物流接入度（LA）的最大变化。`v0.1.1` 按快照限幅，R309+ 主干单机写入按游戏周限幅 |
 
 - **切换只读或恢复默认**：游戏内按 `Insert` → `Diagnostics` → `Logistics Economy`，点击 `Read-only (off)` 可一键关闭两项经济写入并保存，点击 `Reset economy to defaults` 恢复默认开启配置；也可退出游戏后手动编辑 `freight.ini`。详见[如何切换只读与恢复默认](docs/TROUBLESHOOTING.md#如何恢复只读)与[经济设计](docs/ECONOMY_DESIGN.md)。
 - **写入保护**：双关时不挂载经济写钩子；开启后，若处于多人联机或无法确认单机状态一律拒写，且方案 3B 额外买单价值严格限制在州建筑销售总值的 `2%` 以下。界面筛选、悬停与隐藏线路不会切换经济开关。
@@ -272,7 +272,7 @@ economy_settle=1
 | **国内货流与容量求解** | 同市场、同商品最小费用最大流分解国内货流（陆地/铁路/海运/内河与沿岸/港内接驳分费率）；容量层按非铁路净基建与可用运力拆分收发优先（P1）与过境（P2） | [经济设计](docs/ECONOMY_DESIGN.md) |
 | **接入度与五因拆解** | 计算双向物流接入度 `LA` 并守恒拆解为 `UpstreamShortage`、`Disconnected`、`SeaAccessCap`、`LandCapacityCap`、`TransitCapacityCap` 五项原因与双语提示 | [经济设计](docs/ECONOMY_DESIGN.md) |
 | **原生 `CArrow` 与三层缓存** | 复用引擎原生 `CArrowObject` 与提交上下文绘制 148 种样式/9 组调色板；路由、视图聚合、原生几何三层缓存，对象池上限 `8,192`，冷建每帧最多 `16` 条 / `2 ms` 软预算 | [架构与货流口径](docs/ARCHITECTURE.md) |
-| **物流经济写入** | 单机默认开启（可在 `freight.ini` 独立关闭）；驱动阶段 2B 价格影响与阶段 3B 本地运力买单（`< 2%` 销售额上限），写入前复核单机标志、世界与快照版本 | [经济设计](docs/ECONOMY_DESIGN.md) |
+| **物流经济写入与独立报价** | 单机默认开启（可在 `freight.ini` 独立关闭）；驱动阶段 2B 价格影响与阶段 3B 本地运力买单（`< 2%` 销售额上限），写入前复核单机标志、世界与快照版本；未发布主干 R311–R312 新增[只读独立报价与影子闭环](docs/ECONOMY_PROPOSAL.md)（未切换成交价） | [经济设计](docs/ECONOMY_DESIGN.md) |
 
 <details>
 <summary><b>查看发布包文件清单</b></summary>

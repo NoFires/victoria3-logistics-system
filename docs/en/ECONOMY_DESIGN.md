@@ -27,17 +27,18 @@ Verified against early `1.15` game files for comparison and test fixtures. Re-ch
 ```text
 Non-rail net infra = max(0, Gross Infra - Railway Infra Contribution - Local Building Usage)
 C_base  = Non-rail net infra * k1
-C_rail  = max(0, Available transportation supply S_trans) / c_trans
+S_trans = min(Actual railway sales, max(0, Total statewide transportation sales - Vanilla base buy orders))
+C_rail  = S_trans / c_trans
 C_total = C_base + C_rail
 C_sea   = C_total * clamp(World-market sea access, seaAccessMin, 1)
 ```
 
-Railway-generated infrastructure is excluded from the free base pool so it is never double-counted. Sea flows consume both the sea-side cap and total state capacity. States without valid sea parameters cannot carry candidates requiring sea access. The `grossInfraFallback` flag marks unsplit inputs so they are never treated as normal net infrastructure.
+Railway-generated infrastructure is excluded from the free base pool so it is never double-counted. Sea flows consume both the sea-side cap and total state capacity. States without valid sea parameters (inland states with `hasSeaAccess = false` → `seaAccessFactor = nullopt`, distinct from coastal states at `0.0` blockade) cannot carry candidates requiring sea access. When railway sales are zero, `transportation` produced by other buildings cannot substitute for railway supply. The `grossInfraFallback` flag marks unsplit inputs: on R312 `main`, `EvaluateLogisticsCapacity` zeroes `nonRailNetInfrastructure`, `baseCapacity`, `railCapacity`, and `totalCapacity` (`seaCapacity = nullopt`) and skips economy writes for that state.
 
 1. Domestic shipments from [Phase 1 final flows](ARCHITECTURE.md) consume capacity in every traversed state, counted once per shipment per state. International `statePairs` consume sea-side and total capacity at origin and destination states.
 2. When residual same-market supply and demand remain unmatched, the capacity layer aggregates pairable volume per market and good and generates proportional sea candidates between endpoints with positive sea access. This estimates sea-side capacity only without proving per-pair vanilla routes and never writes back to Phase 1 map lines or the Freight demand ledger.
 3. Each state prioritizes origin/destination flows (`P1`) over pure transit flows (`P2`), which share remaining capacity. Within each tier, flows allocate proportionally to requested volume under constraints and settle only when every state along the route can honor its share. Unused capacity freed by downstream bottlenecks returns to the same pool while unsettled flows keep sharing by original request size.
-4. When multiple flows reserve against each other, flows that do not crowd out endpoint demand settle first. If deadlock persists, constraints dominated by tighter limits are pruned and remaining flows share proportionally under the tightest total or sea cap. Global optimality on arbitrary cyclic networks is unproven.
+4. When multiple flows reserve against each other, flows that do not crowd out endpoint demand settle first. If deadlock persists, constraints strictly dominated by tighter limits are pruned (on R312 `main`, equal-capacity coverage uses `coversGate` to prevent cliff jumps without mutual deletion) and remaining flows keep `P1 > P2` priority when a unique cross-state tightest gate fits all remaining budgets, falling back to proportional sharing otherwise. Global optimality on arbitrary cyclic networks is unproven.
 
 For railway capacity, use the smaller of actual railway sales and spare statewide transportation supply. Missing railway data blocks capacity and writes for the affected state. Only sea-eligible endpoints share a maritime match. For domestic transit shortfalls the model tries one more route between the same physical endpoints. Goods share spare capacity in proportion to outstanding demand. The final shortfall reflects the ports each path used and the total volume carried at each endpoint. The map retains the initial route. The access denominator sums delivered volume and physical gaps directly to avoid cancellation in `T - U`.
 
@@ -57,7 +58,7 @@ price_weight           = vanilla_market_access * price_impact
 
 `s` is the model smoothing target (default `0`). Without prior history, `LA` starts at `rawLA`. Single-player writes use a fixed baseline for each 168-hour game period, including retries and settings changes. A world change or date rollback clears the history. Saves do not preserve it yet. Market `LA` cards weight states by `H`, while state badges show the local value. A same-market flow creates endpoint demand at both ends, whereas the trade volume card counts it once.
 
-Version 1 uses 0.75 as its fixed LA reference and reads the live state total including Workshop modifiers. The first direct modifier may be an additive term. A missing price key or invalid cache blocks price writes and restoration for that state. Verified rail capacity and transport orders remain available. Independent freight quotes are still offline tests.
+Version 1 uses 0.75 as its fixed LA reference and reads the live state total including Workshop modifiers. The first direct modifier may be an additive term. A missing price key or invalid cache blocks price writes and restoration for that state (`PriceRestoreStats` tracks `restored`, `skippedUnreliable`, `missingState`, `casFailed`, and `refusedSession` on R312 `main`). Verified rail capacity and transport orders remain available. [Independent domestic freight quotes](ECONOMY_PROPOSAL.md) run live as read-only tooltips (R311) alongside the R312 read-only shadow-economy loop (`domestic_shadow_economy.h`); neither switches actual in-game transaction prices.
 
 Setting `beta = 0` disables price-impact writes while leaving transport settlement governed by its own switch. At `beta = 1` and `LA = 1`, vanilla technology and law modifiers still apply (for example, net `-0.10` in Section 6 yields `90%` final price impact). Zero vanilla market access still yields zero price weight.
 
@@ -106,7 +107,7 @@ Upgrading railways leaves `C_base` unchanged. The final row retains `30` units o
 
 ## 7. Runtime Parameters and v1 Acceptance
 
-Out of all runtime and debug keys in `binaries\freight\freight.ini`, the economy subsystem parses only the six `economy_*` keys below (rendering, calibration, and diagnostic keys are parsed by [overlay.cpp](../../native/src/overlay.cpp)), with ranges enforced by [EconomySettings::Read](../../native/src/native_economy_write.h). When editing manually, use `key=value` with **no spaces** and save as **UTF-8 without BOM** (the parser strips neither spaces around `=` nor a BOM). `seaAccessMin = 0.10` and `laSmoothTarget = 0` are internal model constants.
+Out of all runtime and debug keys in `binaries\freight\freight.ini`, the economy subsystem parses only the six `economy_*` keys below (rendering, calibration, and diagnostic keys are parsed by [overlay.cpp](../../native/src/overlay.cpp)), with ranges enforced by [EconomySettings::Read](../../native/src/native_economy_write.h). Prefer `key=value` with no spaces in **UTF-8 without BOM**. On R312 `main`, the parser strips a leading UTF-8 BOM, trims whitespace around `=`, accepts case-insensitive `1/true/yes/on` and `0/false/no/off` for `economy_settle`, and fails closed (`0`/`false`, reporting `outInvalid`) on invalid `economy_beta` or `economy_settle`. `seaAccessMin = 0.10` and `laSmoothTarget = 0` are internal model constants.
 
 | Config key | Default | Valid range and role |
 |---|---:|---|
@@ -126,7 +127,7 @@ Out of all runtime and debug keys in `binaries\freight\freight.ini`, the economy
 
 ## 8. Version 2 Roadmap
 
-R311 shows independent domestic estimates in the market and state goods tooltips. These use the runtime base price, local orders, confirmed shipments, and local transport rates. The estimates use the default price range of ±75% and reach the limit at a 2:1 imbalance. They use no MAPI weight. Version 1 still sets actual prices and transport orders. Changing settlement requires agreement between AI valuation, payments and carrier receipts. Further features await Version 1 acceptance.
+Evaluate only after Version 1 Stages 1–4 complete acceptance and delivery. R311 surfaces [independent domestic estimates](ECONOMY_PROPOSAL.md) in the market and state goods tooltips (extended in R312 with per-component mixed-market handling, deterministic milli-order carry with `1e5` remainders, physical weight/volume/loss profiles, side-by-side Dynamic C / A / 75-25 shadow ledgers, inventory/in-transit/output-cap modeling, and `freight/state/` sidecar checkpoints). These use the runtime base price, local orders, confirmed shipments, and local transport rates with the default ±75% price range (clamped at 2:1 imbalance) and no MAPI weight. Version 1 still sets actual prices and transport orders. Switching settlement requires agreement between AI valuation, payments, and carrier receipts, verified by global real output and consumer welfare.
 
 | Priority | Direction | Problems to solve |
 |---:|---|---|

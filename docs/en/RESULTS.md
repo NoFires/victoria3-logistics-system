@@ -7,31 +7,65 @@
 
 ## R311 independent domestic quotes
 
-Using the same Steam 1.15.3 installation, V3 Performance 0.5.4, empty playset and 1837 save as R310, the three estimates covered 249/3,784, 249/3,785 and 269/3,812 domestic lots. At load, 3,032 lots lacked a domestic cost split, 110 lacked route evidence, 155 carried no goods and 238 failed other pricing checks. The difference between buyer and seller totals matched estimated freight at each sample. No carrier received these amounts. The low coverage precludes conclusions about economic welfare.
+Using the same Steam `1.15.3` installation, V3 Performance `0.5.4`, empty playset, and `1837` save as R310 (core SHA-256 `ae6f2ed52cd0f10897ca2a8c07df27f23e753261ed7b5f7334f37e84048533cf`), the three [independent quote](ECONOMY_PROPOSAL.md) estimates covered `249/3,784`, `249/3,785`, and `269/3,812` domestic lots (~7.1% at the final sample). At load (`59892120`), `3,032` lots lacked a domestic cost split (mixed with vanilla trade or split multi-hub regions), `110` lacked route/capacity evidence, `155` carried zero goods, and `238` failed other pricing/precision checks. The difference between buyer and seller totals matched estimated freight at each sample; no carrier received these amounts. The low coverage precludes conclusions about economic welfare.
 
-The final build matched on all three quote digests, amounts and exclusion counts over 14 game days at speeds 1, 3, 5 and a paused 3 → 5 → 3 sequence. Existing write plan digests and 13 fields per state at both endpoints matched R310. The original binaries, settings and saves matched their previous hashes after cleanup. Bilingual templates passed offline tests. The account linking dialog was left untouched, so tooltip layout, Workshop combinations and long-term effects remain unverified.
+| Game hour | Quoted / domestic lots | Buyer paid | Seller net | Buyer freight | Seller freight |
+|---|---:|---:|---:|---:|---:|
+| 59892120 | 249 / 3,784 | 27,751.27800 | 22,726.35379 | 2,148.38753 | 2,876.53668 |
+| 59892168 | 249 / 3,785 | 27,771.91355 | 22,747.03792 | 2,149.93186 | 2,874.94377 |
+| 59892336 | 269 / 3,812 | 28,884.70080 | 23,589.36262 | 2,243.64580 | 3,051.69238 |
+
+The final build matched on all three quote digests, amounts, and exclusion counts over 14 game days at speeds 1, 3, 5, and a paused 3 → 5 → 3 sequence. Existing write plan digests and 13 fields per state at both endpoints matched R310. The original binaries, settings, and saves matched their previous hashes after cleanup. Bilingual templates passed offline tests. The account linking dialog was left untouched, so tooltip layout, Workshop combinations, and long-term effects remain unverified.
 
 ## R310 weekly cost and detours
 
-On the same Steam installation, 1837 save, empty playset and V3 Performance 0.5.4 as R309, all four runs matched the earlier three plan summaries and 13 fields per state at load and day 14. Speeds 3 and 5 continued to day 70. Both R310 runs agreed on all 11 plan summaries and on 1,154 states at day 70. The last plan recorded two detours. All four runs used the 17-export chain. The original binaries, settings and saves matched their pre-test hashes after cleanup.
+On the same Steam installation, `1837` save, empty playset, and V3 Performance `0.5.4` as R309 (core SHA-256 `8cf058d7ff281dfc9bd95a0e74ca9fd387fe2a45a2723dfac75284898ffff53a`), all four runs matched the earlier three plan summaries and 13 fields per state at load and day 14. Speeds 3 and 5 continued to day 70. Both R310 runs agreed on all 11 plan summaries (final `79a63e1468c15d4a`, 2 detours) and on 1,154 states at day 70. All four runs used the 17-export chain. The original binaries, settings, and saves matched their pre-test hashes after cleanup.
 
-Across 12 matching captures per build, median command-thread time for capture and planning fell from 476.5 to 312.5 ms (34.4%). Across all 28 R310 observations, separate medians were 169.5 ms for capture and 132.4 ms for planning. Part of the speed 5 run overlapped offline tests. Overall simulation speed, A25, Workshop combinations and long-term economic effects remain unverified.
+| Speed | R309 ms per capture+plan | R310 ms per capture+plan |
+|---|---|---|
+| 1 | 485, 437, 422 | 328, 296, 281 |
+| 3 | 500, 469, 469 | 344, 297, 297 |
+| 5 | 500, 500, 453 | 344, 375, 391 |
+| 3 → 5 → 3 | 484, 422, 485 | 328, 281, 296 |
+
+Across 12 matching captures per build, median command-thread time for capture and planning fell from `476.5` to `312.5 ms` (`34.4%`). Across all 28 R310 observations, separate medians were `169.5 ms` for capture and `132.4 ms` for planning. Part of the speed 5 run overlapped offline tests. Overall simulation speed, A25, Workshop combinations, and long-term economic effects remain unverified.
 
 In an offline two-good regression with demand of 150 and 50 and capacity of 100, the final split went from about 66.2 and 33.8 to 75 and 25. Tests also cover bottleneck attribution after detours and quotes based on the fraction carried. These quotes do not move money in the game.
 
 ## R309 game weeks and freight quotes
 
-Using the original Steam 1.15.3 installation and V3 Performance 0.5.4, the same 1837 single-player save ran for 14 game days at each of speeds 1, 3 and 5 and with pauses to switch from 3 to 5 and back. All three plan digests and 13 fields per state at start and end matched across the four runs. The command thread spent 422–500 ms on each capture and plan. A25 performance acceptance remains open. The empty playset did not cover the save's missing mods.
+Using the original Steam `1.15.3` installation and V3 Performance `0.5.4` (core SHA-256 `ffcd036cb2580a4d0c48cd5aa2b6c71cd46eaf8922e314d00f7c731f9acc1cc5`), the same `1837` single-player save ran for 14 game days at each of speeds 1, 3, and 5 and with pauses to switch from 3 to 5 and back. All three plan digests (`2c797b789965e24c`, `cd862bc52c787829`, `863e6b91549ab7dc`) and 13 fields per state at start and end matched across the four runs. The command thread spent `422–500 ms` on each capture and plan. A25 performance acceptance remains open. The empty playset did not cover the save's missing mods.
 
-The offline suite passed. With the same locked origin price and a 60% buyer freight share, expanding rail capacity from 20 to 60 units lowered the illustrative bill from £440 to £320. Changing MAPI alone left the offline quote unchanged. The game still uses v1 controlled writes. See [measurements and scope](../RESULTS.md#r309-按游戏周计算与运费试算).
+The offline suite passed. With the same locked origin price and a 60% buyer freight share, expanding rail capacity from 20 to 60 units lowered the illustrative bill from £440 to £320. Changing MAPI alone left the offline quote unchanged. The game still uses v1 controlled writes. See [measurements and scope](../RESULTS.md#r309-按游戏周计算与运费试算) and [ECONOMY_PROPOSAL.md](ECONOMY_PROPOSAL.md).
 
 ## R305 economy and chain testing
 
-The unreleased build ran on the Steam installation of Victoria 3 1.15.3 with V3 Performance 0.5.4. Both sessions used the same 1836 Great Britain save. For binary hashes and test limits see the [Chinese results](../RESULTS.md#r305-经济修复与联合验证).
+The unreleased build ran on the Steam installation of Victoria 3 `1.15.3` with V3 Performance `0.5.4` (bootstrap `a354d500…`, core `42ca3742…`). Both sessions used the same 1836 Great Britain save. For full hashes and test limits see the [Chinese results](../RESULTS.md#r305-经济修复与联合验证).
 
-- With both settings enabled on day 48, three states placed 113.09483 extra orders. The peak share of state building sales was 1.5033%. Switching to read-only stopped the plan. The next successful command snapshot restored 265 cached price impacts. On day 49 extra orders were zero. Seven states still differed from current vanilla modifiers, compared with six in the read-only run. These counts alone cannot identify the cause. Cross-year recovery and ten-year profitability remain unverified.
+- With both settings enabled on day 48, three states placed `113.09483` extra orders. The peak share of state building sales was `1.5033%`. Switching to read-only stopped the plan. The next successful command snapshot restored `265` cached price impacts. On day 49 extra orders were zero. Seven states still differed from current vanilla modifiers, compared with six in the read-only run. These counts alone cannot identify the cause. Cross-year recovery and ten-year profitability remain unverified.
 - The standard chain delays the graphics probe by nine seconds on the bootstrap thread. Both sessions showed repeated Present callbacks. Other startup speeds and custom chain names remain untested. The Steam installation and original settings were restored.
-- All 16 targeted C++ suites passed. The historical replay carried 49,077.40 of 109,348.88 requested units with no observed capacity or conservation violations. The previous result was 49,091.85. A single reroute pass does not guarantee optimal allocation.
+- All 16 targeted C++ suites passed. The historical replay carried `49,077.40` of `109,348.88` requested units with no observed capacity or conservation violations. The previous R304 result was `49,091.85` (below). A single reroute pass does not guarantee optimal allocation.
+
+## R304 main-branch economy review · 2026-12-31
+
+Rebuilt from `b4fa29d` (`v0.1.1`) via `native/build.ps1 -Offline` (bootstrap `63de2017…`, core `b4b6ed93…`) on vanilla `1.15.3` with an isolated user directory, non-input desktop, and 1836 Great Britain save copy (no launcher mods). Full tables and archive paths live in the [Chinese results](../RESULTS.md#主干经济复核--r304--2026-12-31).
+
+### Price and buy-order recovery
+
+Starting with both switches ON by default (initial paused plan: 3 states, `127.96` orders, `0` writes), toggling to read-only stopped writes (counts froze at `1,020` price and `202` buy-order writes), yet `40` states still showed cache differences `365` days after stop-write (versus `11` in a separate read-only control run; `35` of `37` tracked states matched the control's vanilla modifier while retaining stale cached impacts—e.g. state 11 stayed at `51.099%` vs `95%`).
+
+| Stage | Day | States with delta | Read-only control delta states | Extra buy orders | Peak sales share |
+|---|---:|---:|---:|---:|---:|
+| Both OFF 10 d | 10 | 0 | 0 | 0 | — |
+| Settle only 28 d | 38 | 7 | 7 | 119.79175 | 1.514% |
+| Price only 28 d | 66 | 202 | 5 | 0 | — |
+| Both ON 33 d | 99 | 235 | 4 | 76.74706 | 0.701% |
+| Stop-write +12 d | 111 | 139 | 5 | 0 | — |
+| Stop-write +50 d | 149 | 133 | 4 | 0 | — |
+| Stop-write +120 d | 219 | 121 | 10 | 0 | — |
+| Stop-write +365 d | 464 | 40 | 11 | 0 | — |
+
+After both test sessions exited cleanly, **NVIDIA App recognized the isolated game copy and rewrote the formal user directory's `pdx_settings.json`**. It was restored to its pre-test SHA-256 and all nine protected inputs matched. Offline replay of the R299 `1.15.3` snapshot (`1,156` states, `68,982` flows, `109,348.88` requested) under runtime defaults (`k1=20, c_trans=0.05, β=1`) carried **`49,091.85` units**, of which **`35,942.76` (`73.2%`)** came from unmatched same-market maritime estimates (unverified per-pair routes). Five synthetic counterexamples exposed the pre-fix rounding residual in `T - U`, redundant-constraint allocation jump, unsplit railway zero-sales / missing-index fallback, isolated-state sea-share dilution, and missing domestic transit detour pass (addressed in R305–R312).
 
 ## v0.1 · R301 · 2026-12-30
 
