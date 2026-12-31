@@ -116,6 +116,7 @@ inline EconomyWritePlan BuildEconomyWritePlan(
   const int64_t floorFixed = static_cast<int64_t>(
       std::llround(std::clamp(plan.beta * params.impactMin, 0.0, 1.0) * 100000.0));
   for (const auto& [stateId, st] : report.states) {
+    if (st.grossInfraFallback) continue;
     StateEconomyWriteEntry entry;
     entry.priceDeltaFixed = static_cast<int64_t>(std::llround(st.priceDelta * 100000.0));
     entry.floorImpactFixed = floorFixed;
@@ -170,6 +171,13 @@ inline bool ValidateLiveStateMarketWriteTarget(
   return true;
 }
 
+inline std::optional<int64_t> ReadLivePriceImpact(const GoodsMemoryReader& read, uint64_t state, uint16_t modId) {
+  uint64_t node = 0;
+  if (!read(state + kStateOffModifierNode, &node, sizeof(node)) || !node || node > UINT64_MAX - 0x10)
+    return std::nullopt;
+  return ReadNativeModifierValue(read, node + 0x10, modId);
+}
+
 class EconomyWriteRegistry {
  public:
   // Settings are edited on the render thread, plans are published by the UI thread.
@@ -193,6 +201,55 @@ class EconomyWriteRegistry {
     m_plan = std::move(plan);
     return true;
   }
+  // Keep only full state handles and the values actually written in this world.
+  bool CommitPrice(const std::shared_ptr<const EconomyWritePlan>& plan,
+                   const std::atomic<uint64_t>& world, const NativeSnapshotMailbox& mailbox,
+                   uint32_t id, int64_t raw, int64_t& cache) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!plan || plan != m_plan || !plan->priceWriteEnabled || plan->world != world.load() ||
+        plan->revision != mailbox.LatestRevision()) return false;
+    const auto it = plan->states.find(id);
+    if (it == plan->states.end()) return false;
+    if (m_priceWorld != plan->world || m_nativeWorld != plan->nativeWorld) {
+      m_written.clear();
+      m_priceWorld = plan->world;
+      m_nativeWorld = plan->nativeWorld;
+    }
+    const auto value = ApplyControlledPriceImpactFixed(raw, it->second);
+    if (value == std::clamp<int64_t>(raw, 0, 100000)) m_written.erase(id);
+    else m_written[id] = value;
+    m_priceModId = plan->priceImpactModId;
+    cache = value;
+    return true;
+  }
+
+  // Only at a verified completed-command boundary, after a successful snapshot.
+  size_t RestorePrices(const GoodsMemoryReader& read, uint64_t module,
+                       const std::atomic<uint64_t>& world, uint64_t nativeWorld) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_written.empty()) return 0;
+    if (m_priceWorld != world.load() || m_nativeWorld != nativeWorld) {
+      m_written.clear();
+      return 0;
+    }
+    if (m_settings.economyBeta > 0) return 0;
+    size_t restored = 0;
+    std::erase_if(m_written, [&](const auto& entry) {
+      const auto state = ReadNativeStateObject(read, module, entry.first);
+      if (!state || state > UINT64_MAX - kStateOffModifierNode || (state & 7)) return false;
+      const auto raw = ReadLivePriceImpact(read, state, m_priceModId);
+      uint32_t id = UINT32_MAX;
+      if (!raw || !ValidateLiveStateMarketWriteTarget(read, module, nativeWorld, state + 0x18, &id) ||
+          id != entry.first || m_priceWorld != world.load()) return false;
+      // A vanilla refresh or another mod may already have replaced our value.
+      auto expected = entry.second;
+      std::atomic_ref<int64_t> cache(*reinterpret_cast<int64_t*>(state + 0x60));
+      if (cache.compare_exchange_strong(expected, std::clamp<int64_t>(*raw, 0, 100000))) ++restored;
+      return true;
+    });
+    return restored;
+  }
+
   void Clear() {
     std::lock_guard<std::mutex> lock(m_mutex);
     ++m_generation;
@@ -207,6 +264,9 @@ class EconomyWriteRegistry {
   }
  private:
   mutable std::mutex m_mutex;
+  uint64_t m_priceWorld = 0, m_nativeWorld = 0;
+  uint16_t m_priceModId = 0xFFFF;
+  std::map<uint32_t, int64_t> m_written;
   EconomySettings m_settings;
   uint64_t m_generation = 0;
   std::shared_ptr<const EconomyWritePlan> m_plan;

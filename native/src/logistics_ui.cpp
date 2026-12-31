@@ -208,7 +208,7 @@ LogisticsDocument BuildLogisticsDocument(const EconomySnapshot& snapshot,const N
       cap.settledTransportDemand+=double(o.plannedTransportFixed)/100000.0;
       // Weight market LA by the same shippable demand that each state uses.
       // A state badge still shows its own damped value when its demand vanishes.
-      const double w=filter.kind==FreightViewKind::State?1.0:std::max(0.0,o.TargetTotal()-o.unmet.upstreamShortage);
+      const double w=filter.kind==FreightViewKind::State?1.0:ShippableTarget(o.FulfilledTotal(),o.unmet);
       weightedRawLa+=o.rawLa*w;
       weightedDampedLa+=o.dampedLa*w;
       cap.priceDelta+=o.priceDelta*w;
@@ -282,7 +282,7 @@ static std::string FormatScopeCapacityTooltip(const ScopeCapacitySummary& c,bool
   tip+=(en?"\nTransport orders (model)  Needed ":"\n运力买单（模型估算）  需求 ")+CompactQuantity(c.estimatedTransportDemand);
   tip+=(en?" / planned ":" / 计划 ")+CompactQuantity(c.settledTransportDemand);
   if(c.scheme3ACount)tip+=en?" (limited)":"（已限额）";
-  if(state || c.targetTotal-u.upstreamShortage>1e-12){
+  if(state || ShippableTarget(c.fulfilledTotal,u)>1e-12){
     char price[160];
     std::snprintf(price,sizeof(price),en?"\nPrice impact %.1f%% (%+.1f pp) | Weight %.1f%%":"\n价格影响 %.1f%%（修正 %+.1f 个百分点） | 权重 %.1f%%",
         c.finalPriceImpact*100,c.priceDelta*100,c.effectivePriceWeight*100);

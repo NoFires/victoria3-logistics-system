@@ -169,6 +169,7 @@ uint64_t HashNativeTrade(uint64_t hash, const NativeWorldTradeSnapshot& trade) {
     value(cap->state);
     value(cap->world);
     value(cap->priceImpactModId);
+    value(cap->capacityUnreliable);
     value(cap->grossInfrastructureFixed);
     value(cap->railInfrastructureFixed);
     value(cap->infrastructureUsageFixed);

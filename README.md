@@ -146,8 +146,8 @@ Victoria 3\binaries\
 > [!WARNING]
 > **共存前置条件与当前限制**：
 > - **仅搭配 V3 Performance 标准玩家版**：Freight 与 V3 Performance 的 **`-TaskTiming` 性能剖析构建严格不兼容**（双方在 `0x036AF950` / `0x00CB3DD0` 存在重叠入口挂钩）。
-> - **经济写入共存说明**：物流经济写入与 V3 Performance 经济优化路径的联合效果尚未完成实机验证；如测试共存时希望先只看地图可视化，可在 `freight.ini` 中临时设置 `economy_beta=0`、`economy_settle=0`。
-> - **版本与验收提示**：`proxy.cpp` 的 `GetFileVersionInfoByHandle` 64 位参数截断缺陷已在 `v0.1.1` 及之后版本修复并通过隔离加载器回归（含 `version_orig.dll` 改名加载测试），早期 `v0.1` 归档包仍含该缺陷，串联共存请使用 `v0.1.1`+；此外双份静态 MinHook 启动期并发尚未完成实机共存验收，试用前请备份 `binaries\` 与存档。详见[已有其他 version.dll](docs/TROUBLESHOOTING.md#已有其他-versiondll)。
+> - 主干 R305 已与 V3 Performance 0.5.4 完成[单机短程联跑和只读对照](docs/RESULTS.md#r305-经济修复与联合验证)。默认链会推迟 9 秒初始化图形界面，其他启动速度和长期经济效果待验证。仅需只读时，在 `freight.ini` 中设置 `economy_beta=0`、`economy_settle=0`。
+> - **版本与验收提示**：`proxy.cpp` 的 `GetFileVersionInfoByHandle` 64 位参数截断缺陷已在 `v0.1.1` 及之后版本修复并通过隔离加载器回归（含 `version_orig.dll` 改名加载测试），早期 `v0.1` 归档包仍含该缺陷，串联共存请使用 `v0.1.1`+；已发布包未包含 R305 修复，试用前请备份 `binaries\` 与存档。详见[已有其他 version.dll](docs/TROUBLESHOOTING.md#已有其他-versiondll)。
 
 ### 启动与验证
 
@@ -245,7 +245,7 @@ economy_settle=1
 <details>
 <summary><b>如何与 V3 Performance 性能补丁一起使用？</b></summary>
 
-两者默认都占用 `binaries\version.dll`，请通过 **V3 Performance 标准玩家版内置的链式转发**串联：将本包的 `version.dll` 改名为 `binaries\version_orig.dll`（或写入 `binaries\V3Performance\chain_dll.txt`）、放入 `binaries\freight\`，再使用 V3 Performance 的 `version.dll` 与 `Play.exe` 启动。完整步骤、双日志核对方式及前置限制（仅限标准版、不支持 `-TaskTiming` 剖析版、与 V3 Performance 联合经济效果待实机验证）见[与 V3 Performance 共存（链式转发）](#与-v3-performance-共存链式转发)。
+两者默认都占用 `binaries\version.dll`，请通过 **V3 Performance 标准玩家版内置的链式转发**串联：将本包的 `version.dll` 改名为 `binaries\version_orig.dll`（或写入 `binaries\V3Performance\chain_dll.txt`）、放入 `binaries\freight\`，再使用 V3 Performance 的 `version.dll` 与 `Play.exe` 启动。完整步骤、双日志核对方式及前置限制（仅限标准版、不支持 `-TaskTiming` 剖析版、长期联合经济效果待验证）见[与 V3 Performance 共存（链式转发）](#与-v3-performance-共存链式转发)。
 
 </details>
 

@@ -2,6 +2,7 @@
 #include "arrow_geometry.h"
 #include "flow_width.h"
 #include <limits>
+#include <queue>
 #include <unordered_map>
 
 namespace v3 {
@@ -15,6 +16,95 @@ bool Matches(const FreightGood& good,const FreightFilter& filter){
   return (filter.search.empty() || Lower(good.key+" "+good.name).find(Lower(filter.search))!=std::string::npos) &&
       (filter.category.empty() || good.category==filter.category) &&
       (!filter.restrictCategories || std::find(filter.categories.begin(),filter.categories.end(),good.category)!=filter.categories.end());
+}
+
+struct DomesticTrip { size_t flow; uint32_t from,to; };
+
+// One residual pass on the same physical hubs, without reopening any committed allocation.
+bool RerouteTransit(const NativeDomesticModel& dom,const std::vector<DomesticTrip>& trips,
+    const LogisticsCapacityParams& params,const std::vector<StateCapacityInput>& states,
+    LogisticsCapacityReport& report,const std::function<bool()>& cancelled){
+  constexpr double eps=1e-9;
+  if(std::none_of(trips.begin(),trips.end(),[&](const auto& t){return report.flows[t.flow].lostTransitCapacity>eps;}))
+    return true;
+  detail::GateBudgets free;
+  for(const auto& [id,s]:report.states){
+    free.totalRem[id]=std::max(0.0,s.totalCapacity-s.endpointCarried-s.transitCarried);
+    free.seaRem[id]=std::max(0.0,s.seaCapacity.value_or(0.0)-s.seaCarried);
+  }
+  std::map<uint32_t,std::vector<DomesticTrip>> pending;
+  for(const auto& trip:trips){
+    const auto& f=report.flows[trip.flow];
+    if(f.lostTransitCapacity>eps && free.totalRem.at(f.source)>eps && free.totalRem.at(f.destination)>eps)
+      pending[trip.from].push_back(trip);
+  }
+  if(pending.empty())return true;
+
+  std::vector<std::vector<uint32_t>> adjacent;
+  for(uint32_t i=0;i<dom.graphEdges.size();++i){
+    const auto& e=dom.graphEdges[i];
+    const auto last=std::max(e.from,e.to);
+    if(last>=adjacent.size())adjacent.resize(last+1);
+    auto open=[&](uint32_t s){
+      return free.totalRem.contains(s) && free.totalRem.at(s)>eps && (!dom.seaEdges[i] || free.seaRem.at(s)>eps);
+    };
+    if(e.from==e.to || !open(dom.edgeStates[i][0]) || !open(dom.edgeStates[i][1]))continue;
+    adjacent[e.from].push_back(i);adjacent[e.to].push_back(i);
+  }
+  auto other=[](const auto& edge,uint32_t node){return edge.from==node?edge.to:edge.from;};
+  std::vector<detail::NormalizedFlow> alternatives;
+  std::vector<double> distance(adjacent.size());
+  std::vector<uint32_t> parent(adjacent.size());
+  using Step=std::pair<double,uint32_t>;
+  for(const auto& [source,requests]:pending){
+    if(cancelled && cancelled())return false;
+    std::set<uint32_t> targets;
+    for(const auto& trip:requests)targets.insert(trip.to);
+    std::fill(distance.begin(),distance.end(),std::numeric_limits<double>::infinity());
+    std::priority_queue<Step,std::vector<Step>,std::greater<Step>> queue;
+    distance[source]=0;queue.push({0,source});size_t visited=0;
+    while(!queue.empty()){
+      const auto [d,u]=queue.top();queue.pop();
+      if(d>distance[u])continue;
+      if((++visited&255)==0 && cancelled && cancelled())return false;
+      targets.erase(u);if(targets.empty())break;
+      for(auto i:adjacent[u]){
+        const auto& e=dom.graphEdges[i];
+        const auto v=other(e,u);
+        if(d+e.cost+eps>=distance[v])continue;
+        distance[v]=d+e.cost;parent[v]=i;queue.push({distance[v],v});
+      }
+    }
+    for(const auto& trip:requests){
+      if(!std::isfinite(distance[trip.to]))continue;
+      const auto& f=report.flows[trip.flow];
+      detail::NormalizedFlow path{trip.flow,f.good,f.source,f.destination,f.lostTransitCapacity};
+      std::map<uint32_t,bool> visits{{f.source,false},{f.destination,false}};
+      for(uint32_t v=trip.to;v!=source;){
+        const auto i=parent[v];
+        for(auto state:dom.edgeStates[i])visits[state]|=dom.seaEdges[i];
+        v=other(dom.graphEdges[i],v);
+      }
+      for(const auto& [s,sea]:visits)
+        (s==f.source || s==f.destination?path.endpointVisits:path.transitVisits).push_back({s,sea});
+      alternatives.push_back(std::move(path));
+    }
+  }
+  if(alternatives.empty())return true;
+  const auto extra=detail::RunProgressiveBottleneck(alternatives,free);
+  for(size_t i=0;i<alternatives.size();++i){
+    const auto& path=alternatives[i];
+    auto& f=report.flows[path.originalIndex];
+    const double q=extra.allocated[i];
+    f.allocated+=q;f.lostTransitCapacity-=q;
+    detail::RecordCarried(report,path,q);
+    for(const auto& v:path.endpointVisits){
+      auto& s=report.states.at(v.state);
+      s.unmet.transitCapacityCap=std::max(0.0,s.unmet.transitCapacityCap-q);
+    }
+  }
+  for(const auto& s:states)detail::FinalizeLogisticsState(params,s,report.states.at(s.state));
+  return true;
 }
 } // namespace
 
@@ -133,21 +223,23 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
     }
     std::map<std::pair<uint32_t,uint32_t>,StateEndpointDemand> demandMap;
     std::vector<LogisticsCandidateFlow> capFlows;
+    std::vector<DomesticTrip> domesticTrips;
 
     if(result.domestic){
       const auto& dom=*result.domestic;
       const auto& alloc=dom.allocation;
-      std::map<std::pair<uint32_t,uint32_t>,std::pair<double,double>> marketUnrouted;
+      struct ResidualSide {
+        int64_t total=0,sea=0;
+        std::vector<std::pair<uint32_t,double>> seaShares;
+      };
+      std::map<std::pair<uint32_t,uint32_t>,std::pair<ResidualSide,ResidualSide>> marketUnrouted;
       for(const auto& b:alloc.balances){
-        const double sc=0.001*(freightScale.count(b.good)?freightScale.at(b.good):1.0);
-        const double uExp=double(std::max<int64_t>(0,b.availableExport-b.allocatedExport))*sc;
-        const double uImp=double(std::max<int64_t>(0,b.targetImport-b.allocatedImport))*sc;
-        auto& mu=marketUnrouted[std::make_pair(b.market,b.good)];
-        mu.first+=uExp;
-        mu.second+=uImp;
+        const auto uExp=b.availableExport-b.allocatedExport,uImp=b.targetImport-b.allocatedImport;
+        if(!uExp && !uImp)continue;
+        auto& [out,in]=marketUnrouted[{b.market,b.good}];
+        out.total+=uExp;in.total+=uImp;
+        if(seaConnectedStates.count(b.state)){out.sea+=uExp;in.sea+=uImp;}
       }
-      struct SeaResidualEndpoint { uint32_t state=0; double matched=0.0; };
-      std::map<std::pair<uint32_t,uint32_t>,std::pair<std::vector<SeaResidualEndpoint>,std::vector<SeaResidualEndpoint>>> marketSeaPool;
       for(const auto& b:alloc.balances){
         if(!knownCapStates.count(b.state))continue;
         const double rawSc=freightScale.count(b.good)?freightScale.at(b.good):1.0;
@@ -157,47 +249,35 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
         d.state=b.state;d.good=b.good;
         d.targetOut+=double(std::max<int64_t>(0,b.availableExport))*sc;
         d.targetIn+=double(std::max<int64_t>(0,b.targetImport))*sc;
-        const double uExp=double(std::max<int64_t>(0,b.availableExport-b.allocatedExport))*sc;
-        const double uImp=double(std::max<int64_t>(0,b.targetImport-b.allocatedImport))*sc;
-        const auto mg=std::make_pair(b.market,b.good);
-        const auto& [totExp,totImp]=marketUnrouted.at(mg);
-        const double disc=std::min(totExp,totImp);
-        if(totExp>1e-12 && uExp>0.0){
-          const double share=uExp/totExp;
-          const double matchedExp=disc*share;
-          d.upstreamShortageOut+=std::max(0.0,totExp-totImp)*share;
-          if(seaConnectedStates.count(b.state))marketSeaPool[mg].first.push_back({b.state,matchedExp});
-          else d.disconnectedOut+=matchedExp;
-        }
-        if(totImp>1e-12 && uImp>0.0){
-          const double share=uImp/totImp;
-          const double matchedImp=disc*share;
-          d.upstreamShortageIn+=std::max(0.0,totImp-totExp)*share;
-          if(seaConnectedStates.count(b.state))marketSeaPool[mg].second.push_back({b.state,matchedImp});
-          else d.disconnectedIn+=matchedImp;
-        }
+        const auto uExp=b.availableExport-b.allocatedExport,uImp=b.targetImport-b.allocatedImport;
+        if(!uExp && !uImp)continue;
+        auto& [out,in]=marketUnrouted.at({b.market,b.good});
+        const auto paired=std::min(out.total,in.total),routable=std::min(out.sea,in.sea);
+        // Match eligible ports first so isolated orders cannot reserve their counterparts.
+        auto account=[&](ResidualSide& side,int64_t units,double& disconnected,double& shortage){
+          if(!units)return;
+          double remaining=double(units);
+          if(routable && seaConnectedStates.count(b.state)){
+            const double share=double(units)/side.sea;
+            side.seaShares.emplace_back(b.state,share);
+            remaining=double(side.sea-routable)*share;
+          }
+          if(side.total==routable)return;
+          const double share=remaining/(side.total-routable);
+          disconnected+=double(paired-routable)*share*sc;
+          shortage+=double(side.total-paired)*share*sc;
+        };
+        account(out,uExp,d.disconnectedOut,d.upstreamShortageOut);
+        account(in,uImp,d.disconnectedIn,d.upstreamShortageIn);
       }
       // Route intra-market custom-union maritime residual across sea-connected ports (gated by C_sea).
-      for(const auto& [mg,pool]:marketSeaPool){
-        double seaExp=0.0,seaImp=0.0;
-        for(const auto& e:pool.first)seaExp+=e.matched;
-        for(const auto& i:pool.second)seaImp+=i.matched;
-        const double seaRoutable=std::min(seaExp,seaImp);
-        for(const auto& e:pool.first){
-          if(seaExp>1e-12)demandMap[std::make_pair(e.state,mg.second)].disconnectedOut+=std::max(0.0,seaExp-seaRoutable)*(e.matched/seaExp);
-        }
-        for(const auto& i:pool.second){
-          if(seaImp>1e-12)demandMap[std::make_pair(i.state,mg.second)].disconnectedIn+=std::max(0.0,seaImp-seaRoutable)*(i.matched/seaImp);
-        }
-        if(seaRoutable<=1e-9 || seaExp<=1e-12 || seaImp<=1e-12)continue;
-        for(const auto& e:pool.first){
-          for(const auto& i:pool.second){
-            const double q=seaRoutable*(e.matched/seaExp)*(i.matched/seaImp);
-            if(q<=1e-9)continue;
-            LogisticsCandidateFlow cf;
-            cf.good=mg.second;cf.source=e.state;cf.destination=i.state;cf.quantity=q;
-            cf.visits={{e.state,true},{i.state,true}};
-            capFlows.push_back(std::move(cf));
+      for(const auto& [mg,pool]:marketUnrouted){
+        const auto& [out,in]=pool;
+        const double routable=double(std::min(out.sea,in.sea))*0.001*freightScale.at(mg.second);
+        for(const auto& [source,exportShare]:out.seaShares){
+          for(const auto& [destination,importShare]:in.seaShares){
+            const double q=routable*exportShare*importShare;
+            capFlows.push_back({mg.second,source,destination,q,{{source,true},{destination,true}}});
           }
         }
       }
@@ -227,6 +307,12 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
           appendVisit(stB,sea);
         }
         appendVisit(s.destination,false);
+        if(!s.route.empty() && cf.visits.size()>2){
+          const auto& a=dom.graphEdges.at(s.route.front().id);
+          const auto& b=dom.graphEdges.at(s.route.back().id);
+          domesticTrips.push_back({capFlows.size(),s.route.front().forward?a.from:a.to,
+                                                  s.route.back().forward?b.to:b.from});
+        }
         capFlows.push_back(std::move(cf));
       }
     }
@@ -259,6 +345,9 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
     std::string capErr;
     auto capReport=EvaluateLogisticsCapacity(trade.capacityParams,capStates,capDemands,capFlows,&capErr);
     if(!capReport)return fail(capErr.empty()?"logistics capacity evaluation failed":capErr.c_str());
+    if(!domesticTrips.empty() &&
+       !RerouteTransit(*result.domestic,domesticTrips,trade.capacityParams,capStates,*capReport,cancelled))
+      return fail("cancelled");
     result.capacity=std::make_shared<const LogisticsCapacityReport>(std::move(*capReport));
   }
   if(error)error->clear();return result;

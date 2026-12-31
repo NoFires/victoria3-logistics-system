@@ -56,6 +56,7 @@ int main() {
     sea.stateHubs={{10,true},{30,false}};
     original.geometry=std::make_shared<const NativeSplineNetwork>(geometry);
     original.seaGeography=std::make_shared<const NativeSeaGeography>(sea);
+    original.stateCapacities={{.state=10}};
     FreightEngine identity(Geo());auto snapshot=Snapshot();
     auto set=[&](const auto& trade){snapshot.nativeTrade=std::make_shared<const NativeWorldTradeSnapshot>(trade);
       Check(identity.SetSnapshot(snapshot),"same-revision native content accepted");return identity.SnapshotFingerprint();};
@@ -82,6 +83,7 @@ int main() {
       trade.seaGeography=std::make_shared<const NativeSeaGeography>(std::move(geography));
       Check(set(trade)!=baseline,why);Check(set(original)==baseline,"original owned content restores its original identity");
     };
+    changed([](auto& t,auto&,auto&){t.stateCapacities[0].capacityUnreliable=true;},"capacity reliability invalidates cached plans");
     changed([](auto& t,auto&,auto&){++t.statePairs[0].goods[0].valueFixed;},"one native 1e-5 quantity change invalidates cached statistics");
     changed([](auto& t,auto&,auto&){++t.groupPairs[0].goods[0].valueFixed;},"independent grouped export evidence participates in identity");
     changed([](auto& t,auto&,auto&){t.centers[40]=10;},"current area center change invalidates old cached route association");

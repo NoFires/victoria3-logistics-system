@@ -1389,6 +1389,9 @@ bool Overlay::Install(std::string* error) {
     V3_WARN("native profile not ready; arrow hooks disabled");
   }
 
+  // shortcut: the standard chain lost Present after frame one here. Replace this boot-thread delay once a reliable first-frame signal is available.
+  if (Game::Instance().Ready() && GetModuleHandleW(L"version_orig.dll")) Sleep(9000);
+
   // Build a throwaway swap chain to resolve IDXGISwapChain::Present. This runs on
   // the bootstrap thread, never under the loader lock.
   WNDCLASSEXW wc{};
@@ -2723,14 +2726,15 @@ void __fastcall Overlay::StateUpdateAccessAndImpactThunk(void* stateMarketData) 
   const GoodsMemoryReader directRead = ReadEconomyField;
   uint32_t stateId = UINT32_MAX;
   if (!ValidateLiveStateMarketWriteTarget(directRead, module, plan->nativeWorld, smd, &stateId)) return;
-  const auto it = plan->states.find(stateId);
-  if (it == plan->states.end()) return;
-  uint64_t modNode = 0;
-  if (!directRead(smd - 0x18 + kStateOffModifierNode, &modNode, sizeof(modNode)) || !modNode) return;
-  const auto raw = ReadNativeModifierValue(directRead, modNode + 0x10, plan->priceImpactModId);
-  if (!raw || plan != self.m_economyWrites.CurrentPlan(self.m_economyWorld, self.m_snapshotMailbox)) return;
-  *reinterpret_cast<int64_t*>(smd + 0x48) = ApplyControlledPriceImpactFixed(*raw, it->second);
-  self.m_priceWriteCalls.fetch_add(1, std::memory_order_relaxed);
+  const auto raw = ReadLivePriceImpact(directRead, smd - 0x18, plan->priceImpactModId);
+  if (!raw) return;
+  try {
+    if (self.m_economyWrites.CommitPrice(plan, self.m_economyWorld, self.m_snapshotMailbox,
+                                         stateId, *raw, *reinterpret_cast<int64_t*>(smd + 0x48)))
+      self.m_priceWriteCalls.fetch_add(1, std::memory_order_relaxed);
+  } catch (const std::bad_alloc&) {
+    V3_WARN("price tracking unavailable; skipping write");
+  }
 }
 
 void __fastcall Overlay::StateRebuildOrdersThunk(void* stateMarketData, uint8_t flag) {
@@ -2980,6 +2984,8 @@ void Overlay::CopyAtNativeScopeEnd(uint64_t caller) {
   }
   if(m_snapshotMailbox.Publish(request,copy)) {
     m_lastNativeAttemptPublished.store(true);
+    const auto restored = m_economyWrites.RestorePrices(memory, base, m_economyWorld, access->world);
+    if (restored) V3_INFO("restored controlled price impacts: states=%zu", restored);
     V3_INFO("native snapshot copied: thread=%lu world=%llu revision=%llu date=%u states=%zu goods=%zu legacy_orders/rails=not_collected total=%llu ms",
         GetCurrentThreadId(),(unsigned long long)request->world,(unsigned long long)revision,
         copy->identity.date,copy->states.size(),copy->catalog.goods.size(),(unsigned long long)(GetTickCount64()-start));

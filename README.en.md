@@ -145,8 +145,8 @@ Victoria 3\binaries\
 > [!WARNING]
 > **Prerequisites and current caveats**:
 > - **Standard V3 Performance player builds only**: Freight is **strictly incompatible with V3 Performance `-TaskTiming` profiling builds** (overlapping RVA hooks at `0x036AF950` and `0x00CB3DD0`).
-> - **Economy coexistence note**: Combining Freight's economy writes with V3 Performance has not yet been live-tested; if you want read-only visualization while testing coexistence, set `economy_beta=0` and `economy_settle=0` in `freight.ini`.
-> - **Version and live-test status**: The `GetFileVersionInfoByHandle` 64-bit parameter-truncation bug in `proxy.cpp` is fixed in `v0.1.1`+ and covered by isolated loader tests (including renamed `version_orig.dll` loading); archived `v0.1` predates the fix, so use `v0.1.1`+ for chaining. End-to-end live coexistence with dual static MinHook startup has not yet been live-tested; back up `binaries\` and saves first. See [docs/en/TROUBLESHOOTING.md](docs/en/TROUBLESHOOTING.md#existing-versiondll).
+> - The unreleased R305 build completed a [short single-player comparison](docs/en/RESULTS.md#r305-economy-and-chain-testing) with V3 Performance 0.5.4. The default chain delays graphics initialization by nine seconds. Startup on other machines and long-term effects remain unverified. For read-only visualization, set `economy_beta=0` and `economy_settle=0` in `freight.ini`.
+> - **Version and live-test status**: The `GetFileVersionInfoByHandle` 64-bit parameter-truncation bug in `proxy.cpp` is fixed in `v0.1.1`+ and covered by isolated loader tests (including renamed `version_orig.dll` loading); archived `v0.1` predates the fix, so use `v0.1.1`+ for chaining. The published package predates R305. Back up `binaries\` and saves first. See [docs/en/TROUBLESHOOTING.md](docs/en/TROUBLESHOOTING.md#existing-versiondll).
 
 ### Launch and Verification
 
@@ -240,7 +240,7 @@ Yes. Single-player price impact (`economy_beta=1`) and local transportation sett
 
 **How do I use this together with V3 Performance?**
 
-Use V3 Performance's (`v0.5.3`+ standard release) built-in chain forwarding: rename this package's `version.dll` to `binaries\version_orig.dll` (or list a custom filename in `binaries\V3Performance\chain_dll.txt`), copy `freight\` into `binaries\`, and launch with V3 Performance's `version.dll` and `Play.exe`. Follow the full setup, dual-log checks, and caveats (standard build only, incompatible with `-TaskTiming` profiling builds, live economy coexistence not yet verified) under [Coexisting with V3 Performance (Chain Forwarding)](#coexisting-with-v3-performance-chain-forwarding).
+Use V3 Performance's (`v0.5.3`+ standard release) built-in chain forwarding: rename this package's `version.dll` to `binaries\version_orig.dll` (or list a custom filename in `binaries\V3Performance\chain_dll.txt`), copy `freight\` into `binaries\`, and launch with V3 Performance's `version.dll` and `Play.exe`. Follow the full setup, dual-log checks, and caveats (standard build only, incompatible with `-TaskTiming` profiling builds, long-term effects still unverified) under [Coexisting with V3 Performance (Chain Forwarding)](#coexisting-with-v3-performance-chain-forwarding).
 
 **How do I customize arrow colors, shaders, or UI text—or open the debug panel?**
 

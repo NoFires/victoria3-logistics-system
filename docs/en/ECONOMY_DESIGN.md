@@ -39,12 +39,14 @@ Railway-generated infrastructure is excluded from the free base pool so it is ne
 3. Each state prioritizes origin/destination flows (`P1`) over pure transit flows (`P2`), which share remaining capacity. Within each tier, flows allocate proportionally to requested volume under constraints and settle only when every state along the route can honor its share. Unused capacity freed by downstream bottlenecks returns to the same pool while unsettled flows keep sharing by original request size.
 4. When multiple flows reserve against each other, flows that do not crowd out endpoint demand settle first. If deadlock persists, constraints dominated by tighter limits are pruned and remaining flows share proportionally under the tightest total or sea cap. Global optimality on arbitrary cyclic networks is unproven.
 
+For railway capacity, use the smaller of actual railway sales and spare statewide transportation supply. Missing railway data blocks capacity and writes for the affected state. Only sea-eligible endpoints share a maritime match. For domestic transit shortfalls the model tries one more route between the same physical endpoints using spare capacity. The map retains the initial route. The access denominator sums delivered volume and physical gaps directly to avoid cancellation in `T - U`.
+
 ## 3. Logistics Access and Price Impact
 
 For each state, `T` is bidirectional send/receive target volume, `A` is bidirectional satisfied volume, and `U` is upstream supply/demand shortfall (no producer or no buyer). Pure transit is excluded from local `LA`. Subtracting `U` avoids double-penalizing supply/demand imbalance.
 
 ```text
-Transportable target H = max(0, T - U)
+Transportable target H = A + disconnected + sea + land + transit gaps
 rawLA                  = 1                              if H <= 1e-12
                        = clamp((A + s) / (H + s), 0, 1) otherwise
 LA                     = clamp(rawLA, prev_LA - step, prev_LA + step)
@@ -71,7 +73,7 @@ The [model](../../native/src/logistics_capacity.h) computes demand and capped pl
 - Total state sales are approximated by summing each building's goods sell volume multiplied by its local price. Extra buy-order value must stay **strictly below 2%**: at matching `1e5` fixed-point scale in the same period, `50 * order_qty * transport_price < total_sales * 100000`. Missing denominators or prices stop orders.
 - When hitting the sales cap or when local `transportation` price is `>= 51`, `P1` orders stop and only `P2` remains within the strict cap. Live injection is also bounded by `max(0, total_sell - max(base_buy, vanilla_rebuilt_total_buy))`.
 - Scheme 3B adds local buy orders only—it does not implement Scheme 3A fee deduction or cross-country transfers. `scheme3ACount` tracks constrained states and does not measure actual railway profit.
-- With both switches OFF at startup, economy write hooks are not installed. Enabling either switch attempts to install both hooks and gates each write against the active plan. Changing settings invalidates existing plans, and both entry points re-check world identity and snapshot revision before fetching a plan and before writing. Disabling both does not force a full-state rewrite and relies on vanilla recalculation; write cessation, buy-order decay, and price-cache recovery are verified separately.
+- With both switches OFF at startup, economy write hooks are not installed. Enabling either switch attempts to install both hooks and gates each write against the active plan. Changing settings invalidates existing plans, and both entry points re-check world identity and snapshot revision before fetching a plan and before writing. When price influence is disabled, the next successful command-boundary snapshot revalidates single-player status, the world and each full state handle. It restores the current clamped vanilla modifier only where the cache still matches Freight's last write in that world. Existing buy orders decay on vanilla rebuilds.
 
 ## 5. Shortfall Causes and Player Counters
 

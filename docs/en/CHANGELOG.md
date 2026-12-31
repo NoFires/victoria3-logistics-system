@@ -4,6 +4,11 @@
 
 Records player-facing and developer-facing changes by milestone. `R` numbers denote project rounds. See [Engine notes](ENGINE_RE_NOTES.md) for supported game versions and [Measured results](RESULTS.md) for current limitations. Licensed under [MIT + No Capture License (MITNC-1.1)](../../LICENSE).
 
+## Unreleased · R305 · 2026-12-31
+
+- Fixed access penalties from rounding, allocation jumps under redundant constraints, railway capacity accounting and sea shares for disconnected states. Domestic transit shortfalls get one additional routing pass.
+- Restore only unchanged Freight price writes in the current world when disabling price influence. Adjust graphics startup for the default V3 Performance chain. See [test coverage](RESULTS.md#r305-economy-and-chain-testing).
+
 ## [v0.1.1](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1.1) · 2026-12-30 · R303
 
 Default-on single-player logistics economy, one-step extract release archive, Win64 CI auto-publishing, `MITNC-1.1` license, and bilingual `docs/en/` alignment.

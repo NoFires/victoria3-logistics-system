@@ -22,6 +22,7 @@ struct NativeStateCapacitySnapshot {
   uint32_t state = 0;
   uint64_t world = 0;
   uint16_t priceImpactModId = 0xFFFF;
+  bool capacityUnreliable = false;
   int64_t grossInfrastructureFixed = 0;
   int64_t railInfrastructureFixed = 0;
   int64_t infrastructureUsageFixed = 0;
@@ -50,14 +51,15 @@ inline bool LookupNativeModifier(const ReadFn& read, uint64_t cmodifierAddr, uin
   std::memcpy(&mask, hdr.data() + 0x14, 4);
   const uint8_t maxProbe = hdr[0x18];
   *outValue = 0;
-  if (!buckets || mask < 0 || mask > (1 << 20)) return true;
+  if (!buckets) return (mask == 0 || mask == -1) && maxProbe == 0;
+  if (mask < 0 || mask > (1 << 20)) return false;
 
   uint32_t h = ((uint32_t(modId & 0xFFu) ^ 0x811C9DC5u) * 0x01000193u);
   h = ((h ^ uint32_t((modId >> 8) & 0xFFu)) * 0x01000193u);
   uint64_t idx = uint64_t(int64_t(int32_t(h)) & int64_t(mask));
   for (uint32_t dist = 1; dist <= uint32_t(maxProbe) + 1 && dist <= 256; ++dist, ++idx) {
     std::array<uint8_t, 24> entry{};
-    if (!read(buckets + idx * 24ull, entry.data(), entry.size())) return false;
+    if (idx > (UINT64_MAX - buckets) / 24 || !read(buckets + idx * 24ull, entry.data(), entry.size())) return false;
     if (entry[4] < dist) break;
     uint16_t key = 0;
     std::memcpy(&key, entry.data() + 8, 2);
@@ -143,10 +145,11 @@ inline StateCapacityInput ToStateCapacityInput(const NativeStateCapacitySnapshot
                                                std::optional<double> previousLa = std::nullopt) {
   StateCapacityInput in;
   in.state = raw.state;
-  in.grossInfrastructure = double(raw.grossInfrastructureFixed) / 100000.0;
+  in.grossInfraFallback = raw.capacityUnreliable;
+  in.grossInfrastructure = raw.capacityUnreliable ? 0.0 : double(raw.grossInfrastructureFixed) / 100000.0;
   in.railInfrastructure = std::max(0.0, double(raw.railInfrastructureFixed) / 100000.0);
   in.infrastructureUsage = std::max(0.0, double(raw.infrastructureUsageFixed) / 100000.0);
-  in.availableTransportSupply = std::max(0.0, double(raw.availableTransportSupplyFixed) / 100000.0);
+  in.availableTransportSupply = raw.capacityUnreliable ? 0.0 : std::max(0.0, double(raw.availableTransportSupplyFixed) / 100000.0);
   in.seaAccessFactor = std::clamp(double(raw.seaAccessFactorFixed) / 100000.0, 0.0, 1.0);
   in.basePriceImpact = double(raw.basePriceImpactFixed) / 100000.0;
   in.scriptPriceModifiers = double(raw.scriptPriceModifiersFixed) / 100000.0;
@@ -209,12 +212,12 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
 
   uint64_t stateBldgsBuckets = 0;
   int32_t stateBldgsMask = -1;
-  field(world + 0x2DB8ull, 0x30, stateBldgsBuckets);
-  field(world + 0x2DB8ull, 0x3C, stateBldgsMask);
+  const bool haveBuildingIndex = field(world, 0x2DB8 + 0x30, stateBldgsBuckets) &&
+      field(world, 0x2DB8 + 0x3C, stateBldgsMask);
 
   auto lookupStateBuildings = [&](uint32_t stateId, std::vector<uint32_t>& handles) {
     handles.clear();
-    if (!stateBldgsBuckets || stateBldgsMask < 0 || stateBldgsMask > (1 << 20)) return;
+    if (!haveBuildingIndex || !stateBldgsBuckets || stateBldgsMask < 0 || stateBldgsMask > (1 << 20)) return false;
     uint32_t h = ((uint32_t(stateId & 0xFFu) ^ 0x811C9DC5u) * 0x01000193u);
     h = ((h ^ uint32_t((stateId >> 8) & 0xFFu)) * 0x01000193u);
     h = ((h ^ uint32_t((stateId >> 16) & 0xFFu)) * 0x01000193u);
@@ -222,8 +225,8 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
     uint64_t idx = uint64_t(int64_t(int32_t(h)) & int64_t(stateBldgsMask));
     for (uint32_t dist = 1; dist <= 256; ++dist, ++idx) {
       std::array<uint8_t, 0x28> entry{};
-      if (!read(stateBldgsBuckets + idx * 0x28ull, entry.data(), entry.size())) return;
-      if (entry[4] < dist) return;
+      if (!field(stateBldgsBuckets, idx * 0x28ull, entry)) return false;
+      if (entry[4] < dist) return true;
       uint32_t key = 0;
       std::memcpy(&key, entry.data() + 8, 4);
       if (key == stateId) {
@@ -232,13 +235,12 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
         std::memcpy(&arrPtr, entry.data() + 0x10, 8);
         std::memcpy(&arrCap, entry.data() + 0x18, 4);
         std::memcpy(&arrCnt, entry.data() + 0x1C, 4);
-        if (arrPtr && arrCnt <= arrCap && arrCnt <= 4096) {
-          handles.resize(arrCnt);
-          if (arrCnt > 0 && !read(arrPtr, handles.data(), arrCnt * 4ull)) handles.clear();
-        }
-        return;
+        if (arrCnt > arrCap || arrCnt > 4096) return false;
+        handles.resize(arrCnt);
+        return !arrCnt || (arrPtr && read(arrPtr, handles.data(), arrCnt * 4ull));
       }
     }
+    return false;
   };
 
   auto readBldgObj = [&](uint32_t handle) -> uint64_t {
@@ -254,18 +256,18 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
     return obj;
   };
 
-  auto readBldgSellGood = [&](uint32_t handle, uint32_t goodIdx) -> int64_t {
+  auto readBldgSellGood = [&](uint32_t handle, uint32_t goodIdx) -> std::optional<int64_t> {
     const uint32_t slot = handle & 0xFFFFFFu;
-    if (!bldgEconChunks || !bldgEconMasks || slot >= bldgEconCount || goodIdx >= goodCount) return 0;
+    if (!bldgEconChunks || !bldgEconMasks || slot >= bldgEconCount || goodIdx >= goodCount) return std::nullopt;
     uint32_t maskWord = 0;
-    if (!field(bldgEconMasks, uint64_t(slot >> 5) * 4ull, maskWord)) return 0;
-    if (!(maskWord & (uint32_t(1) << (slot & 0x1Fu)))) return 0;
+    if (!field(bldgEconMasks, uint64_t(slot >> 5) * 4ull, maskWord) ||
+        !(maskWord & (uint32_t(1) << (slot & 0x1Fu)))) return std::nullopt;
     uint64_t chunkPtr = 0;
-    if (!field(bldgEconChunks, uint64_t(slot >> 10) * 8ull, chunkPtr) || !chunkPtr) return 0;
+    if (!field(bldgEconChunks, uint64_t(slot >> 10) * 8ull, chunkPtr) || !chunkPtr) return std::nullopt;
     detail::GoodsValues sell;
     if (!detail::ReadGoodsCounterValues(
             read, chunkPtr + uint64_t(slot & 0x3FFu) * 0xB0ull + 0x50ull, goodCount, sell)) {
-      return 0;
+      return std::nullopt;
     }
     return sell[goodIdx];
   };
@@ -297,7 +299,9 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
     if (!field(obj, kStateOffModifierNode, modNode) || !modNode ||
         !detail::LookupNativeModifier(read, modNode + 0x10, modPriceImpact, &rawPriceImpactFixed) ||
         !detail::LookupNativeModifier(read, modNode + 0x10, modInfraMult, &rawInfraMultFixed)) {
-      return fail("unreadable CState modifier node");
+      row.capacityUnreliable = true;
+      out.push_back(row);
+      continue;
     }
 
     // Read runtime base_values price_impact from direct static modifier list [modNode + 0x50].
@@ -310,12 +314,17 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
       uint64_t mod0 = 0;
       if (field(directData, 0x00, scale0) && field(directData, 0x20, mod0) && mod0 && scale0 > 0) {
         int64_t val0 = 0;
-        if (detail::LookupNativeModifier(read, mod0, modPriceImpact, &val0) && val0 > 0) {
-          row.basePriceImpactFixed = (val0 * scale0) / 100000;
+        if (!detail::LookupNativeModifier(read, mod0, modPriceImpact, &val0)) {
+          row.capacityUnreliable = true;
+        } else if (val0 > 0) {
+          const auto base = __int128(val0) * scale0 / 100000;
+          if (base > 100000) row.capacityUnreliable = true;
+          else row.basePriceImpactFixed = int64_t(base);
         }
       }
     }
-    row.scriptPriceModifiersFixed = rawPriceImpactFixed - row.basePriceImpactFixed;
+    if (rawPriceImpactFixed < INT64_MIN + row.basePriceImpactFixed) row.capacityUnreliable = true;
+    else row.scriptPriceModifiersFixed = rawPriceImpactFixed - row.basePriceImpactFixed;
 
     const bool haveBldgSell = detail::ReadGoodsCounterValues(read, obj + 0x1D0, goodCount, bldgSell);
     const bool haveTotalSell = detail::ReadGoodsCounterValues(read, obj + 0xD0, goodCount, totalSell);
@@ -329,71 +338,82 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
       row.stateOutputValueFixed = detail::BuildingSalesFixed(bldgSell, localPrices, goodCount);
     }
 
-    std::set<uint64_t> railModNodes;
-    int64_t railTransSell = 0;
-    bool hasRailwayBuilding = false;
-    lookupStateBuildings(s.id, stateBldgs);
-    for (uint32_t bh : stateBldgs) {
-      const uint64_t bObj = readBldgObj(bh);
-      if (!bObj) continue;
-      uint64_t bType = 0;
-      int32_t level = 0;
-      if (!field(bObj, 0xF0, bType) || !bType || !field(bObj, 0xE8, level) || level <= 0) continue;
-      std::string bKey;
-      if (!detail::ReadPdxShortString(read, bType + 0x18, &bKey) || bKey != "building_railway") continue;
-      hasRailwayBuilding = true;
+    // A state's spare transportation is only a ceiling, never a substitute for railway sales.
+    auto readRailCapacity = [&]() {
+      if (!lookupStateBuildings(s.id, stateBldgs)) return false;
+      std::set<uint32_t> railways;
+      int64_t railTransSell = 0, railInfraRawAdd = 0;
+      for (uint32_t bh : stateBldgs) {
+        const uint64_t bObj = readBldgObj(bh);
+        int32_t level = 0;
+        if (!bObj || !field(bObj, 0xE8, level)) return false;
+        if (level <= 0) continue;
+        uint64_t bType = 0;
+        std::string bKey;
+        if (!field(bObj, 0xF0, bType) || !bType || !detail::ReadPdxShortString(read, bType + 0x18, &bKey)) return false;
+        if (bKey != "building_railway" || !railways.insert(bh).second) continue;
+        if (transGoodId < goodCount) {
+          const auto sales = readBldgSellGood(bh, transGoodId);
+          if (!sales || *sales > INT64_MAX - railTransSell) return false;
+          railTransSell += *sales;
+        }
+
+        uint64_t holder = 0;
+        std::array<uint64_t, 8> nodes{};
+        if (!field(bObj, 0x260, holder) || !field(holder, 0x40, nodes)) return false;
+        auto findChild = [&](uint64_t parent, auto matches, uint64_t& child, int64_t& scale) {
+          uint64_t data = 0;
+          uint32_t cap = 0, count = 0;
+          if (!field(parent, 0x1B8, data) || !field(parent, 0x1C0, cap) ||
+              !field(parent, 0x1C4, count) || count > cap || count > 4096) return false;
+          for (uint32_t i = 0; i < count; ++i) {
+            const uint64_t offset = uint64_t(i) * 0x28;
+            uint64_t candidate = 0;
+            if (!field(data, offset + 0x20, candidate)) return false;
+            if (candidate <= 0x10000 || !matches(candidate)) continue;
+            if (child || !field(data, offset, scale)) return false;
+            child = candidate;
+          }
+          return child != 0;
+        };
+        uint64_t child = 0;
+        int64_t scale = 0, parentScale = 100000, infra = 0;
+        if (!findChild(modNode, [&](uint64_t n) {
+#if defined(FREIGHT_PROFILE_1153)
+              if (n == modNode + 0x320) return true;
+#endif
+              return std::find(nodes.begin(), nodes.end(), n) != nodes.end();
+            }, child, scale)) return false;
+#if defined(FREIGHT_PROFILE_1153)
+        // 1.15.3 groups building contributions under the state's aggregate modifier.
+        if (child == modNode + 0x320) {
+          const auto parent = child;
+          parentScale = scale;
+          child = 0;
+          if (!nodes[2] || !findChild(parent, [&](uint64_t n) { return n == nodes[2] + 0x320; },
+                                     child, scale)) return false;
+        }
+#endif
+        if (child > UINT64_MAX - 0x10 ||
+            !detail::LookupNativeModifier(read, child + 0x10, modInfraAdd, &infra)) return false;
+        if (infra <= 0 || scale <= 0 || parentScale <= 0) continue;
+        const auto base = __int128(infra) * scale / 100000;
+        if (base > INT64_MAX) return false;
+        const auto add = base * parentScale / 100000;
+        if (add > INT64_MAX - railInfraRawAdd) return false;
+        railInfraRawAdd += int64_t(add);
+      }
+      const auto mult = std::max<__int128>(0, __int128(100000) + rawInfraMultFixed);
+      const auto railInfra = (railInfraRawAdd * mult + 50000) / 100000;
+      if (railInfra > INT64_MAX) return false;
+      row.railInfrastructureFixed = int64_t(railInfra);
       if (transGoodId < goodCount) {
-        railTransSell += readBldgSellGood(bh, transGoodId);
+        const auto spare = std::max<int64_t>(0, totalSell[transGoodId] - vanillaBuy[transGoodId]);
+        row.availableTransportSupplyFixed = std::min(railTransSell, spare);
       }
-      uint64_t holder = 0;
-      if (field(bObj, 0x260, holder) && holder) {
-        for (uint64_t off = 0x40; off <= 0x78; off += 8) {
-          uint64_t ptr = 0;
-          if (field(holder, off, ptr) && ptr > 0x10000) railModNodes.insert(ptr);
-        }
-      }
-    }
-
-    int64_t railInfraRawAdd = 0;
-    if (!railModNodes.empty()) {
-      uint64_t childData = 0;
-      uint32_t childCap = 0, childCnt = 0;
-      if (field(modNode, 0x1B8, childData) && field(modNode, 0x1C0, childCap) &&
-          field(modNode, 0x1C4, childCnt) && childData && childCnt <= childCap && childCnt <= 4096) {
-        for (uint32_t i = 0; i < childCnt; ++i) {
-          int64_t cScale = 0;
-          uint64_t cNode = 0;
-          if (!field(childData + uint64_t(i) * 0x28ull, 0x00, cScale) ||
-              !field(childData + uint64_t(i) * 0x28ull, 0x20, cNode) || !cNode) {
-            continue;
-          }
-          if (railModNodes.count(cNode)) {
-            int64_t cInfra = 0;
-            if (detail::LookupNativeModifier(read, cNode + 0x10, modInfraAdd, &cInfra) && cInfra > 0 && cScale > 0) {
-              railInfraRawAdd += (cInfra * cScale) / 100000;
-            }
-          }
-        }
-      }
-    }
-    const int64_t netStateBldgTrans =
-        (transGoodId < goodCount) ? std::max<int64_t>(0, totalSell[transGoodId] - vanillaBuy[transGoodId]) : 0;
-    if (railInfraRawAdd == 0 && hasRailwayBuilding) {
-      railInfraRawAdd = railTransSell > 0 ? railTransSell : netStateBldgTrans;
-    }
-    const double multFactor = std::max(0.0, 1.0 + double(rawInfraMultFixed) / 100000.0);
-    row.railInfrastructureFixed = static_cast<int64_t>(std::llround(double(railInfraRawAdd) * multFactor));
-
-    if (transGoodId < goodCount) {
-      if (!stateBldgsBuckets) {
-        row.availableTransportSupplyFixed = netStateBldgTrans;
-      } else if (hasRailwayBuilding) {
-        row.availableTransportSupplyFixed =
-            railTransSell > 0 ? std::min(railTransSell, netStateBldgTrans) : netStateBldgTrans;
-      } else {
-        row.availableTransportSupplyFixed = 0;
-      }
-    }
+      return true;
+    };
+    row.capacityUnreliable = row.capacityUnreliable || !readRailCapacity();
     out.push_back(row);
   }
 

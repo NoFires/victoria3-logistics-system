@@ -115,6 +115,11 @@ struct StateCapacityOutcome {
   double FulfilledTotal() const { return fulfilledIn + fulfilledOut; }
 };
 
+// Subtracting a prorated shortage from the target can invent a tiny demand and zero LA.
+inline double ShippableTarget(double fulfilled, const UnmetBreakdown& unmet) {
+  return fulfilled + unmet.disconnected + unmet.seaAccessCap + unmet.landCapacityCap + unmet.transitCapacityCap;
+}
+
 struct FlowCapacityOutcome {
   uint32_t good = 0, source = 0, destination = 0;
   double requested = 0.0;
@@ -234,11 +239,33 @@ inline BottleneckPassResult RunProgressiveBottleneck(
     };
     if (settle()) continue;
 
+    // A looser gate covering a subset of the same routes must not reserve
+    // capacity for endpoints before the tighter gate splits its demand.
+    auto redundant = [&](const Gate& gate) {
+      // Any covering gate must occur on the first pending route.
+      const auto& first = flows[gate.visits.front().first];
+      auto covers = [&](const LogisticsStateVisit& v) {
+        for (bool sea : {false, true}) {
+          if (sea && !v.usesSeaGate) break;
+          const auto it = gates.find({v.state, sea});
+          if (it == gates.end() || it->second.remaining >= gate.remaining) continue;
+          const auto& routes = it->second.visits;
+          if (routes.size() >= gate.visits.size() &&
+              std::includes(routes.begin(), routes.end(), gate.visits.begin(), gate.visits.end(),
+                            [](const auto& a, const auto& b) { return a.first < b.first; })) return true;
+        }
+        return false;
+      };
+      return std::any_of(first.endpointVisits.begin(), first.endpointVisits.end(), covers) ||
+             std::any_of(first.transitVisits.begin(), first.transitVisits.end(), covers);
+    };
     // In a cycle, first serve routes that can advance without displacing
     // another state's pending endpoint demand.
     std::fill(share.begin(), share.end(), 1.0);
     for (const auto& [key, gate] : gates) {
-      if (std::any_of(gate.visits.begin(), gate.visits.end(), [](const auto& v) { return !v.second; }))
+      if (gate.rate[1] < 1.0 &&
+          std::any_of(gate.visits.begin(), gate.visits.end(), [](const auto& v) { return !v.second; }) &&
+          !redundant(gate))
         for (const auto& [i, transit] : gate.visits) if (transit) share[i] = -1.0;
     }
     for (auto& [key, gate] : gates) {
@@ -248,18 +275,7 @@ inline BottleneckPassResult RunProgressiveBottleneck(
       for (const auto& [i, transit] : gate.visits) share[i] = std::min(share[i], gate.rate[0]);
     }
     if (settle()) continue;
-
-    // Drop redundant constraints before breaking a cycle. An unrelated
-    // destination may tie for the lowest ratio without causing the conflict.
-    auto byFlow = [](const auto& a, const auto& b) { return a.first < b.first; };
-    if (std::erase_if(gates, [&](const auto& entry) {
-          const auto& gate = entry.second;
-          return std::any_of(gates.begin(), gates.end(), [&](const auto& other) {
-            const auto& routes = other.second.visits;
-            return gate.remaining > other.second.remaining && gate.visits.size() <= routes.size() &&
-                   std::includes(routes.begin(), routes.end(), gate.visits.begin(), gate.visits.end(), byFlow);
-          });
-        })) continue;
+    if (std::erase_if(gates, [&](const auto& entry) { return redundant(entry.second); })) continue;
 
     // Cyclic reservations: the tightest physical gate can grant this fraction
     // to all its routes without exceeding any other total or sea budget.
@@ -270,6 +286,68 @@ inline BottleneckPassResult RunProgressiveBottleneck(
     }
   }
   return res;
+}
+
+inline void RecordCarried(LogisticsCapacityReport& report, const NormalizedFlow& flow, double amount) {
+  report.states.at(flow.source).fulfilledOut += amount;
+  report.states.at(flow.destination).fulfilledIn += amount;
+  for (const auto& v : flow.endpointVisits) {
+    auto& st = report.states.at(v.state);
+    st.endpointCarried += amount;
+    if (v.usesSeaGate) st.seaCarried += amount;
+  }
+  for (const auto& v : flow.transitVisits) {
+    auto& st = report.states.at(v.state);
+    st.transitCarried += amount;
+    if (v.usesSeaGate) st.seaCarried += amount;
+  }
+}
+
+inline void FinalizeLogisticsState(const LogisticsCapacityParams& params,
+                                   const StateCapacityInput& inp, StateCapacityOutcome& st) {
+  const double totalUsed = st.endpointCarried + st.transitCarried;
+  st.baseCarried = std::min(totalUsed, st.baseCapacity);
+  st.railCarried = std::max(0.0, totalUsed - st.baseCapacity);
+  st.estimatedTransportDemand =
+      std::min(std::max(0.0, inp.availableTransportSupply), st.railCarried * params.transportPerFreight);
+
+  const double freeBaseAfterP1 = std::max(0.0, st.baseCapacity - st.endpointCarried);
+  const double p2RailCarried = std::max(0.0, st.transitCarried - freeBaseAfterP1);
+  auto fixedDemand = [](double amount) -> int64_t {
+    const double scaled = amount * 100000.0;
+    return scaled > 0 && scaled < double(INT64_MAX) ? int64_t(scaled) : 0;
+  };
+  const auto requested = fixedDemand(st.estimatedTransportDemand);
+  st.transitTransportFixed = std::min(requested, fixedDemand(p2RailCarried * params.transportPerFreight));
+  st.plannedTransportFixed = LimitTransportOrderFixed(requested, st.transitTransportFixed,
+                                                     inp.stateOutputValueFixed, inp.localTransPriceFixed);
+  st.transportLimited = st.plannedTransportFixed < requested;
+  st.transportGdpShare = 0.0;
+  if (st.plannedTransportFixed > 0) {
+    st.transportGdpShare = (double(st.plannedTransportFixed) / 100000.0) *
+                           double(inp.localTransPriceFixed) / double(inp.stateOutputValueFixed);
+  }
+
+  const double shippableTarget = ShippableTarget(st.FulfilledTotal(), st.unmet);
+  st.rawLa = (shippableTarget <= 1e-12)
+                 ? 1.0
+                 : std::clamp((st.FulfilledTotal() + params.laSmoothTarget) /
+                                  (shippableTarget + params.laSmoothTarget),
+                              0.0, 1.0);
+  st.dampedLa = inp.previousLa.has_value()
+                    ? std::clamp(st.rawLa, *inp.previousLa - params.maxLaStep,
+                                 *inp.previousLa + params.maxLaStep)
+                    : st.rawLa;
+  st.priceDelta = params.beta * (st.dampedLa - inp.basePriceImpact);
+  const double vanillaImpact = std::clamp(inp.basePriceImpact + inp.scriptPriceModifiers, 0.0, 1.0);
+  if (params.beta == 0.0) {
+    st.finalPriceImpact = vanillaImpact;
+  } else {
+    const double floorImpact = params.beta * params.impactMin;
+    st.finalPriceImpact =
+        std::clamp(inp.basePriceImpact + inp.scriptPriceModifiers + st.priceDelta, floorImpact, 1.0);
+  }
+  st.effectivePriceWeight = inp.vanillaMarketAccess * st.finalPriceImpact;
 }
 
 } // namespace detail
@@ -451,74 +529,17 @@ inline std::optional<LogisticsCapacityReport> EvaluateLogisticsCapacity(
 
     auto& src = out.states.at(nf.source);
     auto& dst = out.states.at(nf.destination);
-    src.fulfilledOut += alloc;
-    dst.fulfilledIn += alloc;
+    detail::RecordCarried(out, nf, alloc);
     src.unmet.seaAccessCap += fo.lostSeaAccess;
     dst.unmet.seaAccessCap += fo.lostSeaAccess;
     src.unmet.landCapacityCap += fo.lostLandCapacity;
     dst.unmet.landCapacityCap += fo.lostLandCapacity;
     src.unmet.transitCapacityCap += fo.lostTransitCapacity;
     dst.unmet.transitCapacityCap += fo.lostTransitCapacity;
-
-    for (const auto& v : nf.endpointVisits) {
-      auto& st = out.states.at(v.state);
-      st.endpointCarried += alloc;
-      if (v.usesSeaGate) st.seaCarried += alloc;
-    }
-    for (const auto& v : nf.transitVisits) {
-      auto& st = out.states.at(v.state);
-      st.transitCarried += alloc;
-      if (v.usesSeaGate) st.seaCarried += alloc;
-    }
   }
 
   for (auto& [sid, st] : out.states) {
-    const auto& inp = inputByState.at(sid);
-    const double totalUsed = st.endpointCarried + st.transitCarried;
-    st.baseCarried = std::min(totalUsed, st.baseCapacity);
-    st.railCarried = std::max(0.0, totalUsed - st.baseCapacity);
-    st.estimatedTransportDemand =
-        std::min(std::max(0.0, inp.availableTransportSupply), st.railCarried * params.transportPerFreight);
-
-    const double freeBaseAfterP1 = std::max(0.0, st.baseCapacity - st.endpointCarried);
-    const double p2RailCarried = std::max(0.0, st.transitCarried - freeBaseAfterP1);
-    auto fixedDemand = [](double amount) -> int64_t {
-      const double scaled = amount * 100000.0;
-      return scaled > 0 && scaled < double(INT64_MAX) ? int64_t(scaled) : 0;
-    };
-    const auto requested = fixedDemand(st.estimatedTransportDemand);
-    st.transitTransportFixed = std::min(requested, fixedDemand(p2RailCarried * params.transportPerFreight));
-    st.plannedTransportFixed = LimitTransportOrderFixed(requested, st.transitTransportFixed,
-                                                       inp.stateOutputValueFixed, inp.localTransPriceFixed);
-    st.transportLimited = st.plannedTransportFixed < requested;
-    if (st.plannedTransportFixed > 0) {
-      st.transportGdpShare = (double(st.plannedTransportFixed) / 100000.0) *
-                             double(inp.localTransPriceFixed) / double(inp.stateOutputValueFixed);
-    }
-
-    const double target = st.TargetTotal();
-    // Upstream market-wide supply shortages are already priced into MarketPrice; LA measures physical
-    // delivery of shippable freight (Fulfilled + Disconnected + SeaAccessCap + LandCapacityCap + TransitCapacityCap).
-    const double shippableTarget = std::max(0.0, target - st.unmet.upstreamShortage);
-    st.rawLa = (shippableTarget <= 1e-12)
-                   ? 1.0
-                   : std::clamp((st.FulfilledTotal() + params.laSmoothTarget) /
-                                    (shippableTarget + params.laSmoothTarget),
-                                0.0, 1.0);
-    st.dampedLa = inp.previousLa.has_value()
-                      ? std::clamp(st.rawLa, *inp.previousLa - params.maxLaStep,
-                                   *inp.previousLa + params.maxLaStep)
-                      : st.rawLa;
-    st.priceDelta = params.beta * (st.dampedLa - inp.basePriceImpact);
-    const double vanillaImpact = std::clamp(inp.basePriceImpact + inp.scriptPriceModifiers, 0.0, 1.0);
-    if (params.beta == 0.0) {
-      st.finalPriceImpact = vanillaImpact;
-    } else {
-      const double floorImpact = params.beta * params.impactMin;
-      st.finalPriceImpact =
-          std::clamp(inp.basePriceImpact + inp.scriptPriceModifiers + st.priceDelta, floorImpact, 1.0);
-    }
-    st.effectivePriceWeight = inp.vanillaMarketAccess * st.finalPriceImpact;
+    detail::FinalizeLogisticsState(params, inputByState.at(sid), st);
   }
 
   if (error) error->clear();

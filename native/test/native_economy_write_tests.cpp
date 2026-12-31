@@ -235,7 +235,22 @@ int main() {
   put(econ + 0x18, uint64_t(34));
   put(econ + 0x80, econ + 0x200);
   put(econ + 0x200, chunk);
-  counter(chunk + 33 * 0xB0 + 0x50 - stateObj, 0, 1700000);
+  constexpr uint64_t railSales = chunk + 33 * 0xB0 + 0x50;
+  counter(railSales - stateObj, 0, 1700000);
+  constexpr uint64_t holder = 0x200000, child = 0x210000, list = 0x220000, infra = 0x230000;
+  put(railway + 0x260, holder);
+  put(holder + 0x40, std::array<uint64_t, 8>{child});
+  put(node + 0x1B8, list);
+  put(node + 0x1C0, uint32_t(1));
+  put(node + 0x1C4, uint32_t(1));
+  put(list, int64_t(100000));
+  put(list + 0x20, child);
+  put(child + 0x10, std::array<uint8_t, 0x20>{});
+  put(child + 0x18, infra);
+  put(infra, std::array<uint8_t, 24>{});
+  put(infra + 4, uint8_t(1));
+  put(infra + 8, uint16_t(154));
+  put(infra + 16, int64_t(2000000));
   const std::vector<GoodsMetadata> goods{{0, "grain"}, {1, "transportation"}};
   auto decode = [&] {
     return DecodeNativeStateCapacities(read, module, world, {{fullHandle}}, goods, [] { return true; });
@@ -246,6 +261,69 @@ int main() {
   CHECK(capacity.grossInfrastructureFixed == 6400000 && capacity.infrastructureUsageFixed == 2100000);
   CHECK(capacity.localTransPriceFixed == 3000000 && capacity.stateOutputValueFixed == 4000000000LL);
   CHECK(capacity.availableTransportSupplyFixed == 1700000);
+  CHECK(capacity.railInfrastructureFixed == 2000000 && !ToStateCapacityInput(capacity).grossInfraFallback);
+
+  // Other buildings still sell transportation when the railway sells none.
+  counter(railSales - stateObj, 0, 0);
+  const auto zero = decode();
+  CHECK(zero && zero->front().availableTransportSupplyFixed == 0);
+  CHECK(zero->front().railInfrastructureFixed == 2000000 && !ToStateCapacityInput(zero->front()).grossInfraFallback);
+  counter(railSales - stateObj, 0, 1700000);
+  put(infra + 16, int64_t(0));
+  const auto freeRail = decode();
+  CHECK(freeRail && freeRail->front().railInfrastructureFixed == 0);
+  CHECK(freeRail->front().availableTransportSupplyFixed == 1700000 && !ToStateCapacityInput(freeRail->front()).grossInfraFallback);
+  put(infra + 16, int64_t(2000000));
+
+  // Unreadable railway data must not turn all infrastructure and all spare sales into capacity.
+  for (uint64_t at : {world + 0x2DB8 + 0x30, bucket + 0x40, railway + 0x260, list + 0x20,
+                      infra + 16, econ + 0x104, railSales + 0x10000}) {
+    auto missing = mem.extract(at);
+    const auto degraded = decode();
+    CHECK(degraded && degraded->front().availableTransportSupplyFixed == 0);
+    const auto input = ToStateCapacityInput(degraded->front());
+    CHECK(input.grossInfraFallback && input.grossInfrastructure == 0 && input.availableTransportSupply == 0);
+    mem.insert(std::move(missing));
+  }
+#if defined(FREIGHT_PROFILE_1153)
+  // In the live 1.15.3 state tree, a building's contribution is under the aggregate node.
+  constexpr uint64_t nested = 0x240000;
+  put(holder + 0x40, std::array<uint64_t, 8>{0, 0, child - 0x320});
+  put(list + 0x20, node + 0x320);
+  put(list, int64_t(50000));
+  put(node + 0x320 + 0x1B8, nested);
+  put(node + 0x320 + 0x1C0, uint32_t(2));
+  put(node + 0x320 + 0x1C4, uint32_t(2));
+  put(nested + 0x20, child + 0x800);
+  put(nested + 0x28, int64_t(75000));
+  put(nested + 0x48, child);
+  const auto liveRail = decode();
+  CHECK(liveRail && !liveRail->front().capacityUnreliable);
+  CHECK(liveRail->front().railInfrastructureFixed == 750000);
+  CHECK(liveRail->front().availableTransportSupplyFixed == 1700000);
+  put(nested + 0x48, child + 0x400);
+  CHECK(decode()->front().capacityUnreliable);
+#endif
+  put(bucket + 4, uint8_t(0));
+  const auto noBuildings = decode();
+  CHECK(noBuildings && !ToStateCapacityInput(noBuildings->front()).grossInfraFallback);
+  CHECK(noBuildings->front().availableTransportSupplyFixed == 0 && noBuildings->front().railInfrastructureFixed == 0);
+  put(bucket + 4, uint8_t(1));
+
+  CHECK(ReadNativeModifierValue(read, node + 0x10, 153) == 0);
+  put(node + 0x10 + 0x14, int32_t(1 << 21));
+  const auto badModifiers = decode();
+  CHECK(badModifiers && ToStateCapacityInput(badModifiers->front()).grossInfraFallback);
+  const auto partial = EvaluateLogisticsCapacity(params, {states[0], ToStateCapacityInput(badModifiers->front())}, {}, {});
+  CHECK(partial.has_value());
+  const auto safe = BuildEconomyWritePlan(1, world, 3, params, *partial, 153, 1, true, true);
+  CHECK(safe.states.contains(4) && !safe.states.contains(fullHandle));
+  put(node + 0x10 + 0x14, int32_t(0));
+  for (int32_t mask : {-1, 1 << 21}) {
+    put(child + 0x10 + 0x14, mask);
+    CHECK(!ReadNativeModifierValue(read, child + 0x10, 154));
+  }
+  put(child + 0x10 + 0x14, int32_t(0));
   mem.erase(stateObj + ProfileValue(0x1DF0, 0x1DC8));
   CHECK(!decode());
 

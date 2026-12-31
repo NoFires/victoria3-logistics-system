@@ -248,6 +248,17 @@ void TestTransitReallocation() {
         {{1, 3, 2, 100, {}}, {2, 3, 1, 100, {{2}}}}, {40, 0});
   check({{1, 20}, {2, 40}, {3, 40}, {4, 60}},
         {{1, 2, 3, 100, {{4}}}, {2, 1, 4, 100, {{2}}}}, {40, 0});
+  // A caps both shipments through B at 100 combined. Extra capacity at B
+  // cannot change A's split or the competing shipment from C to D.
+  const Flow ab{1, 1, 2, 100, {}}, ac{1, 1, 3, 100, {{2}}};
+  for (double b : {140., 149., 150., 160.}) {
+    check({{1, 100}, {2, b}, {3, 200}}, {ab, ac}, {50, 50});
+    check({{1, 100}, {2, b}, {3, 100}, {4, 200}},
+          {ab, ac, {2, 3, 4, 100, {}}}, {50, 50, 50});
+  }
+  // D can serve all 200 requested. Its local sale must not block A->D->B.
+  check({{1, 100}, {2, 149}, {3, 120}, {4, 200}},
+        {{1, 1, 2, 100, {{4}}}, ac, {2, 4, 3, 100, {}}}, {50, 50, 70});
   const Flow first{1, 1, 3, 100, {{2}}}, second{2, 2, 4, 100, {{5}}};
   check({{1, 100}, {2, 100}, {3, 100}, {4, 100}, {5, 20}}, {first, second}, {80, 20});
   // A downstream limit releases capacity twice. State 2 still prioritises its own shipment.

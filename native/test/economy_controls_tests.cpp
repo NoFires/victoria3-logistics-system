@@ -84,5 +84,82 @@ int main() {
   assert(!currentPlan());
   registry.Configure(EconomySettings{});
   assert(!currentPlan());
+  // A disabled price plan must release its own cache even if vanilla skips this state.
+  const uint64_t module = 0x140000000, root = 0x30000, machine = 0x40000, nativeWorld = 0x50000;
+  const uint64_t db = 0x60000, table = 0x70000, node = 0x80000, bucket = 0x90000;
+  alignas(8) int64_t object[13]{};
+  const auto address = reinterpret_cast<uint64_t>(object);
+  auto& cache = object[12];
+  const uint32_t id = 0x2000005;
+  std::map<uint64_t, uint8_t> memory;
+  auto put = [&](uint64_t offset, auto value) {
+    const auto* p = reinterpret_cast<const uint8_t*>(&value);
+    for (size_t i = 0; i < sizeof(value); ++i) memory[offset + i] = p[i];
+  };
+  GoodsMemoryReader read = [&](uint64_t offset, void* value, size_t length) {
+    for (size_t i = 0; i < length; ++i) {
+      if (!memory.count(offset + i)) return false;
+      static_cast<uint8_t*>(value)[i] = memory.at(offset + i);
+    }
+    return true;
+  };
+  put(module + ProfileValue(0x05C3EF90, 0x05C70D70), root);
+  put(root, module + ProfileValue(0x04689518, 0x046B16E8));
+  put(root + 0x588, uint32_t(4));
+  put(root + 0x608, machine);
+  put(machine + 0x120, nativeWorld);
+  put(machine + 0x148, uint8_t(0));
+  put(module + 0x05C9D6D0, uint32_t(0));
+  put(module + kRvaStateDb, db);
+  put(db + 0x20, table);
+  put(db + 0x2C, uint32_t(6));
+  put(table + 8 + 5 * 16, address);
+  put(address, module + kRvaStateVtable);
+  put(address + 8, id);
+  put(address + kStateOffModifierNode, node);
+  put(node + 0x10, std::array<uint8_t, 32>{});
+  put(node + 0x18, bucket);
+  put(bucket, std::array<uint8_t, 24>{});
+  put(bucket + 4, uint8_t(1));
+  put(bucket + 8, uint16_t(153));
+  put(bucket + 16, int64_t(95000));
+
+  world = request->world;
+  auto priced = std::make_shared<EconomyWritePlan>();
+  priced->world = world.load();
+  priced->nativeWorld = nativeWorld;
+  priced->revision = request->revision;
+  priced->priceImpactModId = 153;
+  priced->priceWriteEnabled = true;
+  priced->beta = 1.0;
+  priced->states[id].priceDeltaFixed = -43901;
+  EconomySettings disabled;
+  disabled.economyBeta = 0;
+  auto restore = [&] {return registry.RestorePrices(read, module, world, nativeWorld);};
+  auto writeThenDisable = [&] {
+    registry.Configure(EconomySettings{});
+    registry.Configuration(changed);
+    assert(registry.SetPlan(priced, changed));
+    cache = 95000;
+    assert(registry.CommitPrice(priced, world, mailbox, id, 95000, cache));
+    assert(cache == 51099 && restore() == 0);
+    registry.Configure(disabled);
+    assert(!registry.CommitPrice(priced, world, mailbox, id, 95000, cache));
+  };
+  writeThenDisable();
+  put(machine + 0x148, uint8_t(1));
+  assert(restore() == 0 && cache == 51099);
+  put(machine + 0x148, uint8_t(0));
+  assert(restore() == 1 && cache == 95000 && restore() == 0);
+  writeThenDisable();
+  cache = 65000;
+  assert(restore() == 0 && cache == 65000);
+  writeThenDisable();
+  put(bucket + 16, int64_t(85000));
+  assert(restore() == 1 && cache == 85000);
+  writeThenDisable();
+  ++world;
+  assert(restore() == 0 && cache == 51099);
+
   std::puts("PASS: default-on economy settings, explicit disable, independent toggles and stale plan rejection");
 }

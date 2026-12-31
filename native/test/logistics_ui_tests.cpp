@@ -1,5 +1,6 @@
 #include "logistics_ui.h"
 #include "logistics_panel.h"
+#include "native_trade_view.h"
 #include <imgui.h>
 #include <algorithm>
 #include <cmath>
@@ -103,6 +104,30 @@ int main() {
         variable(stateRows,"ironroad_state_work_10_grain")=="50" &&
         variable(stateRows,"ironroad_state_work_10_tools")=="20",
         "native state rows publish final input/output work under state and good identity");
+  {
+    LogisticsCapacityParams params;params.beta=1;
+    // Proportional allocation of a pure shortage can leave the state one ULP short.
+    const double shortage=16435.0*(15949.0/16435.0);
+    const StateEndpointDemand demand{10,1,15949,0,shortage};
+    StateCapacityInput local{10,10.0};
+    const auto first=EvaluateLogisticsCapacity(params,{local},{demand},{});
+    Check(first && first->states.at(10).rawLa==1 && first->states.at(10).finalPriceImpact==1,
+          "15949 of 16435 unmatched orders must not collapse access or price impact");
+    local.previousLa=.5;
+    auto report=EvaluateLogisticsCapacity(params,{local},{demand},{});
+    Check(report && report->states.at(10).dampedLa==.6,"an unmatched state still smooths its own access");
+    auto input=snapshot;
+    auto trade=std::make_shared<NativeWorldTradeSnapshot>();trade->states={{10,1,7}};input.nativeTrade=trade;
+    NativeTradeView view;view.world=input.world;view.revision=input.revision;
+    view.capacity=std::make_shared<const LogisticsCapacityReport>(std::move(*report));
+    const auto market=BuildLogisticsDocument(input,view,filter);
+    const auto rows=FormatFreightGoods(&market);
+    Check(variable(rows,"ironroad_access_v1")=="100.0%" &&
+          variable(rows,"ironroad_access_tip_en_v1").find("Price impact")==std::string::npos,
+          "roundoff gives a shortage-only state no market weight or weighted price");
+    const auto blocked=EvaluateLogisticsCapacity(params,{local},{{10,1,15949.001,0,15949,0,.001}},{});
+    Check(blocked && blocked->states.at(10).rawLa==0,"one disconnected milli-order still counts");
+  }
   {
     auto access=stateDocument;
     auto& cap=access.scopeCapacity.emplace();cap.stateCount=1;

@@ -5,6 +5,14 @@
 > [!NOTE]
 > This document records live checks, offline regressions, and performance benchmarks across builds targeting Victoria 3 `1.15.3` (Windows x64). Inline archive identifiers such as `v3-analysis/checkpoints/...` and `perf2-*.json` refer to the author's local, non-public verification archives, not missing files in this repository.
 
+## R305 economy and chain testing
+
+The unreleased build ran on the Steam installation of Victoria 3 1.15.3 with V3 Performance 0.5.4. Both sessions used the same 1836 Great Britain save. For binary hashes and test limits see the [Chinese results](../RESULTS.md#r305-经济修复与联合验证).
+
+- With both settings enabled on day 48, three states placed 113.09483 extra orders. The peak share of state building sales was 1.5033%. Switching to read-only stopped the plan. The next successful command snapshot restored 265 cached price impacts. On day 49 extra orders were zero. Seven states still differed from current vanilla modifiers, compared with six in the read-only run. These counts alone cannot identify the cause. Cross-year recovery and ten-year profitability remain unverified.
+- The standard chain delays the graphics probe by nine seconds on the bootstrap thread. Both sessions showed repeated Present callbacks. Other startup speeds and custom chain names remain untested. The Steam installation and original settings were restored.
+- All 16 targeted C++ suites passed. The historical replay carried 49,077.40 of 109,348.88 requested units with no observed capacity or conservation violations. The previous result was 49,091.85. A single reroute pass does not guarantee optimal allocation.
+
 ## v0.1 · R301 · 2026-12-30
 
 Targets Victoria 3 `1.15.3` on Windows x64. [Build identities](ENGINE_RE_NOTES.md) are kept separate from the earlier R299 samples below.
