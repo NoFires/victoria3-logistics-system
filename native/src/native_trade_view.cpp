@@ -1,12 +1,17 @@
 #include "native_trade_view.h"
 #include "arrow_geometry.h"
 #include "flow_width.h"
+#include <chrono>
 #include <limits>
 #include <queue>
 #include <unordered_map>
 
 namespace v3 {
 namespace {
+uint64_t ElapsedUs(std::chrono::steady_clock::time_point start,
+                   std::chrono::steady_clock::time_point end) {
+  return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(end - start).count());
+}
 bool Add(int64_t& total,int64_t value){
   if(value<0 || total>INT64_MAX-value)return false;total+=value;return true;
 }
@@ -28,7 +33,10 @@ bool RerouteTransit(const NativeDomesticModel& dom,const std::vector<DomesticTri
     const std::function<bool()>& cancelled){
   constexpr double eps=1e-9;
   auto flowFor=[&](const DomesticTrip& t)->const auto& {return report.flows[*carriage[t.shipment].flow];};
-  if(std::none_of(trips.begin(),trips.end(),[&](const auto& t){return flowFor(t).lostTransitCapacity>eps;}))
+  auto needsReroute=[](const FlowCapacityOutcome& f){
+    return f.lostTransitCapacity>eps || f.lostSeaAccess>eps;
+  };
+  if(std::none_of(trips.begin(),trips.end(),[&](const auto& t){return needsReroute(flowFor(t));}))
     return true;
   detail::GateBudgets free;
   for(const auto& [id,s]:report.states){
@@ -38,7 +46,7 @@ bool RerouteTransit(const NativeDomesticModel& dom,const std::vector<DomesticTri
   std::map<uint32_t,std::vector<DomesticTrip>> pending;
   for(const auto& trip:trips){
     const auto& f=flowFor(trip);
-    if(f.lostTransitCapacity>eps && free.totalRem.at(f.source)>eps && free.totalRem.at(f.destination)>eps)
+    if(needsReroute(f) && free.totalRem.at(f.source)>eps && free.totalRem.at(f.destination)>eps)
       pending[trip.from].push_back(trip);
   }
   if(pending.empty())return true;
@@ -99,41 +107,60 @@ bool RerouteTransit(const NativeDomesticModel& dom,const std::vector<DomesticTri
   }
   if(alternatives.empty())return true;
   const auto extra=detail::RunProgressiveBottleneck(alternatives,free);
-  // Only endpoint sea usage competes with another endpoint's request. A detour can
-  // bypass the primary port or use a different one, so charge each branch separately.
+  // Track endpoint (P1) and total (P1+P2) sea usage separately so unrelated P2 transit
+  // detours never alter another flow's P1 endpoint seaAccess/transit loss attribution.
   constexpr uint8_t origin=1,destination=2;
-  std::map<uint32_t,double> seaUsed;
-  auto seaGates=[&](const auto& f,const auto& visits,double amount){
+  std::map<uint32_t,double> seaP1Used,seaUsed;
+  auto seaGates=[&](const auto& f,const auto& endpointVisits,const auto& transitVisits,double amount){
     uint8_t gates=0;
-    for(const auto& v:visits)if(v.usesSeaGate){
+    for(const auto& v:endpointVisits)if(v.usesSeaGate){
       if(v.state==f.source)gates|=origin;
       else if(v.state==f.destination)gates|=destination;
+      seaP1Used[v.state]+=amount;
+      seaUsed[v.state]+=amount;
     }
-    if(gates&origin)seaUsed[f.source]+=amount;
-    if(gates&destination)seaUsed[f.destination]+=amount;
+    for(const auto& v:transitVisits)if(v.usesSeaGate){
+      seaUsed[v.state]+=amount;
+    }
     return gates;
   };
   std::vector<std::pair<uint8_t,uint8_t>> ports(flows.size());
+  std::vector<std::vector<uint32_t>> detourTransitSea(flows.size());
   for(size_t i=0;i<flows.size();++i){
-    const auto gates=seaGates(flows[i],flows[i].visits,report.flows[i].allocated);
+    std::vector<LogisticsStateVisit> ep,tr;
+    for(const auto& v:flows[i].visits){
+      if(v.state==flows[i].source || v.state==flows[i].destination)ep.push_back(v);
+      else tr.push_back(v);
+    }
+    const auto gates=seaGates(flows[i],ep,tr,report.flows[i].allocated);
     ports[i]={gates,gates};
   }
   for(size_t i=0;i<alternatives.size();++i){
     const auto& path=alternatives[i];
     auto& row=carriage[path.originalIndex];
     auto& f=report.flows[*row.flow];
-    const double q=extra.allocated[i];
-    if(q<=0){row.detour.clear();continue;}
+    const double q=std::min(extra.allocated[i],std::max(0.0,f.requested-f.allocated));
+    if(q<=0.0){
+      row.detour.clear();
+      // Keep saturated transit sea states visible even when a blocked detour carried zero.
+      for(const auto& v:path.transitVisits)if(v.usesSeaGate)detourTransitSea[*row.flow].push_back(v.state);
+      continue;
+    }
     row.detourFreight=q;
-    ports[*row.flow].second=seaGates(f,path.endpointVisits,q);
-    f.allocated+=q;
+    ports[*row.flow].second=seaGates(f,path.endpointVisits,path.transitVisits,q);
+    for(const auto& v:path.transitVisits)if(v.usesSeaGate)detourTransitSea[*row.flow].push_back(v.state);
+    f.allocated=std::min(f.requested,f.allocated+q);
     detail::RecordCarried(report,path,q);
   }
   for(auto& [id,s]:report.states)
     s.unmet.seaAccessCap=s.unmet.landCapacityCap=s.unmet.transitCapacityCap=0;
-  auto seaRoom=[&](uint32_t id){
+  auto seaRoom=[&](uint32_t id,bool endpointOnly){
     const auto& s=report.states.at(id);
-    return *s.seaCapacity<s.totalCapacity-eps?std::max(0.0,*s.seaCapacity-seaUsed.at(id)):
+    if(!s.seaCapacity)return std::numeric_limits<double>::infinity();
+    const auto& table=endpointOnly?seaP1Used:seaUsed;
+    const auto it=table.find(id);
+    const double used=it==table.end()?0.0:it->second;
+    return *s.seaCapacity<s.totalCapacity-eps?std::max(0.0,*s.seaCapacity-used):
                                              std::numeric_limits<double>::infinity();
   };
   for(size_t i=0;i<report.flows.size();++i){
@@ -142,63 +169,103 @@ bool RerouteTransit(const NativeDomesticModel& dom,const std::vector<DomesticTri
     double room=f.requested;
     if(primary && detour){
       const auto shared=primary&detour;
-      if(shared&origin)room=std::min(room,seaRoom(f.source));
-      if(shared&destination)room=std::min(room,seaRoom(f.destination));
+      if(shared&origin)room=std::min(room,seaRoom(f.source,true));
+      if(shared&destination)room=std::min(room,seaRoom(f.destination,true));
       // Opposite single-port paths can use their respective spare capacity independently.
-      if(!shared)room=seaRoom(f.source)+seaRoom(f.destination);
+      if(!shared)room=seaRoom(f.source,true)+seaRoom(f.destination,true);
     }
+    for(uint32_t st:detourTransitSea[i])room=std::min(room,seaRoom(st,false));
     detail::RecordCapacityLoss(report,f,room);
   }
   for(const auto& s:states)detail::FinalizeLogisticsState(params,s,report.states.at(s.state));
   return true;
 }
-// Shadow prices only. A single origin quote covers all of its confirmed buyers.
-// Never feed a vanilla blended local goods price or an estimated payment back into orders.
+// Shadow prices only. Uses deterministic milli-order truncation with remainder tracking
+// so a single fractional lot never wipes out confirmed sibling buyers at the same origin.
+// Never feeds vanilla blended local goods prices or estimated payments back into orders.
 void EstimateDomesticQuotes(const EconomySnapshot& snapshot,NativeTradeFacts& facts){
+  const auto quoteStart=std::chrono::steady_clock::now();
   const auto& trade=*snapshot.nativeTrade;
   const auto& dom=*facts.domestic;
   const auto& lots=dom.allocation.shipments;
+  facts.domesticQuoteSummary={};
+  facts.shadowValuation={};
+  facts.shadowValuation.worldEpoch=snapshot.world;
+  facts.shadowValuation.readOnly=true;
   std::map<uint32_t,const FreightGood*> goods;
   bool localService=false;
   for(const auto& g:snapshot.goods){
     goods.emplace(g.id,&g);
     if(g.key=="transportation" && g.localOnly)localService=true;
   }
-  if(!localService || lots.empty())return;
+  if(!localService || lots.empty()){
+    facts.timing.quoteUs+=ElapsedUs(quoteStart,std::chrono::steady_clock::now());
+    return;
+  }
   using Key=std::pair<uint32_t,uint32_t>;
   struct Origin {int64_t sales=0,price=0;bool known=true;};
   std::map<Key,Origin> origins;
   std::vector<int64_t> carried(lots.size());
+  std::vector<bool> lotEstimated(lots.size()),lotMixed(lots.size());
+  std::vector<double> lotRemainder(lots.size());
+  // Count ALL verified carried sales into origin.sales (even if buyerShareFixed < 0)
+  // so sibling confirmed buyers at the same origin are never underpriced.
   for(size_t i=0;i<lots.size();++i){
-    const auto& s=lots[i];const auto& row=facts.domesticCarriage[i];
-    if(dom.buyerShareFixed[i]<0)continue;
+    const auto& s=lots[i];auto& row=facts.domesticCarriage[i];
+    const bool mixed=i<dom.shipmentMixed.size() && dom.shipmentMixed[i];
+    lotMixed[i]=mixed;
+    row.mixedWithInternational=mixed;
     auto& origin=origins[{s.source,s.good}];
     if(!row.flow){origin.known=false;continue;}
     const auto& flow=facts.capacity->flows[*row.flow];
     if(!flow.allocated)continue;
-    auto quantity=CarriedQuantityMilli(s.quantity,flow.requested,flow.allocated);
-    if(!quantity || !Add(origin.sales,*quantity)){origin.known=false;continue;}
-    carried[i]=*quantity;
+    auto det=CarriedQuantityMilliDeterministic(s.quantity,flow.requested,flow.allocated);
+    if(!det)continue; // Do not poison sibling buyers for a single invalid/unrounded lot.
+    lotRemainder[i]=det->remainderMilli;
+    row.remainderMilli=det->remainderMilli;
+    lotEstimated[i]=!det->exact || det->clamped;
+    row.estimated=lotEstimated[i] || mixed;
+    if(det->quantityMilli<=0)continue;
+    if(!Add(origin.sales,det->quantityMilli)){origin.known=false;continue;}
+    carried[i]=det->quantityMilli;
   }
   for(const auto& o:trade.domestic->orders){
     const auto it=origins.find({o.state,o.good});
     if(it==origins.end())continue;
+    const auto gIt=goods.find(o.good);
+    if(gIt==goods.end())continue;
     auto& origin=it->second;
-    const auto& g=*goods.at(o.good);
+    const auto& g=*gIt->second;
     if(!origin.known || !origin.sales || g.fixedPrice || g.localOnly || !g.tradeable ||
-       origin.sales>o.production-o.consumption)continue;
+       g.basePriceFixed<=0 || o.production<o.consumption || origin.sales>o.production-o.consumption)continue;
     origin.price=DomesticPriceFixed(g.basePriceFixed,o.consumption+origin.sales,o.production).value_or(0);
   }
   std::map<uint32_t,int64_t> rates;
   for(const auto& s:trade.stateCapacities)rates.emplace(s.state,s.localTransPriceFixed);
+  auto& summary=facts.domesticQuoteSummary;
+  struct PendingShadow {size_t index;int64_t price,feeFixed;std::vector<ShadowLegReceipt> legs;};
+  std::vector<PendingShadow> shadowLots;
   for(size_t i=0;i<lots.size();++i){
-    if(!carried[i])continue;
     const auto& s=lots[i];auto& row=facts.domesticCarriage[i];
+    const bool noShare=i>=dom.buyerShareFixed.size() || dom.buyerShareFixed[i]<0;
+    if(noShare || !carried[i]){
+      ++summary.skipped;
+      summary.remainderMilli+=row.remainderMilli;
+      if(noShare)++summary.skippedNoShare;
+      else if(!row.flow)++summary.skippedNoRoute;
+      else if(!row.primaryFreight && !row.detourFreight)++summary.skippedEmpty;
+      else ++summary.skippedFractional;
+      continue;
+    }
     const auto price=origins.at({s.source,s.good}).price;
-    if(!price)continue;
+    if(!price){
+      ++summary.skipped;++summary.skippedUnpriced;summary.remainderMilli+=row.remainderMilli;
+      continue;
+    }
     // Trial rate: transportPerFreight services per 100 weighted map units.
     // Price each leg at its two endpoints and round once for the whole shipment.
     double fee=0;
+    std::vector<ShadowLegReceipt> legs;
     auto charge=[&](const auto& path,double freight){
       if(!freight)return true;
       if(path.empty())return false;
@@ -208,20 +275,122 @@ void EstimateDomesticQuotes(const EconomySnapshot& snapshot,NativeTradeFacts& fa
         if(!cost)continue;
         const auto x=rates.find(a),y=rates.find(b);
         if(x==rates.end() || y==rates.end() || x->second<=0 || y->second<=0)return false;
-        fee+=freight*cost*(double(x->second)+double(y->second))*trade.capacityParams.transportPerFreight/200;
+        const double legFee=freight*cost*(double(x->second)+double(y->second))*trade.capacityParams.transportPerFreight/200;
+        fee+=legFee;
+        ShadowLegReceipt rec;
+        rec.edgeId=edge.id;
+        rec.fromState=edge.forward?a:b;
+        rec.toState=edge.forward?b:a;
+        rec.mode=dom.seaEdges[edge.id]?ShadowTransportMode::Coastal:ShadowTransportMode::Road;
+        rec.distance=cost;
+        rec.capacityUsed=freight;
+        rec.feeFixed=std::isfinite(legFee) && legFee>0 && legFee<double(INT64_MAX)?std::llround(legFee):0;
+        rec.operatorKnown=false;
+        rec.simulatedOnly=true;
+        legs.push_back(rec);
       }
       return true;
     };
     if(!charge(s.route,row.primaryFreight) || !charge(row.detour,row.detourFreight) ||
-       !std::isfinite(fee) || fee<0 || fee>=double(INT64_MAX))continue;
+       !std::isfinite(fee) || fee<0 || fee>=double(INT64_MAX)){
+      ++summary.skipped;++summary.skippedUnpriced;summary.remainderMilli+=row.remainderMilli;
+      continue;
+    }
+    const int64_t feeFixed=std::llround(fee);
     // Unknown budgets cannot justify shifting the quoted split or settling cash.
-    row.estimate=QuoteFreight({carried[i],price,std::llround(fee),INT64_MAX,0,dom.buyerShareFixed[i],false});
+    row.estimate=QuoteFreight({carried[i],price,feeFixed,INT64_MAX,0,dom.buyerShareFixed[i],false});
+    row.estimated=lotEstimated[i] || lotMixed[i];
+    if(row.estimate){
+      ++summary.quoted;
+      summary.quantityMilli+=row.estimate->quantityMilli;
+      summary.goodsFixed+=row.estimate->goodsFixed;
+      summary.buyerPaidFixed+=row.estimate->buyerPaidFixed;
+      summary.sellerReceivedFixed+=row.estimate->sellerReceivedFixed;
+      summary.remainderMilli+=row.remainderMilli;
+      if(row.mixedWithInternational)++summary.mixedCount;
+      if(row.estimated)++summary.estimatedCount;
+      shadowLots.push_back({i,price,feeFixed,std::move(legs)});
+    }else{
+      ++summary.skipped;++summary.skippedUnpriced;summary.remainderMilli+=row.remainderMilli;
+    }
   }
+  const auto shadowStart=std::chrono::steady_clock::now();
+  facts.timing.quoteUs+=ElapsedUs(quoteStart,shadowStart);
+  auto& val=facts.shadowValuation;
+  auto satAdd=[](int64_t& dst,int64_t add){
+    const __int128 sum=__int128(dst)+__int128(add);
+    if(sum>INT64_MAX)dst=INT64_MAX;
+    else if(sum<INT64_MIN)dst=INT64_MIN;
+    else dst=int64_t(sum);
+  };
+  auto clampI64=[](__int128 v)->int64_t{
+    if(v>INT64_MAX)return INT64_MAX;
+    if(v<INT64_MIN)return INT64_MIN;
+    return int64_t(v);
+  };
+  struct EntryAcc {
+    __int128 buyerPaidSum=0;
+    __int128 originGoodsSum=0;
+    __int128 shareWeightedSum=0;
+    __int128 qty=0;
+  };
+  std::map<ShadowStateGoodKey,EntryAcc> entryAcc;
+  for(auto& item:shadowLots){
+    const auto& s=lots[item.index];
+    const auto& row=facts.domesticCarriage[item.index];
+    const auto& q=*row.estimate;
+    int64_t legSum=0;
+    for(const auto& leg:item.legs)legSum+=leg.TotalFeeFixed();
+    if(!item.legs.empty() && legSum!=item.feeFixed){
+      int64_t adj=item.feeFixed-legSum;
+      if(adj>0){
+        item.legs.back().feeFixed+=adj;
+      }else{
+        for(auto it=item.legs.rbegin();it!=item.legs.rend() && adj<0;++it){
+          const int64_t take=std::min(it->feeFixed,-adj);
+          it->feeFixed-=take;
+          adj+=take;
+        }
+      }
+    }
+    ShadowLotRecord rec;
+    rec.lotId=item.index+1;
+    rec.market=s.market;rec.good=s.good;rec.source=s.source;rec.destination=s.destination;
+    rec.orderedMilli=s.quantity;rec.carriedMilli=q.quantityMilli;
+    rec.fractionalRemainderMilli=row.remainderMilli;
+    rec.originPriceFixed=item.price;rec.totalFeeFixed=item.feeFixed;
+    rec.dynamicBuyerShareFixed=dom.buyerShareFixed[item.index];
+    rec.rounded=lotEstimated[item.index];
+    rec.estimated=row.estimated;
+    rec.mixedWithInternational=row.mixedWithInternational;
+    rec.simulatedOnly=true;
+    rec.schemes=CompareFreightSchemes(q.quantityMilli,item.price,item.feeFixed,INT64_MAX,0,rec.dynamicBuyerShareFixed);
+    for(const auto& leg:item.legs)satAdd(val.simulatedRevenueByStateFixed[leg.fromState],leg.TotalFeeFixed());
+    rec.legs=std::move(item.legs);
+    val.lots.push_back(std::move(rec));
+    const ShadowStateGoodKey dstKey{s.destination,s.good};
+    auto& acc=entryAcc[dstKey];
+    acc.buyerPaidSum+=__int128(q.buyerPaidFixed);
+    acc.originGoodsSum+=__int128(item.price)*__int128(q.quantityMilli);
+    acc.shareWeightedSum+=__int128(dom.buyerShareFixed[item.index])*__int128(q.quantityMilli);
+    acc.qty+=__int128(q.quantityMilli);
+    auto& entry=val.entries[dstKey];
+    entry.market=s.market;entry.state=s.destination;entry.good=s.good;
+    entry.deliveredMilli=clampI64(acc.qty);
+    entry.originPriceFixed=acc.qty>0?clampI64((acc.originGoodsSum+acc.qty/2)/acc.qty):item.price;
+    entry.landedUnitPriceFixed=acc.qty>0?clampI64((acc.buyerPaidSum*kQuantityScale+acc.qty/2)/acc.qty):item.price;
+    entry.buyerShareFixed=acc.qty>0?clampI64((acc.shareWeightedSum+acc.qty/2)/acc.qty):dom.buyerShareFixed[item.index];
+    entry.estimated=entry.estimated || row.estimated;
+    entry.mixedWithInternational=entry.mixedWithInternational || row.mixedWithInternational;
+    entry.simulatedOnly=true;
+  }
+  facts.timing.shadowUs+=ElapsedUs(shadowStart,std::chrono::steady_clock::now());
 }
 } // namespace
 
 std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& snapshot,
     const std::function<bool()>& cancelled,std::string* error){
+  const auto totalStart=std::chrono::steady_clock::now();
   auto fail=[&](const char* why)->std::optional<NativeTradeFacts>{if(error)*error=why;return {};};
   if(cancelled && cancelled())return fail("cancelled");
   if(!snapshot.world || !snapshot.revision || !snapshot.nativeTrade || !snapshot.nativeTrade->geometry ||
@@ -271,7 +440,9 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
     result.shapeForBinding.push_back(shape);
   }
   if(result.source->domestic){
+    const auto domesticStart=std::chrono::steady_clock::now();
     result.domestic=BuildNativeDomesticModel(snapshot,cancelled,error);
+    result.timing.domesticModelUs=ElapsedUs(domesticStart,std::chrono::steady_clock::now());
     if(!result.domestic)return {};
     result.domesticCarriage.resize(result.domestic->allocation.shipments.size());
     const auto& network=*result.source->geometry;
@@ -319,7 +490,7 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
   if(!trade.stateCapacities.empty()){
     std::map<uint32_t,double> freightScale;
     for(const auto& g:snapshot.goods){
-      freightScale[g.id]=(!g.freightIntermediary && !g.localOnly &&
+      freightScale[g.id]=(!g.freightIntermediary && !g.localOnly && g.tradeable &&
                           std::isfinite(g.freightPerOrder) && g.freightPerOrder>=0.0)
           ?g.freightPerOrder:0.0;
     }
@@ -332,7 +503,7 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
       if(auto it=trade.previousLa.find(raw.state);it!=trade.previousLa.end())prev=it->second;
       capStates.push_back(ToStateCapacityInput(raw,prev));
       knownCapStates.emplace(raw.state,!raw.capacityUnreliable);
-      if(capStates.back().seaAccessFactor && *capStates.back().seaAccessFactor>0.0)seaConnectedStates.insert(raw.state);
+      if(capStates.back().seaAccessFactor.has_value())seaConnectedStates.insert(raw.state);
     }
     std::map<std::pair<uint32_t,uint32_t>,StateEndpointDemand> demandMap;
     std::vector<LogisticsCandidateFlow> capFlows;
@@ -342,6 +513,18 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
     if(result.domestic){
       const auto& dom=*result.domestic;
       const auto& alloc=dom.allocation;
+      // Exclude routed domestic shipments where only one endpoint has capacity data,
+      // keeping target == fulfilled + unmet exact for the known endpoint.
+      std::map<std::pair<uint32_t,uint32_t>,int64_t> excludedOut,excludedIn;
+      for(const auto& s:alloc.shipments){
+        if(s.quantity<=0)continue;
+        const bool hasSrc=knownCapStates.count(s.source)!=0;
+        const bool hasDst=knownCapStates.count(s.destination)!=0;
+        if(hasSrc!=hasDst){
+          if(hasSrc)excludedOut[{s.source,s.good}]+=s.quantity;
+          if(hasDst)excludedIn[{s.destination,s.good}]+=s.quantity;
+        }
+      }
       struct ResidualSide {
         int64_t total=0,sea=0;
         std::vector<std::pair<uint32_t,double>> seaShares;
@@ -361,8 +544,12 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
         const double sc=0.001*rawSc;
         auto& d=demandMap[std::make_pair(b.state,b.good)];
         d.state=b.state;d.good=b.good;
-        d.targetOut+=double(std::max<int64_t>(0,b.availableExport))*sc;
-        d.targetIn+=double(std::max<int64_t>(0,b.targetImport))*sc;
+        const auto exOutIt=excludedOut.find({b.state,b.good});
+        const auto exInIt=excludedIn.find({b.state,b.good});
+        const int64_t knownOut=std::max<int64_t>(0,b.availableExport-(exOutIt==excludedOut.end()?0:exOutIt->second));
+        const int64_t knownIn=std::max<int64_t>(0,b.targetImport-(exInIt==excludedIn.end()?0:exInIt->second));
+        d.targetOut+=double(knownOut)*sc;
+        d.targetIn+=double(knownIn)*sc;
         const auto uExp=b.availableExport-b.allocatedExport,uImp=b.targetImport-b.allocatedImport;
         if(!uExp && !uImp)continue;
         auto& [out,in]=marketUnrouted.at({b.market,b.good});
@@ -409,10 +596,12 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
           const auto state=knownCapStates.find(st);
           if(state==knownCapStates.end()){verified=false;return;}
           verified&=state->second;
+          // Unreliable or non-sea-eligible states must not request a sea gate (avoids whole-map fail).
+          const bool gateSea=sea && state->second && seaConnectedStates.count(st)!=0;
           if(!cf.visits.empty() && cf.visits.back().state==st){
-            cf.visits.back().usesSeaGate=cf.visits.back().usesSeaGate || sea;
+            cf.visits.back().usesSeaGate=cf.visits.back().usesSeaGate || gateSea;
           }else{
-            cf.visits.push_back(LogisticsStateVisit{st,sea});
+            cf.visits.push_back(LogisticsStateVisit{st,gateSea});
           }
         };
         appendVisit(s.source,false);
@@ -428,7 +617,7 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
         if(!s.route.empty()){
           result.domesticCarriage[index].flow=capFlows.size();
           if(!verified)unverifiedTrips.push_back(index);
-          if(cf.visits.size()>2){
+          else if(cf.visits.size()>2){
             const auto& a=dom.graphEdges.at(s.route.front().id);
             const auto& b=dom.graphEdges.at(s.route.back().id);
             domesticTrips.push_back({index,s.route.front().forward?a.from:a.to,s.route.back().forward?b.to:b.from});
@@ -438,10 +627,12 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
       }
     }
 
-    // International statePairs consume endpoint sea gates C_sea and count into LA (ECONOMY_DESIGN v1.4 §3).
+    // International statePairs consume endpoint sea gates C_sea (when sea-eligible) and count into LA.
     for(const auto& b:result.bindings){
       const auto& pair=trade.statePairs.at(b.pair);
       if(!knownCapStates.count(pair.source) || !knownCapStates.count(pair.destination))continue;
+      const bool srcSea=seaConnectedStates.count(pair.source)!=0;
+      const bool dstSea=seaConnectedStates.count(pair.destination)!=0;
       for(const auto& amount:pair.goods){
         if(amount.valueFixed<=0)continue;
         const double sc=freightScale.count(amount.good)?freightScale.at(amount.good):0.0;
@@ -454,8 +645,8 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
         dDst.state=pair.destination;dDst.good=amount.good;dDst.targetIn+=q;
         LogisticsCandidateFlow cf;
         cf.good=amount.good;cf.source=pair.source;cf.destination=pair.destination;cf.quantity=q;
-        cf.visits.push_back(LogisticsStateVisit{pair.source,true});
-        if(pair.destination!=pair.source)cf.visits.push_back(LogisticsStateVisit{pair.destination,true});
+        cf.visits.push_back(LogisticsStateVisit{pair.source,srcSea});
+        if(pair.destination!=pair.source)cf.visits.push_back(LogisticsStateVisit{pair.destination,dstSea});
         capFlows.push_back(std::move(cf));
       }
     }
@@ -464,18 +655,24 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
     capDemands.reserve(demandMap.size());
     for(auto& [key,val]:demandMap)capDemands.push_back(val);
     std::string capErr;
+    const auto capStart=std::chrono::steady_clock::now();
     auto capReport=EvaluateLogisticsCapacity(trade.capacityParams,capStates,capDemands,capFlows,&capErr);
+    result.timing.capacityUs=ElapsedUs(capStart,std::chrono::steady_clock::now());
     if(!capReport)return fail(capErr.empty()?"logistics capacity evaluation failed":capErr.c_str());
     for(auto& row:result.domesticCarriage)if(row.flow)row.primaryFreight=capReport->flows[*row.flow].allocated;
-    if(!domesticTrips.empty() &&
-       !RerouteTransit(*result.domestic,domesticTrips,trade.capacityParams,capStates,capFlows,*capReport,
-                       result.domesticCarriage,cancelled))
-      return fail("cancelled");
-    // Keep the existing capacity estimate, but a missing or unreliable gate cannot attest carriage.
+    // Clear unverified trips before RerouteTransit so they never allocate spare detour capacity.
     for(auto i:unverifiedTrips)result.domesticCarriage[i]={};
+    if(!domesticTrips.empty()){
+      const auto rerouteStart=std::chrono::steady_clock::now();
+      const bool ok=RerouteTransit(*result.domestic,domesticTrips,trade.capacityParams,capStates,capFlows,*capReport,
+                                   result.domesticCarriage,cancelled);
+      result.timing.rerouteUs=ElapsedUs(rerouteStart,std::chrono::steady_clock::now());
+      if(!ok)return fail("cancelled");
+    }
     result.capacity=std::make_shared<const LogisticsCapacityReport>(std::move(*capReport));
     if(result.domestic)EstimateDomesticQuotes(snapshot,result);
   }
+  result.timing.totalUs=ElapsedUs(totalStart,std::chrono::steady_clock::now());
   if(error)error->clear();return result;
 }
 
@@ -588,12 +785,29 @@ std::optional<NativeTradeView> BuildNativeTradeView(const EconomySnapshot& snaps
       const bool scoped=filter.kind!=FreightViewKind::State || shipment.source==filter.state || shipment.destination==filter.state;
       if(scoped && i<facts.domesticCarriage.size()){
         auto& total=result.domesticQuotes[shipment.good];
-        const auto& q=facts.domesticCarriage[i].estimate;
+        const auto& row=facts.domesticCarriage[i];
+        const auto& q=row.estimate;
         auto next=total;
         if(q && Add(next.quantityMilli,q->quantityMilli) && Add(next.goodsFixed,q->goodsFixed) &&
            Add(next.buyerPaidFixed,q->buyerPaidFixed) && Add(next.sellerReceivedFixed,q->sellerReceivedFixed)){
-          ++next.quoted;total=next;
-        }else ++total.skipped;
+          ++next.quoted;
+          if(row.mixedWithInternational)++next.mixedCount;
+          if(row.estimated)++next.estimatedCount;
+          next.remainderMilli+=row.remainderMilli;
+          total=next;
+        }else{
+          ++total.skipped;
+          total.remainderMilli+=row.remainderMilli;
+          if(i>=facts.domestic->buyerShareFixed.size() || facts.domestic->buyerShareFixed[i]<0)++total.skippedNoShare;
+          else if(!row.flow)++total.skippedNoRoute;
+          else if(!row.primaryFreight && !row.detourFreight)++total.skippedEmpty;
+          else if(!q && facts.capacity){
+            const auto& flow=facts.capacity->flows[*row.flow];
+            const auto det=CarriedQuantityMilliDeterministic(shipment.quantity,flow.requested,flow.allocated);
+            if(flow.allocated>0 && det && det->quantityMilli>0)++total.skippedUnpriced;
+            else ++total.skippedFractional;
+          }else ++total.skippedFractional;
+        }
       }
       const int direction=filter.kind==FreightViewKind::State?(shipment.destination==filter.state?1:-1):0;
       const bool selected=scoped && good->second.selected;

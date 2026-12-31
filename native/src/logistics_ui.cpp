@@ -118,8 +118,11 @@ static std::string FormatDomesticQuote(const DomesticQuoteTotals& q) {
     std::snprintf(text,sizeof(text),"£%lld.%02d",(long long)(pence/100),int(pence%100));
     return std::string(text);
   };
-  return price(q.buyerPaidFixed)+" / "+price(q.sellerReceivedFixed)+" / "+
+  std::string result = price(q.buyerPaidFixed)+" / "+price(q.sellerReceivedFixed)+" / "+
       price(q.buyerPaidFixed-q.sellerReceivedFixed)+coverage;
+  if(q.mixedCount)result+=" [mix:"+std::to_string(q.mixedCount)+"]";
+  if(q.estimatedCount)result+=" [est:"+std::to_string(q.estimatedCount)+"]";
+  return result;
 }
 static std::vector<std::pair<std::string,std::string>> FreightGoodsVariables(const LogisticsDocument* document,bool compact) {
   if (!document || !document->world || document->synthetic || document->goods.size()>128 ||
@@ -198,7 +201,8 @@ LogisticsDocument BuildLogisticsDocument(const EconomySnapshot& snapshot,const N
   // demand payload is unchanged by construction (covered by tests).
   if(view.capacity){
     ScopeCapacitySummary cap;
-    double weightedRawLa=0.0,weightedDampedLa=0.0,weightedImpact=0.0,weightedWeight=0.0,laDenom=0.0;
+    double weightedRawLa=0.0,weightedDampedLa=0.0,weightedImpact=0.0,weightedWeight=0.0,laDenom=0.0,priceDenom=0.0;
+    bool anySmoothed=false;
     for(const auto& st:snapshot.nativeTrade->states){
       if(st.market!=filter.market)continue;
       if(filter.kind==FreightViewKind::State && st.id!=filter.state)continue;
@@ -225,23 +229,36 @@ LogisticsDocument BuildLogisticsDocument(const EconomySnapshot& snapshot,const N
       cap.transitCarried+=o.transitCarried;
       cap.estimatedTransportDemand+=o.estimatedTransportDemand;
       cap.settledTransportDemand+=double(o.plannedTransportFixed)/100000.0;
+      if(snapshot.nativeTrade->previousLa.count(st.id) || std::abs(o.dampedLa-o.rawLa)>1e-12)anySmoothed=true;
       // Weight market LA by the same shippable demand that each state uses.
       // A state badge still shows its own damped value when its demand vanishes.
       const double w=filter.kind==FreightViewKind::State?1.0:ShippableTarget(o.FulfilledTotal(),o.unmet);
       weightedRawLa+=o.rawLa*w;
       weightedDampedLa+=o.dampedLa*w;
-      cap.priceDelta+=o.priceDelta*w;
-      weightedImpact+=o.finalPriceImpact*w;
-      weightedWeight+=o.effectivePriceWeight*w;
       laDenom+=w;
+      if(!o.priceImpactUnreliable){
+        cap.priceDelta+=o.priceDelta*w;
+        weightedImpact+=o.finalPriceImpact*w;
+        weightedWeight+=o.effectivePriceWeight*w;
+        priceDenom+=w;
+      }
     }
     if(cap.stateCount>0){
+      cap.laSmoothed=anySmoothed;
       if(laDenom>1e-12){
         cap.rawLa=weightedRawLa/laDenom;
         cap.dampedLa=weightedDampedLa/laDenom;
-        cap.priceDelta/=laDenom;
-        cap.finalPriceImpact=weightedImpact/laDenom;
-        cap.effectivePriceWeight=weightedWeight/laDenom;
+      }
+      if(priceDenom>1e-12){
+        cap.priceDelta/=priceDenom;
+        cap.finalPriceImpact=weightedImpact/priceDenom;
+        cap.effectivePriceWeight=weightedWeight/priceDenom;
+        cap.priceImpactKnown=true;
+      }else{
+        cap.priceDelta=0.0;
+        cap.finalPriceImpact=0.0;
+        cap.effectivePriceWeight=0.0;
+        cap.priceImpactKnown=false;
       }
       document.scopeCapacity=cap;
     }
@@ -279,8 +296,12 @@ static std::string FormatScopeCapacityTooltip(const ScopeCapacitySummary& c,bool
       [](const auto& a,const auto& b){return a.amount<b.amount;});
   const auto ratio=[](double used,double limit){return CompactQuantity(used)+" / "+CompactQuantity(limit);};
   char title[144];
-  std::snprintf(title,sizeof(title),en?"%s logistics access %.1f%% (smoothed) | Current %.1f%%":"%s物流接入度 %.1f%%（平滑后） | 当前 %.1f%%",
-      state?(en?"State":"本州"):(en?"Market":"市场加权"),c.dampedLa*100,c.rawLa*100);
+  if(c.laSmoothed)
+    std::snprintf(title,sizeof(title),en?"%s logistics access %.1f%% (smoothed) | Current %.1f%%":"%s物流接入度 %.1f%%（平滑后） | 当前 %.1f%%",
+        state?(en?"State":"本州"):(en?"Market":"市场加权"),c.dampedLa*100,c.rawLa*100);
+  else
+    std::snprintf(title,sizeof(title),en?"%s logistics access %.1f%% | Current %.1f%%":"%s物流接入度 %.1f%% | 当前 %.1f%%",
+        state?(en?"State":"本州"):(en?"Market":"市场加权"),c.dampedLa*100,c.rawLa*100);
   std::string tip=title;
   tip+=en?"\nAccess is weighted by shippable demand only.":"\n接入度按可运输的收发量计算，剔除供需缺口。";
   tip+=(en?"\nDelivered / target  ":"\n收发满足量 / 目标  ")+ratio(c.fulfilledTotal,c.targetTotal);
@@ -302,10 +323,14 @@ static std::string FormatScopeCapacityTooltip(const ScopeCapacitySummary& c,bool
   tip+=(en?" / planned ":" / 计划 ")+CompactQuantity(c.settledTransportDemand);
   if(c.scheme3ACount)tip+=en?" (limited)":"（已限额）";
   if(state || ShippableTarget(c.fulfilledTotal,u)>1e-12){
-    char price[160];
-    std::snprintf(price,sizeof(price),en?"\nPrice impact %.1f%% (%+.1f pp) | Weight %.1f%%":"\n价格影响 %.1f%%（修正 %+.1f 个百分点） | 权重 %.1f%%",
-        c.finalPriceImpact*100,c.priceDelta*100,c.effectivePriceWeight*100);
-    tip+=price;
+    if(c.priceImpactKnown){
+      char price[160];
+      std::snprintf(price,sizeof(price),en?"\nPrice impact %.1f%% (%+.1f pp) | Weight %.1f%%":"\n价格影响 %.1f%%（修正 %+.1f 个百分点） | 权重 %.1f%%",
+          c.finalPriceImpact*100,c.priceDelta*100,c.effectivePriceWeight*100);
+      tip+=price;
+    }else{
+      tip+=en?"\nPrice impact -- | Weight --":"\n价格影响 -- | 权重 --";
+    }
   }
   return tip;
 }

@@ -248,6 +248,7 @@ int main(){
     Check(facts && facts->capacity && facts->capacity->states.at(200).fulfilledIn==20,
           "a transfer with identical controls in another market cannot complete a detour");
     dom->portAccess.front().state=400;
+    trade->stateCapacities[3].hasSeaAccess=true;
     for(auto& o:dom->orders)std::swap(o.production,o.consumption);
     facts=BuildNativeTradeFacts(input);
     Check(facts && facts->capacity && facts->capacity->states.at(100).fulfilledIn==40 &&
@@ -281,9 +282,9 @@ int main(){
     source.grossInfrastructureFixed=1000000;
     trade->stateCapacities[2].capacityUnreliable=true;
     facts=BuildNativeTradeFacts(input);
-    Check(facts && facts->capacity && facts->capacity->states.at(400).transitCarried==60 &&
+    Check(facts && facts->capacity && facts->capacity->states.at(400).transitCarried==0 &&
           !facts->domesticCarriage[0].flow && facts->domesticCarriage[0].detour.empty(),
-          "an unreliable gate preserves the estimate but cannot attest the shipment");
+          "an unreliable gate prevents the unverified trip from leaking detour capacity");
     trade->stateCapacities.resize(2);
     facts=BuildNativeTradeFacts(input);
     Check(facts && facts->capacity && !facts->domesticCarriage[0].flow,
@@ -1544,6 +1545,398 @@ int main(){
         "domestic quantities participate in content identity and cannot reuse stale original-only cache");
     LogisticsSession domesticSession({});domesticSession.SetSnapshot(std::make_shared<const EconomySnapshot>(domesticSnapshot));
     Check(!domesticSession.HasEquivalentSnapshot(changed),"periodic domestic change is not hidden by native trade equivalence");
+  }
+  {
+    // Wave B: RerouteTransit monotonicity, transit sea-gate loss, unverified isolation,
+    // single-endpoint conservation, !tradeable filtering, and R311 quote/shadow integration.
+    auto makeBase=[&](int64_t transitCapFixed,bool landDetour,bool seaDetour){
+      auto input=Snapshot();
+      input.goods={{0,"transportation","luxury",1,true},{1,"grain","staple",50,false},{2,"local_dummy","staple",50,false}};
+      input.goods[0].localOnly=true;
+      input.goods[1].basePriceFixed=2000000;
+      input.goods[1].freightPerOrder=1;
+      input.goods[2].tradeable=false;
+      auto trade=std::make_shared<NativeWorldTradeSnapshot>();input.nativeTrade=trade;
+      trade->states={{100,1,7},{200,2,7},{300,3,7},{400,4,7}};
+      trade->capacityParams.k1=10;trade->capacityParams.beta=1;
+      trade->stateCapacities={
+        {.state=100,.world=1,.grossInfrastructureFixed=1000000,.seaAccessFactorFixed=20000,.hasSeaAccess=true,.localTransPriceFixed=100000},
+        {.state=200,.world=1,.grossInfrastructureFixed=1000000,.seaAccessFactorFixed=100000,.hasSeaAccess=true,.localTransPriceFixed=100000},
+        {.state=300,.world=1,.grossInfrastructureFixed=transitCapFixed,.seaAccessFactorFixed=0,.hasSeaAccess=false,.localTransPriceFixed=100000},
+        {.state=400,.world=1,.grossInfrastructureFixed=1000000,.seaAccessFactorFixed=0,.hasSeaAccess=false,.localTransPriceFixed=100000}
+      };
+      auto network=std::make_shared<NativeSplineNetwork>();trade->geometry=network;
+      network->width=8192;network->height=3616;
+      network->points={{100,{1,1}},{101,{2,1}},{200,{9,1}},{300,{5,6}},{400,{5,8}},{401,{6,8}}};
+      auto sea=std::make_shared<NativeSeaGeography>();trade->seaGeography=sea;
+      auto dom=std::make_shared<NativeDomesticSources>();trade->domestic=dom;
+      dom->orders={{100,UINT32_MAX,7,1,100000,0},{200,UINT32_MAX,7,1,0,100000}};
+      dom->landHubs={{100,{101}},{200,{200}}};
+      dom->portAccess={{9,100,{101,100},{{{200000,100000},{100000,100000}}},100000}};
+      auto link=[&](uint32_t from,uint32_t to,bool rail,uint32_t srcState=0,uint32_t dstState=0){
+        const uint64_t key=(uint64_t(to)<<35)|(uint64_t(from)<<6)|rail;
+        network->connections[key]={key};network->strips[key]={from,to};
+        dom->land.push_back({uint32_t(network->connections.size()),srcState?srcState:from,dstState?dstState:to,rail?4u:2u,key,true});
+        if(rail)dom->builtRails.push_back(dom->land.back());
+      };
+      link(100,300,true);link(300,200,true);
+      if(landDetour)link(101,200,false,100,200);
+      if(seaDetour){link(100,400,false);link(400,200,false);}
+      return input;
+    };
+    auto checkConservation=[&](const LogisticsCapacityReport& r){
+      for(const auto& [id,st]:r.states){
+        Check(std::abs(st.TargetTotal()-st.FulfilledTotal()-st.unmet.Total())<1e-8,
+              "five-cause capacity conservation holds for every state");
+      }
+      for(const auto& f:r.flows){
+        Check(f.allocated<=f.requested,"flow allocation never exceeds requested demand");
+      }
+    };
+    // (a) Monotonicity: C=19 vs C=20 with land detour (100 both) and shared-port sea detour (20 both).
+    for(bool seaDetour:{false,true}){
+      double prevCarried=-1;
+      for(int64_t cap:{190000LL,200000LL}){
+        auto input=makeBase(cap,!seaDetour,seaDetour);
+        auto facts=BuildNativeTradeFacts(input);
+        Check(facts && facts->capacity && facts->capacity->flows.size()==1,"monotonicity fixture solved");
+        checkConservation(*facts->capacity);
+        const double got=facts->capacity->flows[0].allocated;
+        const double expected=seaDetour?20.0:100.0;
+        Check(std::abs(got-expected)<1e-8,"reroute monotonicity preserves carried volume across C=19 and C=20");
+        Check(prevCarried<0 || got+1e-8>=prevCarried,"increasing transit capacity never lowers total carried volume");
+        prevCarried=got;
+      }
+    }
+    // (b) Transit sea-gate detour shortfall is attributed to seaAccessCap.
+    {
+      auto input=makeBase(200000,false,false);
+      auto trade=std::const_pointer_cast<NativeWorldTradeSnapshot>(input.nativeTrade);
+      auto network=std::const_pointer_cast<NativeSplineNetwork>(trade->geometry);
+      auto dom=std::const_pointer_cast<NativeDomesticSources>(trade->domestic);
+      trade->stateCapacities[0].seaAccessFactorFixed=100000;
+      trade->stateCapacities[3].seaAccessFactorFixed=10000;
+      trade->stateCapacities[3].hasSeaAccess=true;
+      dom->portAccess.push_back({10,400,{401,400},{{{600000,800000},{500000,800000}}},100000});
+      auto link=[&](uint32_t from,uint32_t to,uint32_t srcState=0,uint32_t dstState=0){
+        const uint64_t key=(uint64_t(to)<<35)|(uint64_t(from)<<6);
+        network->connections[key]={key};network->strips[key]={from,to};
+        dom->land.push_back({uint32_t(network->connections.size()),srcState?srcState:from,dstState?dstState:to,2u,key,true});
+      };
+      link(101,401,100,400);link(400,200);
+      auto facts=BuildNativeTradeFacts(input);
+      Check(facts && facts->capacity && facts->capacity->flows.size()==1,"transit sea gate fixture solved");
+      checkConservation(*facts->capacity);
+      const auto& f=facts->capacity->flows[0];
+      Check(std::abs(f.allocated-30.0)<1e-8 && std::abs(f.lostSeaAccess-70.0)<1e-8 &&
+            std::abs(facts->capacity->states.at(100).unmet.seaAccessCap-70.0)<1e-8,
+            "saturated transit sea gate attributes remaining shortfall to seaAccessCap");
+    }
+    // (c) Unverified trip cannot leak detour capacity while reliable sibling trip still detours.
+    {
+      auto input=makeBase(200000,false,false);
+      auto trade=std::const_pointer_cast<NativeWorldTradeSnapshot>(input.nativeTrade);
+      auto network=std::const_pointer_cast<NativeSplineNetwork>(trade->geometry);
+      auto dom=std::const_pointer_cast<NativeDomesticSources>(trade->domestic);
+      trade->states.push_back({500,5,7});
+      trade->states.push_back({600,6,7});
+      trade->stateCapacities.push_back({.state=500,.world=1,.grossInfrastructureFixed=1000000,.localTransPriceFixed=100000});
+      trade->stateCapacities.push_back({.state=600,.world=1,.grossInfrastructureFixed=1000000,.localTransPriceFixed=100000});
+      trade->stateCapacities[2].capacityUnreliable=true;
+      trade->stateCapacities[3].grossInfrastructureFixed=200000;
+      network->points[300]={7,2};
+      network->points[400]={5,2};
+      network->points[500]={5,8};
+      network->points[600]={13,1};
+      dom->landHubs={{100,{100}},{200,{200}},{600,{600}}};
+      dom->portAccess.clear();
+      dom->land.clear();dom->builtRails.clear();
+      network->connections.clear();network->strips.clear();
+      auto link=[&](uint32_t from,uint32_t to,bool rail){
+        const uint64_t key=(uint64_t(to)<<35)|(uint64_t(from)<<6)|rail;
+        network->connections[key]={key};network->strips[key]={from,to};
+        dom->land.push_back({uint32_t(network->connections.size()),from,to,rail?4u:2u,key,true});
+        if(rail)dom->builtRails.push_back(dom->land.back());
+      };
+      link(100,300,true);link(300,600,true);
+      link(100,400,true);link(400,200,true);
+      link(100,500,false);link(500,600,false);link(500,200,false);
+      dom->orders={{100,UINT32_MAX,7,1,100000,0},{600,UINT32_MAX,7,1,0,100000},
+                   {100,UINT32_MAX,7,2,100000,0},{200,UINT32_MAX,7,2,0,100000}};
+      input.goods[2].tradeable=true;
+      trade->stateCapacities[0].seaAccessFactorFixed=0;trade->stateCapacities[0].hasSeaAccess=false;
+      trade->stateCapacities[1].seaAccessFactorFixed=0;trade->stateCapacities[1].hasSeaAccess=false;
+      std::string err;
+      auto facts=BuildNativeTradeFacts(input,{},&err);
+      if(!facts)std::printf("ERR(c): %s\n",err.c_str());
+      Check(facts && facts->capacity,"mixed verified/unverified fixture solved");
+      Check(facts->domesticCarriage.size()==2,"two shipments recorded");
+      size_t cleared=0,detoured=0;
+      for(const auto& row:facts->domesticCarriage){
+        if(!row.flow){Check(row.detour.empty() && row.primaryFreight==0 && row.detourFreight==0,"cleared unreliable row is empty");++cleared;}
+        else{++detoured;Check(std::abs(row.detourFreight-80.0)<1e-8,"reliable trip still detours");}
+      }
+      Check(cleared==1 && detoured==1 && std::abs(facts->capacity->states.at(500).transitCarried-80.0)<1e-8,
+            "unverified trip never leaks detour capacity alongside a reliable trip");
+    }
+    // (e) Single-endpoint missing capacity preserves five-cause conservation on known endpoint.
+    {
+      auto input=makeBase(1000000,true,false);
+      auto trade=std::const_pointer_cast<NativeWorldTradeSnapshot>(input.nativeTrade);
+      trade->stateCapacities.resize(1); // keep only state 100
+      auto facts=BuildNativeTradeFacts(input);
+      Check(facts && facts->capacity && facts->capacity->states.count(100),"single known endpoint evaluated");
+      checkConservation(*facts->capacity);
+      Check(facts->capacity->states.at(100).targetOut==0,"routed shipment with missing destination is excluded from known endpoint targetOut");
+    }
+    // (f) Non-tradeable non-local good is filtered from capacity demand and flows.
+    {
+      auto input=makeBase(1000000,true,false);
+      auto trade=std::const_pointer_cast<NativeWorldTradeSnapshot>(input.nativeTrade);
+      auto dom=std::const_pointer_cast<NativeDomesticSources>(trade->domestic);
+      dom->orders={{100,UINT32_MAX,7,2,100000,0},{200,UINT32_MAX,7,2,0,100000}};
+      auto facts=BuildNativeTradeFacts(input);
+      Check(facts && facts->capacity && facts->capacity->flows.empty() &&
+            facts->capacity->states.at(100).targetOut==0,
+            "non-tradeable non-local goods produce zero capacity demand and flows");
+    }
+    // (g) R311 Wave A+B: mixed statePairs + pure component, fractional sibling isolation, shadow & timing.
+    {
+      auto input=Snapshot();
+      input.goods={{0,"transportation","luxury",1,true},{1,"grain","staple",50,false}};
+      input.goods[0].localOnly=true;
+      input.goods[1].basePriceFixed=2000000;
+      input.goods[1].freightPerOrder=1;
+      auto trade=std::make_shared<NativeWorldTradeSnapshot>();input.nativeTrade=trade;
+      trade->states={{100,1,7},{200,2,7},{300,3,8},{400,4,8},{900,9,9}};
+      trade->capacityParams.k1=10;trade->capacityParams.beta=1;
+      for(const auto& s:trade->states)
+        trade->stateCapacities.push_back({.state=s.id,.world=1,.grossInfrastructureFixed=1000000,.localTransPriceFixed=100000});
+      trade->statePairs={{100,900,{{1,4000017}}}};
+      trade->groupPairs=trade->statePairs;
+      trade->centers={{100,100},{900,900}};
+      auto network=std::make_shared<NativeSplineNetwork>();trade->geometry=network;
+      network->width=8192;network->height=3616;
+      network->points={{100,{1,1}},{200,{5,1}},{300,{1,5}},{400,{5,5}}};
+      auto sea=std::make_shared<NativeSeaGeography>();trade->seaGeography=sea;
+      auto dom=std::make_shared<NativeDomesticSources>();trade->domestic=dom;
+      dom->orders={{100,UINT32_MAX,7,1,100000,0},{200,UINT32_MAX,7,1,0,50000},
+                   {300,UINT32_MAX,8,1,100000,0},{400,UINT32_MAX,8,1,0,50000}};
+      dom->landHubs={{100,{100}},{200,{200}},{300,{300}},{400,{400}}};
+      auto link=[&](uint32_t from,uint32_t to){
+        const uint64_t key=(uint64_t(to)<<35)|(uint64_t(from)<<6);
+        network->connections[key]={key};network->strips[key]={from,to};
+        dom->land.push_back({uint32_t(network->connections.size()),from,to,2u,key,true});
+      };
+      link(100,200);link(300,400);
+      std::string err;
+      auto facts=BuildNativeTradeFacts(input,{},&err);
+      if(!facts)std::printf("ERR(g): %s\n",err.c_str());
+      Check(facts && facts->domestic && facts->capacity,"R311 mixed/pure fixture solved");
+      Check(facts->domestic->externalRemainders.at({100,1})[1]==17,
+            "externalRemainders preserves sub-milli-order remainder from statePairs");
+      Check(facts->domestic->mixedGoods.count({7,{100,200}})==1 &&
+            facts->domestic->mixedGoods.count({8,{300,400}})==0 &&
+            facts->domestic->buyerShares.count({8,{300,400}})==1 &&
+            facts->domestic->buyerShares.count({7,{100,200}})==0,
+            "mixed component keeps trial share read-only without contaminating pure component");
+      Check(facts->domesticQuoteSummary.quoted==2 && facts->domesticQuoteSummary.mixedCount==1 &&
+            facts->domesticQuoteSummary.estimatedCount==1,"domesticQuoteSummary tracks mixed and estimated counts");
+      FreightFilter f7;f7.market=7;
+      auto v7=BuildNativeTradeView(input,*facts,f7);
+      FreightFilter f8;f8.market=8;
+      auto v8=BuildNativeTradeView(input,*facts,f8);
+      Check(v7 && v8 && v7->domesticQuotes[1].mixedCount==1 && v7->domesticQuotes[1].estimatedCount==1 &&
+            v8->domesticQuotes[1].mixedCount==0 && v8->domesticQuotes[1].estimatedCount==0,
+            "BuildNativeTradeView propagates mixed and estimated counters per market");
+      Check(facts->timing.totalUs>=facts->timing.domesticModelUs+facts->timing.capacityUs,
+            "NativeTradeTiming records stage durations consistently");
+      Check(facts->shadowValuation.readOnly && facts->shadowValuation.AllAccountingIdentitiesHold() &&
+            facts->shadowValuation.carrierRevenueByBuildingFixed.empty() &&
+            facts->shadowValuation.lots.size()==2 &&
+            !facts->shadowValuation.simulatedRevenueByStateFixed.empty() &&
+            facts->shadowValuation.lots[0].schemes.dynamicC.feasible &&
+            facts->shadowValuation.lots[0].schemes.buyerPaysAllA.feasible &&
+            facts->shadowValuation.lots[0].schemes.fixed75_25.feasible,
+            "read-only shadow valuation holds accounting identities with simulated state revenue only");
+      // Fractional sibling lot must not poison confirmed sibling buyer at same origin.
+      auto fracDom=std::make_shared<NativeDomesticSources>(*dom);
+      fracDom->orders={{100,UINT32_MAX,7,1,100001,0},{200,UINT32_MAX,7,1,0,100000},{201,UINT32_MAX,7,1,0,1}};
+      network->points[201]={5,2};
+      fracDom->landHubs[201]={201};
+      trade->states.push_back({201,2,7});
+      trade->stateCapacities.push_back({.state=201,.world=1,.grossInfrastructureFixed=1000000,.localTransPriceFixed=100000});
+      trade->stateCapacities[0].grossInfrastructureFixed=500000; // cap=50
+      trade->statePairs.clear();
+      trade->groupPairs.clear();
+      fracDom->land.clear();
+      network->connections.clear();network->strips.clear();
+      for(uint32_t dst:{200u,201u}){
+        const uint64_t key=(uint64_t(dst)<<35)|(uint64_t(100)<<6);
+        network->connections[key]={key};network->strips[key]={100,dst};
+        fracDom->land.push_back({uint32_t(network->connections.size()),100,dst,2u,key,true});
+      }
+      trade->domestic=fracDom;
+      auto fracFacts=BuildNativeTradeFacts(input);
+      Check(fracFacts && fracFacts->capacity,"fractional sibling fixture solved");
+      Check(fracFacts->domesticQuoteSummary.quoted==1 &&
+            fracFacts->domesticQuoteSummary.skippedFractional==1 &&
+            fracFacts->domesticQuoteSummary.remainderMilli>0.9,
+            "fractional sibling lot skips only itself without poisoning the origin price");
+      auto fracView=BuildNativeTradeView(input,*fracFacts,f7);
+      Check(fracView && fracView->domesticQuotes[1].quoted==1 &&
+            fracView->domesticQuotes[1].skippedFractional==1 &&
+            fracView->domesticQuotes[1].estimatedCount==1 &&
+            std::abs(fracView->domesticQuotes[1].remainderMilli-fracFacts->domesticQuoteSummary.remainderMilli)<1e-9,
+            "BuildNativeTradeView matches domesticQuoteSummary skippedFractional and remainderMilli");
+    }
+    // (h) #62 P0 #1: coastal capacityUnreliable with sea flow must not fail whole map,
+    // and 100%-blockaded shipping.lanes state (hasSeaAccess=true, seaFactor=0) solves with seaAccessMin=0.10.
+    {
+      auto input=makeBase(1000000,false,false);
+      auto trade=std::const_pointer_cast<NativeWorldTradeSnapshot>(input.nativeTrade);
+      trade->stateCapacities[0].capacityUnreliable=true;
+      trade->stateCapacities[0].hasSeaAccess=false;
+      std::string err;
+      auto facts=BuildNativeTradeFacts(input,{},&err);
+      if(!facts)std::printf("ERR(h1): %s\n",err.c_str());
+      Check(facts && facts->capacity,"coastal capacityUnreliable with sea flow does not fail whole map");
+      checkConservation(*facts->capacity);
+      Check(facts->domesticCarriage.size()==1 && !facts->domesticCarriage[0].flow &&
+            facts->domesticCarriage[0].detour.empty(),
+            "unreliable coastal trip is cleared and cannot allocate detour capacity");
+    }
+    {
+      auto input=Snapshot();
+      input.goods={{0,"transportation","luxury",1,true},{1,"grain","staple",50,false}};
+      input.goods[0].localOnly=true;
+      input.goods[1].freightPerOrder=1;
+      auto trade=std::make_shared<NativeWorldTradeSnapshot>();input.nativeTrade=trade;
+      trade->states={{100,1,7},{200,2,7}};
+      trade->capacityParams.k1=10;trade->capacityParams.beta=1;
+      trade->stateCapacities={
+        {.state=100,.world=1,.grossInfrastructureFixed=1000000,.seaAccessFactorFixed=0,.hasSeaAccess=true,.localTransPriceFixed=100000},
+        {.state=200,.world=1,.grossInfrastructureFixed=1000000,.seaAccessFactorFixed=100000,.hasSeaAccess=true,.localTransPriceFixed=100000}
+      };
+      auto network=std::make_shared<NativeSplineNetwork>();trade->geometry=network;
+      network->width=8192;network->height=3616;
+      auto sea=std::make_shared<NativeSeaGeography>();trade->seaGeography=sea;
+      sea->definitions={{0,{10,10}}};
+      sea->provinces={{10,{{310,3000},{}}}};
+      sea->states={{100,{1,1}},{200,{2,2}}};
+      sea->stateHubs={{100,true},{200,true}};
+      auto dom=std::make_shared<NativeDomesticSources>();trade->domestic=dom;
+      dom->orders={{100,UINT32_MAX,7,1,100000,0},{200,UINT32_MAX,7,1,0,100000}};
+      NativeShippingLane lane;
+      lane.id=1;lane.country=1;lane.kind=0;lane.fromState=100;lane.toState=200;
+      lane.travelDistanceFixed=100000;lane.provinces={{10,10}};
+      dom->shipping.lanes={lane};
+      std::string err;
+      auto facts=BuildNativeTradeFacts(input,{},&err);
+      if(!facts)std::printf("ERR(h2): %s\n",err.c_str());
+      Check(facts && facts->capacity && facts->capacity->flows.size()==1,
+            "100% blockaded coastal shipping.lanes state solves cleanly");
+      checkConservation(*facts->capacity);
+      Check(facts->capacity->states.at(100).seaCapacity &&
+            std::abs(*facts->capacity->states.at(100).seaCapacity-10.0)<1e-8 &&
+            std::abs(facts->capacity->flows[0].allocated-10.0)<1e-8 &&
+            std::abs(facts->capacity->states.at(100).unmet.seaAccessCap-90.0)<1e-8,
+            "100% blockaded shipping.lanes state enforces seaAccessMin=0.10");
+    }
+    // (i) #62 P2 #8: unrelated P2 transit sea detour through state 100 must not alter
+    // flow A's P1 endpoint seaAccessCap / transitCapacityCap attribution at state 100.
+    {
+      auto input=Snapshot();
+      input.goods={{0,"transportation","luxury",1,true},{1,"grain","staple",50,false},{2,"iron","industrial",70,false}};
+      input.goods[0].localOnly=true;
+      input.goods[1].freightPerOrder=1;input.goods[2].freightPerOrder=1;
+      auto trade=std::make_shared<NativeWorldTradeSnapshot>();input.nativeTrade=trade;
+      trade->states={{100,1,7},{200,2,7},{300,3,7},{400,4,7},{500,5,7},{600,6,7}};
+      trade->capacityParams.k1=10;trade->capacityParams.beta=1;
+      trade->stateCapacities={
+        {.state=100,.world=1,.grossInfrastructureFixed=1000000,.seaAccessFactorFixed=50000,.hasSeaAccess=true,.localTransPriceFixed=100000},
+        {.state=200,.world=1,.grossInfrastructureFixed=1000000,.seaAccessFactorFixed=100000,.hasSeaAccess=true,.localTransPriceFixed=100000},
+        {.state=300,.world=1,.grossInfrastructureFixed=1000000,.seaAccessFactorFixed=100000,.hasSeaAccess=true,.localTransPriceFixed=100000},
+        {.state=400,.world=1,.grossInfrastructureFixed=1000000,.seaAccessFactorFixed=100000,.hasSeaAccess=true,.localTransPriceFixed=100000},
+        {.state=500,.world=1,.grossInfrastructureFixed=200000,.seaAccessFactorFixed=0,.hasSeaAccess=false,.localTransPriceFixed=100000},
+        {.state=600,.world=1,.grossInfrastructureFixed=200000,.seaAccessFactorFixed=0,.hasSeaAccess=false,.localTransPriceFixed=100000}
+      };
+      auto network=std::make_shared<NativeSplineNetwork>();trade->geometry=network;
+      network->width=8192;network->height=3616;
+      network->points={{100,{1,1}},{101,{2,1}},{200,{9,1}},{500,{5,2}},
+                       {300,{1,9}},{400,{9,9}},{600,{5,8}}};
+      auto sea=std::make_shared<NativeSeaGeography>();trade->seaGeography=sea;
+      auto dom=std::make_shared<NativeDomesticSources>();trade->domestic=dom;
+      dom->orders={{100,UINT32_MAX,7,1,100000,0},{200,UINT32_MAX,7,1,0,100000},
+                   {300,UINT32_MAX,7,2,100000,0},{400,UINT32_MAX,7,2,0,100000}};
+      dom->landHubs={{100,{101}},{200,{200}},{300,{300}},{400,{400}}};
+      dom->portAccess={{9,100,{101,100},{{{200000,100000},{100000,100000}}},100000}};
+      auto link=[&](uint32_t from,uint32_t to,bool rail,uint32_t srcState=0,uint32_t dstState=0){
+        const uint64_t key=(uint64_t(to)<<35)|(uint64_t(from)<<6)|rail;
+        network->connections[key]={key};network->strips[key]={from,to};
+        dom->land.push_back({uint32_t(network->connections.size()),srcState?srcState:from,dstState?dstState:to,rail?4u:2u,key,true});
+        if(rail)dom->builtRails.push_back(dom->land.back());
+      };
+      // Flow A: 101->100(port,sea)->500(cap=20)->200 (no detour for A).
+      link(100,500,true);link(500,200,true);
+      // Flow B: 300->600(cap=20)->400, detours via 300->101->100(transit sea)->400.
+      link(300,600,true);link(600,400,true);
+      link(300,101,false,300,100);link(100,400,false,100,400);
+      std::string err;
+      auto facts=BuildNativeTradeFacts(input,{},&err);
+      if(!facts)std::printf("ERR(i): %s\n",err.c_str());
+      Check(facts && facts->capacity && facts->capacity->flows.size()==2,"P2 #8 fixture solved");
+      checkConservation(*facts->capacity);
+      const FlowCapacityOutcome* flowA=nullptr;
+      for(const auto& f:facts->capacity->flows)if(f.good==1)flowA=&f;
+      Check(flowA && std::abs(flowA->allocated-20.0)<1e-8 &&
+            std::abs(flowA->lostSeaAccess-50.0)<1e-8 &&
+            std::abs(flowA->lostTransitCapacity-30.0)<1e-8,
+            "unrelated P2 transit sea detour does not alter flow A's P1 endpoint seaAccess/transit attribution");
+    }
+    // (j) #62 P2 #10: multi-origin shadow valuation entry computes quantity-weighted originPriceFixed & buyerShareFixed.
+    {
+      auto input=Snapshot();
+      input.goods={{0,"transportation","luxury",1,true},{1,"grain","staple",50,false}};
+      input.goods[0].localOnly=true;
+      input.goods[1].basePriceFixed=2000000;
+      input.goods[1].freightPerOrder=1;
+      auto trade=std::make_shared<NativeWorldTradeSnapshot>();input.nativeTrade=trade;
+      trade->states={{100,1,7},{200,2,7},{300,3,7}};
+      trade->capacityParams.k1=10;trade->capacityParams.beta=1;
+      for(const auto& s:trade->states)
+        trade->stateCapacities.push_back({.state=s.id,.world=1,.grossInfrastructureFixed=1000000,.localTransPriceFixed=100000});
+      auto network=std::make_shared<NativeSplineNetwork>();trade->geometry=network;
+      network->width=8192;network->height=3616;
+      network->points={{100,{1,1}},{200,{5,1}},{300,{9,1}}};
+      auto sea=std::make_shared<NativeSeaGeography>();trade->seaGeography=sea;
+      auto dom=std::make_shared<NativeDomesticSources>();trade->domestic=dom;
+      // 100 exports 10 (prod=100, cons=90 -> sales=10 -> full balance=100/100 -> base price),
+      // 300 exports 30 (prod=100, cons=0 -> sales=30 -> 30/100 -> lower price).
+      dom->orders={{100,UINT32_MAX,7,1,100000,90000},{300,UINT32_MAX,7,1,100000,0},{200,UINT32_MAX,7,1,0,40000}};
+      dom->landHubs={{100,{100}},{200,{200}},{300,{300}}};
+      for(uint32_t src:{100u,300u}){
+        const uint64_t key=(uint64_t(200)<<35)|(uint64_t(src)<<6);
+        network->connections[key]={key};network->strips[key]={src,200};
+        dom->land.push_back({uint32_t(network->connections.size()),src,200,2u,key,true});
+      }
+      auto facts=BuildNativeTradeFacts(input);
+      Check(facts && facts->shadowValuation.lots.size()==2 &&
+            facts->shadowValuation.AllAccountingIdentitiesHold(),"multi-origin shadow fixture solved");
+      const auto& lots=facts->shadowValuation.lots;
+      Check(lots[0].originPriceFixed!=lots[1].originPriceFixed,"origins have distinct prices");
+      __int128 sumP=0,sumS=0,sumQ=0;
+      for(const auto& l:lots){
+        sumP+=__int128(l.originPriceFixed)*l.carriedMilli;
+        sumS+=__int128(l.dynamicBuyerShareFixed)*l.carriedMilli;
+        sumQ+=l.carriedMilli;
+      }
+      const auto& entry=facts->shadowValuation.entries.at({200,1});
+      Check(entry.deliveredMilli==int64_t(sumQ) &&
+            entry.originPriceFixed==int64_t((sumP+sumQ/2)/sumQ) &&
+            entry.buyerShareFixed==int64_t((sumS+sumQ/2)/sumQ),
+            "multi-origin shadow entry weights originPriceFixed and buyerShareFixed by delivered quantity");
+    }
   }
   std::puts("PASS: original native quantities, scope/share/filter/hover, exact precision, geometry/directions, caches and formal worker/document handoff");
 }

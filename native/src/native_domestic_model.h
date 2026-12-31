@@ -9,6 +9,11 @@ struct NativeDomesticModel {
   FreightResult allocation;
   NativeBuyerShares buyerShares;
   std::vector<int64_t> buyerShareFixed; // same order as shipments, -1 when unavailable
+  std::vector<bool> shipmentMixed; // same order as shipments; true when connected component deducted statePairs
+  // (market, sorted connected states) -> goods whose connected component deducted verified statePairs.
+  std::map<std::pair<uint32_t,std::vector<uint32_t>>,std::set<uint32_t>> mixedGoods;
+  // (state, good) -> {importRemainder, exportRemainder} in 1e5 native fixed units (amount % 100).
+  std::map<std::pair<uint32_t,uint32_t>,std::array<int64_t,2>> externalRemainders;
   std::vector<NativeTradeGeometry> edges; // model edge index -> current native strips
   std::vector<bool> seaEdges; // same indices; current port lane vs current land connection
   std::vector<std::array<uint32_t,2>> edgeStates; // model edge index -> owning {fromState, toState}
@@ -59,14 +64,11 @@ inline std::optional<NativeDomesticModel> BuildNativeDomesticModel(const Economy
   // outputs to the respective local balance BEFORE modeling remaining domestic
   // transfers. Aggregate at native precision, then quantize once to milli-orders.
   std::map<std::pair<uint32_t,uint32_t>,std::array<int64_t,2>> external;
-  std::map<uint32_t,std::set<uint32_t>> mixedGoods;
   for(const auto& pair:trade.statePairs){
     if(!markets.count(pair.source) || !markets.count(pair.destination))return fail("unknown native residual endpoint");
     for(const auto& amount:pair.goods){
       if(!goods.count(amount.good) || amount.valueFixed<0)return fail("invalid native residual good");
       if(!amount.valueFixed)continue;
-      mixedGoods[markets.at(pair.source)].insert(amount.good);
-      mixedGoods[markets.at(pair.destination)].insert(amount.good);
       auto& outgoing=external[{pair.source,amount.good}][1];auto& incoming=external[{pair.destination,amount.good}][0];
       if(outgoing>INT64_MAX-amount.valueFixed || incoming>INT64_MAX-amount.valueFixed)return fail("native residual quantity overflow");
       outgoing+=amount.valueFixed;incoming+=amount.valueFixed;
@@ -74,9 +76,12 @@ inline std::optional<NativeDomesticModel> BuildNativeDomesticModel(const Economy
   }
   for(const auto& [key,amount]:external){
     auto [where,inserted]=orders.try_emplace(key,StateOrders{key.first,UINT32_MAX,markets.at(key.first),key.second,0,0});
-    auto& order=where->second;const auto imported=amount[0]/100,exported=amount[1]/100;
+    auto& order=where->second;
+    const auto imported=amount[0]/100,importRem=amount[0]%100;
+    const auto exported=amount[1]/100,exportRem=amount[1]%100;
     if(order.production>INT64_MAX-imported || order.consumption>INT64_MAX-exported)return fail("domestic residual orders overflow");
     order.production+=imported;order.consumption+=exported;
+    if(importRem || exportRem)result.externalRemainders.emplace(key,std::array<int64_t,2>{importRem,exportRem});
   }
   for(const auto& [key,order]:orders)model.orders.push_back(order);
   // State orders remain aggregated at a witnessed primary land hub when known.
@@ -369,7 +374,7 @@ inline std::optional<NativeDomesticModel> BuildNativeDomesticModel(const Economy
   std::vector<uint32_t> component;
   result.allocation=AllocateFreight(model,graph,policy,cancelled,access,&component);
   if(!result.allocation.complete){if(error)*error=result.allocation.error;return {};}
-  struct Signal { int64_t demand=0,supply=0,share=-1; bool ambiguous=false; };
+  struct Signal { int64_t demand=0,supply=0,share=-1; bool ambiguous=false,mixed=false; };
   struct Region { std::vector<uint32_t> states;std::map<uint32_t,Signal> goods; };
   std::map<uint32_t,Region> regions;
   // Graph roots are transient. Keep stable membership even when a state has no orders.
@@ -391,28 +396,48 @@ inline std::optional<NativeDomesticModel> BuildNativeDomesticModel(const Economy
     signal.demand+=b.targetImport;
     signal.supply+=b.availableExport;
   }
+  // Tag only the connected component(s) that actually participate in verified statePairs.
+  for(const auto& [stateGood,_]:external){
+    const auto [state,good]=stateGood;
+    const auto& hubs=access.at(state);
+    if(hubs.empty())continue;
+    const auto region=component[hubs.front()];
+    if(std::any_of(hubs.begin(),hubs.end(),[&](auto n){return component[n]!=region;})){
+      for(auto n:hubs)regions.at(component[n]).goods[good].ambiguous=true;
+      continue;
+    }
+    regions.at(region).goods[good].mixed=true;
+  }
   for(auto& [root,region]:regions){
     const auto market=markets.at(region.states.front());
     auto key=std::pair{market,std::move(region.states)};
     NativeBuyerShares::mapped_type shares;
     if(auto old=trade.previousShares.find(key);old!=trade.previousShares.end())shares=old->second;
-    // A native trade leg cannot be priced or carried into the next domestic offer.
-    if(auto mixed=mixedGoods.find(market);mixed!=mixedGoods.end())
-      for(auto good:mixed->second){shares.erase(good);region.goods.erase(good);}
+    std::set<uint32_t> mixedInRegion;
     for(auto& [good,signal]:region.goods){
       if(signal.ambiguous){shares.erase(good);continue;}
       std::optional<int64_t> last;
       if(auto it=shares.find(good);it!=shares.end())last=it->second;
       const auto next=NextFreightBuyerShareFixed(signal.demand,signal.supply,last);
-      if(next)shares[good]=signal.share=*next;
+      if(next){
+        signal.share=*next;
+        // Mixed components keep a read-only trial share without contaminating next week's baseline.
+        if(signal.mixed)mixedInRegion.insert(good);
+        else shares[good]=*next;
+      }else if(signal.mixed){
+        mixedInRegion.insert(good);
+      }
     }
+    if(!mixedInRegion.empty())result.mixedGoods.emplace(key,std::move(mixedInRegion));
     if(!shares.empty())result.buyerShares.emplace(std::move(key),std::move(shares));
   }
   result.buyerShareFixed.reserve(result.allocation.shipments.size());
+  result.shipmentMixed.reserve(result.allocation.shipments.size());
   for(const auto& s:result.allocation.shipments){
     const auto& signals=regions.at(component[access.at(s.source).front()]).goods;
     const auto signal=signals.find(s.good);
     result.buyerShareFixed.push_back(signal==signals.end()?-1:signal->second.share);
+    result.shipmentMixed.push_back(signal!=signals.end() && signal->second.mixed);
   }
   if(error)error->clear();return result;
 }

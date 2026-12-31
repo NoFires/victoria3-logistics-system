@@ -5,9 +5,19 @@
 #include "freight_quote.h"
 #include "ribbon_cache.h"
 #include "native_domestic_model.h"
+#include "domestic_shadow_economy.h"
 #include <memory>
 
 namespace v3 {
+struct NativeTradeTiming {
+  uint64_t domesticModelUs = 0;
+  uint64_t allocateUs = 0;
+  uint64_t capacityUs = 0;
+  uint64_t rerouteUs = 0;
+  uint64_t quoteUs = 0;
+  uint64_t shadowUs = 0;
+  uint64_t totalUs = 0;
+};
 struct NativeTradeShape {
   std::optional<NativeTradeGeometry> geometry;
   std::string unavailable;
@@ -17,6 +27,9 @@ struct NativeDomesticCarriage {
   double primaryFreight=0,detourFreight=0; // capacity units, together equal the flow's allocated amount
   std::vector<TravelEdge> detour; // source to destination; primary path stays in Shipment::route
   std::optional<FreightQuote> estimate; // never a payment instruction
+  bool mixedWithInternational=false;
+  bool estimated=false;
+  double remainderMilli=0.0;
 };
 struct NativeTradeFacts {
   uint64_t world=0,revision=0;
@@ -28,6 +41,9 @@ struct NativeTradeFacts {
   std::optional<std::map<uint32_t,double>> builtRailMapLengths; // unique strips, both endpoints in market
   std::shared_ptr<const LogisticsCapacityReport> capacity;
   std::vector<NativeDomesticCarriage> domesticCarriage; // same indices as domestic->allocation.shipments
+  DomesticQuoteTotals domesticQuoteSummary{};
+  ShadowValuationSnapshot shadowValuation{};
+  NativeTradeTiming timing{};
 };
 struct NativeGoodQuantity {uint32_t good=0;int64_t quantity=0;};
 struct NativeSegmentQuantity {

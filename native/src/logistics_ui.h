@@ -15,6 +15,8 @@ struct ScopeCapacitySummary {
   double estimatedTransportDemand=0.0,settledTransportDemand=0.0;
   double priceDelta=0.0,finalPriceImpact=0.75,effectivePriceWeight=0.75;
   uint32_t stateCount=0,scheme3ACount=0;
+  bool priceImpactKnown=true;
+  bool laSmoothed=false;
 };
 struct NativeTradeSummary {
   int64_t marketQuantity=0,scopeQuantity=0,scopeDrawable=0,selectionQuantity=0,filteredQuantity=0;

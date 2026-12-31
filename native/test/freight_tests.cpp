@@ -49,12 +49,37 @@ int main() {
     Require(model && model->buyerShareFixed==std::vector<int64_t>{60000,25000,33333},
             "pre-match demand and supply count net orders once per connected component and good");
     trade->previousShares=model->buyerShares;
-    trade->statePairs={{10,20,{{1,50000}}}};
+    trade->statePairs={{10,20,{{1,50037}}}};
     auto mixed=BuildNativeDomesticModel(input);
-    Require(mixed && mixed->buyerShareFixed==std::vector<int64_t>{-1,-1,33333},
-            "original trade excludes the entire market-good from the independent price");
-    for(const auto& [region,shares]:mixed->buyerShares)
-      Require(!shares.contains(1),"mixed trade cannot train next week's domestic split");
+    Require(mixed && mixed->allocation.shipments.size()==3 &&
+            mixed->buyerShareFixed[0]>0 && mixed->buyerShareFixed[1]==25000 && mixed->buyerShareFixed[2]==33333,
+            "verified international trade keeps independent quotes on both mixed residual and unaffected components");
+    Require(mixed->shipmentMixed==std::vector<bool>{true,false,false},
+            "only the component participating in statePairs is marked mixedWithInternational");
+    Require(mixed->mixedGoods.size()==1 && mixed->mixedGoods.count({7,{10,20}}) &&
+            mixed->mixedGoods.at({7,{10,20}})==std::set<uint32_t>{1},
+            "mixedGoods tracks exact connected component and good");
+    Require(mixed->externalRemainders.at({10,1})==std::array<int64_t,2>{0,37} &&
+            mixed->externalRemainders.at({20,1})==std::array<int64_t,2>{37,0},
+            "sub-milli remainders from statePairs are retained for reconciliation");
+    Require(mixed->buyerShares==trade->previousShares,
+            "mixed trade preserves prior uncontaminated baseline without training next week's split");
+    // A disconnected state participating in statePairs with split hubs marks only its own components ambiguous.
+    domestic->land.push_back(road(4,101,400));
+    domestic->localLand.clear();
+    auto splitMixed=BuildNativeDomesticModel(input);
+    Require(splitMixed && splitMixed->buyerShareFixed[0]==-1 && splitMixed->buyerShareFixed[1]==-1 &&
+            splitMixed->buyerShareFixed[2]==33333,
+            "split supplier participating in statePairs stays ambiguous without affecting unrelated goods");
+    domestic->land.pop_back();
+    domestic->localLand={road(3,100,101)};
+    // Sub-milli-only trade (amount < 100) still records remainder and marks only that component mixed.
+    trade->statePairs={{10,20,{{1,42}}}};
+    auto tinyMixed=BuildNativeDomesticModel(input);
+    Require(tinyMixed && tinyMixed->shipmentMixed==std::vector<bool>{true,false,false} &&
+            tinyMixed->externalRemainders.at({10,1})==std::array<int64_t,2>{0,42} &&
+            tinyMixed->externalRemainders.at({20,1})==std::array<int64_t,2>{42,0},
+            "sub-milli statePairs still mark mixed component and retain exact remainder");
     trade->statePairs.clear();
     std::swap(domestic->land[0].id,domestic->land[1].id);
     domestic->orders[1].consumption=0;

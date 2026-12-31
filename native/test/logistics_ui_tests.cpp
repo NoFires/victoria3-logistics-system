@@ -325,5 +325,77 @@ int main() {
   Check(panel.Selection().selectedGood==1,"sorting/refresh cannot select a different good by row index");
   document.world=2;frame(&document);Check(panel.Selection().selectedGood==-1,"world replacement closes stale detail");
   ImGui::DestroyContext();
+  {
+    // Wave B UI: FormatDomesticQuote [mix]/[est] tags, priceImpactUnreliable exclusion,
+    // landlocked seaCapacity=nullopt, and laSmoothed tooltip wording.
+    auto input=snapshot;
+    auto trade=std::make_shared<NativeWorldTradeSnapshot>();
+    trade->states={{10,1,7},{20,2,7}};
+    input.nativeTrade=trade;
+    NativeTradeView view;view.world=input.world;view.revision=input.revision;
+    view.domesticQuotes[1]={100000,200000000,220000000,190000000,2,0,1,1};
+    view.domesticQuotes[2]={100000,200000000,220000000,190000000,2,0,0,2};
+    auto tagged=BuildLogisticsDocument(input,view,filter);
+    auto taggedRows=FormatFreightGoods(&tagged);
+    Check(variable(taggedRows,"ironroad_good_quote_grain").ends_with(" [mix:1] [est:1]"),
+          "mixed and estimated quote rows show both [mix:N] and [est:M] tags");
+    Check(variable(taggedRows,"ironroad_good_quote_tools").ends_with(" [est:2]"),
+          "estimated non-mixed quote rows show [est:N] tag");
+    view.domesticQuotes[2]={100000,200000000,220000000,190000000,2,0,2,0};
+    auto mixOnly=BuildLogisticsDocument(input,view,filter);
+    auto mixOnlyRows=FormatFreightGoods(&mixOnly);
+    Check(variable(mixOnlyRows,"ironroad_good_quote_tools").ends_with(" [mix:2]"),
+          "mixed-only quote rows show [mix:N] without [est]");
+    view.domesticQuotes[1]={100000,200000000,220000000,190000000,2,0,0,0};
+    auto untagged=BuildLogisticsDocument(input,view,filter);
+    auto untaggedRows=FormatFreightGoods(&untagged);
+    Check(variable(untaggedRows,"ironroad_good_quote_grain").find('[')==std::string::npos,
+          "exact unmixed quote rows omit tags");
+
+    LogisticsCapacityReport rep;
+    StateCapacityOutcome s10;
+    s10.state=10;s10.totalCapacity=100;s10.baseCapacity=100;s10.seaCapacity=std::nullopt;
+    s10.targetOut=100;s10.fulfilledOut=60;s10.unmet.landCapacityCap=40;
+    s10.rawLa=0.6;s10.dampedLa=0.6;s10.priceImpactUnreliable=true;
+    s10.finalPriceImpact=0.75;s10.priceDelta=0.75;s10.effectivePriceWeight=0.75;
+    rep.states[10]=s10;
+    view.capacity=std::make_shared<const LogisticsCapacityReport>(rep);
+    FreightFilter uiStateFilter=filter;uiStateFilter.kind=FreightViewKind::State;uiStateFilter.state=10;
+    const auto unreliableDoc=BuildLogisticsDocument(input,view,uiStateFilter);
+    Check(unreliableDoc.scopeCapacity && !unreliableDoc.scopeCapacity->priceImpactKnown &&
+          !unreliableDoc.scopeCapacity->laSmoothed && !unreliableDoc.scopeCapacity->seaCapacity,
+          "single unreliable landlocked state marks priceImpactKnown=false, laSmoothed=false, seaCapacity=nullopt");
+    const auto uRows=FormatStateFreightGoods(&unreliableDoc,10);
+    const auto uEn=variable(uRows,"ironroad_state_access_tip_en_v1");
+    const auto uZh=variable(uRows,"ironroad_state_access_tip_v1");
+    Check(uEn.find("Price impact -- | Weight --")!=std::string::npos &&
+          uZh.find("价格影响 -- | 权重 --")!=std::string::npos &&
+          uEn.find("(smoothed)")==std::string::npos &&
+          uZh.find("（平滑后）")==std::string::npos &&
+          uEn.find("Of which by sea (used / limit)  --")!=std::string::npos &&
+          uZh.find("其中海运（已用 / 上限）  --")!=std::string::npos,
+          "unreliable unsmoothed landlocked tooltip hides smoothed label and prints -- placeholders");
+
+    StateCapacityOutcome s20;
+    s20.state=20;s20.totalCapacity=100;s20.baseCapacity=100;s20.seaCapacity=40.0;
+    s20.targetOut=100;s20.fulfilledOut=80;s20.unmet.landCapacityCap=20;
+    s20.rawLa=0.8;s20.dampedLa=0.7;s20.priceImpactUnreliable=false;
+    s20.finalPriceImpact=0.4;s20.priceDelta=0.2;s20.effectivePriceWeight=0.8;
+    trade->previousLa[20]=0.5;
+    rep.states[20]=s20;
+    view.capacity=std::make_shared<const LogisticsCapacityReport>(rep);
+    const auto mixedDoc=BuildLogisticsDocument(input,view,filter);
+    Check(mixedDoc.scopeCapacity && mixedDoc.scopeCapacity->priceImpactKnown &&
+          mixedDoc.scopeCapacity->laSmoothed &&
+          mixedDoc.scopeCapacity->seaCapacity && std::abs(*mixedDoc.scopeCapacity->seaCapacity-40.0)<1e-9 &&
+          std::abs(mixedDoc.scopeCapacity->finalPriceImpact-0.4)<1e-9 &&
+          std::abs(mixedDoc.scopeCapacity->priceDelta-0.2)<1e-9 &&
+          std::abs(mixedDoc.scopeCapacity->effectivePriceWeight-0.8)<1e-9,
+          "mixed market excludes unreliable state placeholder and landlocked state from sea and price aggregates");
+    const auto mRows=FormatFreightGoods(&mixedDoc);
+    Check(variable(mRows,"ironroad_access_tip_en_v1").find("(smoothed)")!=std::string::npos &&
+          variable(mRows,"ironroad_access_tip_v1").find("（平滑后）")!=std::string::npos,
+          "smoothed LA tooltip includes smoothed label when previousLa exists");
+  }
   std::puts("PASS: logistics categories/search/show-hide/back/hover, copied prices/orders/shares, unknown/stale data and actual ImGui list/detail rendering");
 }

@@ -102,5 +102,36 @@ int main() {
   CHECK(!QuoteFreight({unit, INT64_MAX, 1, INT64_MAX, INT64_MAX}));
   const auto limit = QuoteFreight({unit, INT64_MAX, INT64_MAX, INT64_MAX, 0});
   CHECK(limit && limit->buyerPaidFixed == INT64_MAX && limit->sellerReceivedFixed == 0);
+
+  // Deterministic milli-order allocation preserves remainders and clamps only 1-4 ULP overshoots.
+  const auto detExact = CarriedQuantityMilliDeterministic(100 * unit, 200.0, 100.0);
+  CHECK(detExact && detExact->quantityMilli == 50 * unit && detExact->remainderMilli == 0.0 &&
+        detExact->exact && !detExact->clamped);
+  const auto detHalf = CarriedQuantityMilliDeterministic(1, 0.001, 0.0005);
+  CHECK(detHalf && detHalf->quantityMilli == 0 && detHalf->remainderMilli == 0.5 && !detHalf->exact && !detHalf->clamped);
+  CHECK(!QuoteCarriedFreightDeterministic({1, pound, 0, pound}, 0.001, 0.0005));
+  double rem = -1.0;
+  bool clamped = false;
+  const auto detThird = QuoteCarriedFreightDeterministic({100, pound, 0, 100 * pound, 0, 50000}, 3.0, 1.0, &rem, &clamped);
+  CHECK(detThird && detThird->quantityMilli == 33 && !clamped && std::abs(rem - (1.0 / 3.0)) < 1e-9);
+  CHECK(3 * detThird->quantityMilli + int64_t(std::llround(3 * rem)) == 100);
+  const auto detUlp = CarriedQuantityMilliDeterministic(100 * unit, 100.0, std::nextafter(100.0, INFINITY));
+  CHECK(detUlp && detUlp->quantityMilli == 100 * unit && detUlp->exact && detUlp->clamped && detUlp->remainderMilli == 0.0);
+  const auto detUlpQuote = QuoteCarriedFreightDeterministic(lot, 100.0, std::nextafter(100.0, INFINITY), &rem, &clamped);
+  CHECK(detUlpQuote && clamped && rem == 0.0 && detUlpQuote->quantityMilli == 100 * unit);
+  CHECK(!CarriedQuantityMilliDeterministic(100 * unit, 100.0, 100.0001));
+  CHECK(!CarriedQuantityMilliDeterministic(100 * unit, 100.0, 0.0));
+  CHECK(!CarriedQuantityMilliDeterministic(100 * unit, 0.0, 1.0));
+  CHECK(!CarriedQuantityMilliDeterministic(100 * unit, NAN, 1.0));
+  CHECK(!CarriedQuantityMilliDeterministic(0, 100.0, 50.0));
+  CHECK(!CarriedQuantityMilliDeterministic(large + 1, 4.0, 3.0));
+  const auto detLargeExact = CarriedQuantityMilliDeterministic(large, 4.0, 3.0);
+  CHECK(detLargeExact && detLargeExact->quantityMilli == (large / 4) * 3 && detLargeExact->exact && detLargeExact->remainderMilli == 0.0);
+  const auto detLargeRem = CarriedQuantityMilliDeterministic(large - 1, 4.0, 3.0);
+  CHECK(detLargeRem && detLargeRem->quantityMilli == (large / 4) * 3 - 1 && !detLargeRem->exact &&
+        std::abs(detLargeRem->remainderMilli - 0.25) < 1e-9);
+  DomesticQuoteTotals totals{};
+  CHECK(!totals.mixedCount && !totals.estimatedCount && !totals.skippedNoShare && !totals.skippedNoRoute &&
+        !totals.skippedEmpty && !totals.skippedUnpriced && !totals.skippedFractional && totals.remainderMilli == 0.0);
   std::puts("PASS: fixed-point freight quotes, supply and demand, budgets and carrier income");
 }
