@@ -2,7 +2,7 @@
 
 **简体中文** | [English](en/STATUS.md) · [首页](../README.md) · [总计划](MASTER_PLAN.md) · [实测结果](RESULTS.md) · [验收规程](BENCHMARKING.md) · [更新记录](CHANGELOG.md)
 
-**2026-12-31 · R307 · [v0.1.1](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1.1) · Victoria 3 1.15.3**
+**2026-12-31 · R308 · [v0.1.1](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1.1) · Victoria 3 1.15.3**
 
 v0.1 归档玩家包已在原版 1.15.3 完成市场、筛选、州面板、地图、同档重载与短程模拟实测（当时 `v0.1` 默认双关），进程正常退出。主干自 R303 起默认开启单机物流经济（`economy_beta=1`、`economy_settle=1`，联机拒写）。第一版尚未完成全部验收，第二版冻结。
 
@@ -20,7 +20,7 @@ v0.1 归档玩家包已在原版 1.15.3 完成市场、筛选、州面板、地�
 
 ## 最近交接
 
-**R307** [国内货运与地方经济方案](ECONOMY_PROPOSAL.md)中 Q6 选源、Q8 早期运输成本、Q9 拥堵规则已确认。Q7 按商品供需动态分摊和全局收益标准待审。仅复核算例，未改运行逻辑，尚无长期收益实测。
+**R308** [国内货运与地方经济方案](ECONOMY_PROPOSAL.md)目标已确认为物流替代 MAPI，Q6 选源、Q8 早期运输成本、Q9 拥堵规则已确认。产地报价、Q7 动态分摊和全局收益标准待审。现有州级写入不足以结算逐批货款。先分开物理运力和 MAPI 读数，再验证购销、承运收入及 AI 能否同时切换。已复算账例并[核对工坊脚本样本](ECONOMY_PROPOSAL.md#工坊-mod-如何共存)，未改运行逻辑，未验证实机兼容或长期收益。
 
 现行 LA 按快照限幅，同一游戏期重复采集可能多次推进。按[总计划 §2.4](MASTER_PLAN.md#24-按主题重读)复核原文 00–03 的快照、路线、调度与交接约束，后续须验证结算独立于界面刷新，同档各速逐期结果一致。与 [V3 Performance #26](https://github.com/NoFires/victoria3-performance-improvement/issues/26) 联验投资估价。
 
