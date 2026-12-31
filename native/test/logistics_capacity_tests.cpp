@@ -241,6 +241,10 @@ void TestTransitReallocation() {
     check({{1, 100}, {2, 100}, {3, 800}, {4, 800}},
           {{1, 1, 3, q, {{2}}}, {2, 2, 4, q, {{1}}}}, {50, 50});
 
+  // Three origins form a ring. Each must leave room for its neighbour's transit.
+  check({{1, 100}, {2, 100}, {3, 100}, {4, 800}, {5, 800}, {6, 800}},
+        {{1, 1, 4, 100, {{2}}}, {2, 2, 5, 100, {{3}}}, {3, 3, 6, 100, {{1}}}}, {50, 50, 50});
+
   check({{1, 70}, {2, 50}, {3, 800}, {4, 800}},
         {{1, 1, 3, 100, {{2}}}, {2, 2, 4, 100, {{1}}}}, {0, 50});
   // A shared source must not give a transit shipment the receiver's own capacity.

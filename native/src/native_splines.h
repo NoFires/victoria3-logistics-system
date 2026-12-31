@@ -82,7 +82,7 @@ std::optional<NativeSplineNetwork> DecodeNativeSplineNetwork(const Reader& reade
     result.connections.emplace(key,std::move(refs));
   }
   if(result.points.empty() || result.strips.empty() || result.connections.empty())return fail("native spline geometry not loaded");
-  if(!window.Unchanged())return fail("native spline source changed during copy");
+  if(!window.FinishSection())return fail("native spline source changed during copy");
   if(!current())return fail("retired native spline source");
   if(error)error->clear();return result;
 }

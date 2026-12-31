@@ -29,6 +29,10 @@ Unmet Import      = Target Import - Allocated Import
 
 The [allocator](../../native/src/freight.cpp) solves min-cost max-flow only over residual supply and demand within the same market and good, then decomposes the final flow into freight shipments. It uses currently active land connections and domestic port sea routes; multiple hubs share a state's supply and demand caps. Unit-distance cost rates for ground, built railway, sea, coastal/river, and port transfer correspond to the five [model parameters](../../native/src/freight.h) `costPerDistance = {1, 0.4, 0.25, 0.25, 1}` (the current domestic adapter builds edges for ground `0`, built railway `1`, sea `2`, and port transfer `4`, folding coastal/river splines into their corresponding vanilla links). Display multiplies domestic milli-orders by `100` to align with international precision.
 
+Spline, domestic network, sea geography and state capacity decoders share a final validation pass during combined capture. Standalone reads retain local checks. Observations are checked before native selection. No cached building type or network header survives a capture.
+
+With physical access nodes the allocator validates the full graph, then builds arcs only in active endpoints' connected components. It preserves transit hubs without orders and the original edge order for ties.
+
 | Readout | Aggregation rule |
 |---|---|
 | Market trade volume | Vanilla commodity volume plus final domestic allocated volume, counted once per shipment. Search and category filters update cards; hover does not. |

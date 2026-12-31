@@ -11,6 +11,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace v3 {
@@ -250,13 +251,13 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
   auto readBldgObj = [&](uint32_t handle) -> uint64_t {
     const uint32_t slot = handle & 0xFFFFFFu;
     if (!bldgEntries || slot >= bldgSlots) return 0;
-    const uint64_t entAddr = bldgEntries + uint64_t(slot) * 16ull;
+    std::array<uint8_t, 12> entry{};
+    if (!field(bldgEntries, uint64_t(slot) * 16 + 4, entry)) return 0;
     uint32_t genWord = 0;
     uint64_t obj = 0;
-    if (!field(entAddr, 4, genWord) || (genWord & 0xFF000000u) != (handle & 0xFF000000u) ||
-        !field(entAddr, 8, obj) || !obj) {
-      return 0;
-    }
+    std::memcpy(&genWord, entry.data(), 4);
+    if ((genWord & 0xFF000000u) != (handle & 0xFF000000u)) return 0;
+    std::memcpy(&obj, entry.data() + 4, 8);
     return obj;
   };
 
@@ -280,6 +281,7 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
   out.reserve(states.size());
   detail::GoodsValues bldgSell, totalSell, vanillaBuy, localPrices;
   std::vector<uint32_t> stateBldgs;
+  std::unordered_map<uint64_t, bool> railwayTypes;
 
   for (const auto& s : states) {
     const uint64_t obj = ReadNativeStateObject(read, module, s.id);
@@ -342,9 +344,14 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
         if (!bObj || !field(bObj, 0xE8, level)) return false;
         if (level <= 0) continue;
         uint64_t bType = 0;
-        std::string bKey;
-        if (!field(bObj, 0xF0, bType) || !bType || !detail::ReadPdxShortString(read, bType + 0x18, &bKey)) return false;
-        if (bKey != "building_railway" || !railways.insert(bh).second) continue;
+        if (!field(bObj, 0xF0, bType) || !bType || bType > UINT64_MAX - 0x18) return false;
+        auto kind = railwayTypes.find(bType);
+        if (kind == railwayTypes.end()) {
+          std::string key;
+          if (!detail::ReadPdxShortString(read, bType + 0x18, &key)) return false;
+          kind = railwayTypes.emplace(bType, key == "building_railway").first;
+        }
+        if (!kind->second || !railways.insert(bh).second) continue;
         if (transGoodId < goodCount) {
           const auto sales = readBldgSellGood(bh, transGoodId);
           if (!sales || *sales > INT64_MAX - railTransSell) return false;
@@ -410,7 +417,7 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
     out.push_back(row);
   }
 
-  if (!window.Unchanged() || !current()) return fail("state capacity inputs mutated during copy");
+  if (!window.FinishSection() || !current()) return fail("state capacity inputs mutated during copy");
   if (error) error->clear();
   return out;
 }

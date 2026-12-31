@@ -89,7 +89,7 @@ int main(){
     const auto& settled=facts->capacity->states.at(100);
     Check(settled.plannedTransportFixed==4000000 && std::abs(settled.effectivePriceWeight-0.6)<1e-9,
           "transport and price use final throughput and only one LA step");
-    // R308: one freight unit per order here. The prices are fixture inputs,
+    // R308: the prices per unit of freight are fixture inputs,
     // never monetary interpretations of the router's relative edge costs.
     dom->orders[1].consumption=150000;
     dom->orders.push_back({100,UINT32_MAX,7,2,100000,0});
@@ -108,10 +108,10 @@ int main(){
       const auto share=NextFreightBuyerShareFixed(demand,supply);
       Check(share==60000,"the offer uses pre-match supply and demand, not delivered volumes");
       const auto& r=f->domesticCarriage.front();
-      Check((r.primaryFreight+r.detourFreight)*kQuantityScale==shipment.quantity,
-            "the whole fixture lot was delivered at one freight unit per order");
       const auto fee=std::llround((r.primaryFreight*2+r.detourFreight*5)*100000);
-      return QuoteFreight({shipment.quantity,2750000,fee,320000000,0,*share});
+      const auto& flow=f->capacity->flows.at(*r.flow);
+      Check(flow.allocated==r.primaryFreight+r.detourFreight,"bill both carried paths exactly once");
+      return QuoteCarriedFreight({shipment.quantity,2750000,fee,320000000,0,*share},flow.requested,flow.allocated);
     };
     const auto oldBase=source.basePriceImpactFixed;
     for(int mapi=0;mapi<=100000;mapi+=5000){
@@ -121,6 +121,14 @@ int main(){
             "MAPI does not enter the domestic quote or charge a second time");
     }
     source.basePriceImpactFixed=oldBase;
+    // 200 units of freight are needed for 100 heavy goods. Only 100 can arrive.
+    trade->stateCapacities[1].grossInfrastructureFixed=500000;
+    input.goods[1].freightPerOrder=2;
+    const auto heavy=quote();
+    Check(heavy && heavy->goodsFixed==137500000 && heavy->buyerPaidFixed==163900000 &&
+          heavy->sellerReceivedFixed==119900000,"only 50 delivered goods are billed, with 20 rail and 80 road freight");
+    input.goods[1].freightPerOrder=1;
+    trade->stateCapacities[1].grossInfrastructureFixed=1000000;
     trade->stateCapacities[2].grossInfrastructureFixed=300000;
     const auto expanded=quote();
     Check(expanded && expanded->buyerPaidFixed==294200000 && expanded->sellerReceivedFixed==262200000,
@@ -136,6 +144,53 @@ int main(){
           facts->capacity->flows[1].good==1,"estimated sea freight does not take the domestic route's identity");
     dom->orders.resize(2);
     trade->stateCapacities[1].seaAccessFactorFixed=trade->stateCapacities[3].seaAccessFactorFixed=0;
+    // Both endpoints cap the final 200 requested units at 100, even though the first 20 went by rail.
+    source.availableTransportSupplyFixed=4000000;
+    trade->stateCapacities[1].grossInfrastructureFixed=500000;
+    for(int64_t first:{100000,150000}){
+      const auto second=200000-first;
+      dom->orders={{100,UINT32_MAX,7,1,first,0},{200,UINT32_MAX,7,1,0,first},
+                   {100,UINT32_MAX,7,2,second,0},{200,UINT32_MAX,7,2,0,second}};
+      facts=BuildNativeTradeFacts(input);
+      Check(facts && facts->capacity && facts->capacity->flows.size()==2,"two goods have known capacity");
+      for(const auto& f:facts->capacity->flows){
+        Check(std::abs(f.allocated-f.requested/2)<1e-8,"the road shares spare capacity by pending demand");
+        Check(std::abs(f.lostLandCapacity-f.requested/2)<1e-8 && f.lostTransitCapacity<1e-8,
+              "final endpoint use determines the loss after both goods detour");
+      }
+      for(uint32_t id:{100,200}){
+        const auto& st=facts->capacity->states.at(id);
+        Check(std::abs(st.endpointCarried-100)<1e-8 && std::abs(st.unmet.landCapacityCap-100)<1e-8 &&
+              st.unmet.transitCapacityCap<1e-8,"final endpoint losses match the flow ledger");
+      }
+    }
+    network->points[101]={2,1};dom->landHubs[100]={101};
+    dom->portAccess={{9,100,{101,100},{{{200000,100000},{100000,100000}}},100000}};
+    source.seaAccessFactorFixed=80000;
+    facts=BuildNativeTradeFacts(input);
+    Check(facts && facts->capacity && facts->capacity->states.at(100).seaCarried==80 &&
+          facts->capacity->states.at(100).unmet.seaAccessCap==120,
+          "the shared departure port caps the primary and detour together");
+    link(101,200,false);dom->land.back().source=100;
+    facts=BuildNativeTradeFacts(input);
+    Check(facts && facts->capacity && facts->capacity->states.at(100).seaCarried==20 &&
+          facts->capacity->states.at(100).unmet.landCapacityCap==100 &&
+          facts->capacity->states.at(100).unmet.seaAccessCap==0,
+          "a direct land detour neither consumes the original port nor blames it for the shortfall");
+    network->points[201]={8,1};
+    dom->portAccess.push_back({10,200,{201,200},{{{800000,100000},{900000,100000}}},100000});
+    dom->land.pop_back();link(101,201,false);dom->land.back().source=100;dom->land.back().destination=200;
+    source.seaAccessFactorFixed=trade->stateCapacities[1].seaAccessFactorFixed=30000;
+    facts=BuildNativeTradeFacts(input);
+    Check(facts && facts->capacity && facts->capacity->states.at(100).seaCarried==20 &&
+          facts->capacity->states.at(200).seaCarried==30 &&
+          facts->capacity->states.at(100).unmet.seaAccessCap==130 &&
+          facts->capacity->states.at(100).unmet.transitCapacityCap==20,
+          "only the departure port has spare capacity when the detour fills a separate arrival port");
+    dom->land.pop_back();dom->landHubs[100]={100};dom->portAccess.clear();
+    source.seaAccessFactorFixed=trade->stateCapacities[1].seaAccessFactorFixed=0;
+    dom->orders={{100,UINT32_MAX,7,1,100000,0},{200,UINT32_MAX,7,1,0,100000}};
+    source.availableTransportSupplyFixed=9000000;trade->stateCapacities[1].grossInfrastructureFixed=1000000;
     dom->land.erase(dom->land.begin());
     link(100,400,false);link(401,200,false);
     facts=BuildNativeTradeFacts(input);

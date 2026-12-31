@@ -228,9 +228,10 @@ inline std::shared_ptr<const NativeCaptureResult> CopyNativeSnapshot(
   if(!PopulateSnapshotGoods(*snapshot,catalog,&why))return fail(why);
   auto trade=DecodeNativeWorldTrade(read,module,*states,uint32_t(catalog.goods.size()),current,select,&why,selectHub);
   if(!trade)return fail(why);
-  auto geometry=DecodeNativeSplineNetwork(read,module,current,&why);
+  const EconomyReadWindow::Section section{window};
+  auto geometry=DecodeNativeSplineNetwork(section,module,current,&why);
   if(!geometry)return fail(why);
-  auto domestic=DecodeNativeDomesticSources(read,module,*states,uint32_t(catalog.goods.size()),*geometry,current,&why);
+  auto domestic=DecodeNativeDomesticSources(section,module,*states,uint32_t(catalog.goods.size()),*geometry,current,&why);
   if(!domestic)return fail(why);
   if(laneAccess){
     if(!current() || !laneAccess->IsCurrent(request.world,revision))
@@ -242,14 +243,15 @@ inline std::shared_ptr<const NativeCaptureResult> CopyNativeSnapshot(
     if(!access)return fail(why);
     domestic->laneStraitAccess=std::move(*access);
   }else if(selectAccess){
+    if(!window.Unchanged() || !current())return fail("domestic inputs changed before access selection");
     auto access=DecodeDomesticStraitAccess(read,module,*domestic,*trade,current,selectAccess,&why);
     if(!access)return fail(why);
     domestic->straitAccess=std::move(*access);
   }
   trade->domestic=std::make_shared<const NativeDomesticSources>(std::move(*domestic));
-  auto sea=DecodeNativeSeaGeography(read,module,tlsArray,*states,*trade,current,&why);
+  auto sea=DecodeNativeSeaGeography(section,module,tlsArray,*states,*trade,current,&why);
   if(!sea)return fail(why);
-  auto capacities=DecodeNativeStateCapacities(read,module,before->world,*states,catalog.goods,current,&why);
+  auto capacities=DecodeNativeStateCapacities(section,module,before->world,*states,catalog.goods,current,&why);
   if(!capacities)return fail(why);
   trade->stateCapacities=std::move(*capacities);
   trade->capacityParams=request.capacityParams;

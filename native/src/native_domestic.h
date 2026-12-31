@@ -150,7 +150,7 @@ std::optional<NativeDomesticSources> DecodeNativeDomesticSources(const Reader& r
      !field(machine,0x120,world) || !field(world,0,type) || type!=module+ProfileValue(0x046b7e30,0x046e1030) ||
      !field(machine,0xb0,provinces) || !field(machine,0xb8,provinceCap) ||
      !field(machine,0xbc,provinceCount) || provinceCount>provinceCap || provinceCap>131072 ||
-     !provinceCount || world>UINT64_MAX-0x5028)
+     !provinceCount || world>UINT64_MAX-0x5028-0x70)
     return fail("current domestic travel/province manager unavailable");
   manager=world+0x5028;
   if(!field(manager,0,type) || type!=module+ProfileValue(0x046da8c0,0x046ff330))return fail("invalid current travel network manager");
@@ -168,10 +168,12 @@ std::optional<NativeDomesticSources> DecodeNativeDomesticSources(const Reader& r
     provinceStates.emplace(id,uint32_t(state));
     return uint32_t(state);
   };
-  auto array=[&](uint64_t address,uint64_t& data,uint32_t& cap,uint32_t& count){
-    uint64_t alloc=0;
-    return field(address,0,data) && field(address,8,cap) && field(address,0xc,count) &&
-        field(address,0x10,alloc) && count<=cap && cap<=200000 && (count==0 || data);
+  auto array=[&](uint64_t address,uint64_t& data,uint32_t& count){
+    std::array<uint8_t,0x18> header{};
+    if(!read(address,header.data(),header.size()))return false;
+    data=u64(header,0);count=u32(header,0xc);
+    const auto cap=u32(header,8);
+    return count<=cap && cap<=200000 && (count==0 || data);
   };
   struct NodeDef {uint16_t flags=0;uint32_t anchor=0;uint16_t province=0;uint16_t linked=0;
     uint32_t id=0;std::array<int64_t,2> position{};};
@@ -186,11 +188,15 @@ std::optional<NativeDomesticSources> DecodeNativeDomesticSources(const Reader& r
     if(copy.anchor==UINT32_MAX || copy.province==UINT16_MAX)return false;
     nodeDefs.emplace(address,copy);out=copy;return true;
   };
+  struct NodeArray {uint64_t data=0;uint32_t count=0;};
+  NodeArray landNodes,seaNodes;
   auto runtimeNode=[&](uint64_t definition,uint64_t runtime,NodeDef& n){
     if(!nodeDef(definition,n))return false;
-    uint64_t data=0;uint32_t cap=0,count=0;
-    if(!array(manager+((n.flags&0x380)?0x40:0x10),data,cap,count) || n.id>=count ||
-       uint64_t(n.id)*0x30>UINT64_MAX-data || runtime!=data+uint64_t(n.id)*0x30)return false;
+    const bool sea=(n.flags&0x380)!=0;
+    auto& nodes=sea?seaNodes:landNodes;
+    if(!nodes.data && !array(manager+(sea?0x40:0x10),nodes.data,nodes.count))return false;
+    if(n.id>=nodes.count || uint64_t(n.id)*0x30>UINT64_MAX-nodes.data ||
+       runtime!=nodes.data+uint64_t(n.id)*0x30)return false;
     std::array<uint8_t,0x10> row{};
     return read(runtime,row.data(),row.size()) && u32(row,0)==n.id &&
         u16(row,6)==n.province && u64(row,8)==definition;
@@ -199,8 +205,8 @@ std::optional<NativeDomesticSources> DecodeNativeDomesticSources(const Reader& r
   // swap mod merges two hub provinces); each one is a known injection point.
   std::map<uint32_t,std::set<uint32_t>> hubs;
   auto hub=[&](uint32_t state,uint32_t anchor){hubs[state].insert(anchor);};
-  uint64_t data=0;uint32_t cap=0,count=0;
-  if(!array(manager+0x28,data,cap,count))return fail("invalid domestic land connection table");
+  uint64_t data=0;uint32_t count=0;
+  if(!array(manager+0x28,data,count))return fail("invalid domestic land connection table");
   std::vector<uint8_t> rows(size_t(count)*0x40);
   if(count && !read(data,rows.data(),rows.size()))return fail("unreadable domestic land connections");
   for(uint32_t i=0;i<count;++i){
@@ -263,7 +269,7 @@ std::optional<NativeDomesticSources> DecodeNativeDomesticSources(const Reader& r
     if(modeled)result.land.push_back(copy);
     if(local)result.localLand.push_back(copy);
   }
-  if(!array(manager+0x58,data,cap,count))return fail("invalid domestic port transfer table");
+  if(!array(manager+0x58,data,count))return fail("invalid domestic port transfer table");
   rows.assign(size_t(count)*0x40,0);
   if(count && !read(data,rows.data(),rows.size()))return fail("unreadable domestic port transfers");
   std::set<uint32_t> transferIds;
@@ -333,7 +339,7 @@ std::optional<NativeDomesticSources> DecodeNativeDomesticSources(const Reader& r
   }
   for(const auto& [state,anchors]:hubs)
     result.landHubs.emplace(state,std::vector<uint32_t>(anchors.begin(),anchors.end()));
-  if(!window.Unchanged())return fail("domestic sources changed during copy");
+  if(!window.FinishSection())return fail("domestic sources changed during copy");
   if(!current())return fail("retired domestic sources");
   if(error)error->clear();return result;
 }

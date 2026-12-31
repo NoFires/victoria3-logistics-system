@@ -12,7 +12,13 @@ namespace v3 {
 class EconomyReadWindow {
  public:
   explicit EconomyReadWindow(GoodsMemoryReader reader):m_reader(std::move(reader)){}
+  // Pure decoders can join one capture. The owner must recheck all observations
+  // before publishing anything or passing decoded values to a native selector.
+  struct Section { EconomyReadWindow& owner; };
+  explicit EconomyReadWindow(Section part):m_owner(&part.owner){}
+  bool FinishSection() const {return m_owner || Unchanged();}
   bool Read(uint64_t address,void* out,size_t size) {
+    if(m_owner)return m_owner->Read(address,out,size);
     if(!m_reader || !address || !size || size>UINT64_MAX-address || size>kLimit-m_bytes.size() ||
        m_copies.size()>=kLimit/sizeof(Copy) || !m_reader(address,out,size))return false;
     const auto offset=uint32_t(m_bytes.size());
@@ -46,6 +52,7 @@ class EconomyReadWindow {
  private:
   struct Copy {uint64_t address;uint32_t offset,size;};
   static constexpr size_t kLimit=64*1024*1024; // Separate bounds for observed bytes and range metadata.
+  EconomyReadWindow* m_owner=nullptr;
   GoodsMemoryReader m_reader;
   std::vector<Copy> m_copies;
   std::vector<uint8_t> m_bytes;

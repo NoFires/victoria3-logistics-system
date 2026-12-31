@@ -4,6 +4,12 @@
 
 Records player-facing and developer-facing changes by milestone. `R` numbers denote project rounds. See [Engine notes](ENGINE_RE_NOTES.md) for supported game versions and [Measured results](RESULTS.md) for current limitations. Licensed under [MIT + No Capture License (MITNC-1.1)](../../LICENSE).
 
+## Unreleased · R310 · 2026-12-31
+
+- Fixed how goods share detours. Spare capacity is split by outstanding demand. The final allocation determines which bottlenecks explain undelivered orders.
+- Reduced repeated weekly reads and work on disconnected routes. Capture and planning now have separate timings. [Live checks](RESULTS.md#r310-weekly-cost-and-detours) cover speed changes and two 70-day runs.
+- Offline quotes now account for partial loads. In-game purchases and payments are unchanged.
+
 ## Unreleased · R309 · 2026-12-31
 
 - Single-player plans now follow game weeks. Pausing, retrying a capture or refreshing the UI cannot compound Logistics Access changes within the week. World capture and planning still block simulation.

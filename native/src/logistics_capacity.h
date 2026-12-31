@@ -305,6 +305,24 @@ inline void RecordCarried(LogisticsCapacityReport& report, const NormalizedFlow&
   }
 }
 
+// Attribute the remaining demand only after every sibling's endpoint usage is known.
+inline void RecordCapacityLoss(LogisticsCapacityReport& report, FlowCapacityOutcome& f, double seaRoom) {
+  auto& src = report.states.at(f.source);
+  auto& dst = report.states.at(f.destination);
+  const double remaining = std::max(0.0, f.requested - f.allocated);
+  const double afterSea = std::clamp(seaRoom, 0.0, remaining);
+  const double totalRoom = std::min(src.totalCapacity - src.endpointCarried,
+                                    dst.totalCapacity - dst.endpointCarried);
+  f.lostSeaAccess = remaining - afterSea;
+  f.lostTransitCapacity = std::clamp(totalRoom, 0.0, afterSea);
+  f.lostLandCapacity = afterSea - f.lostTransitCapacity;
+  for (auto* st : {&src, &dst}) {
+    st->unmet.seaAccessCap += f.lostSeaAccess;
+    st->unmet.landCapacityCap += f.lostLandCapacity;
+    st->unmet.transitCapacityCap += f.lostTransitCapacity;
+  }
+}
+
 inline void FinalizeLogisticsState(const LogisticsCapacityParams& params,
                                    const StateCapacityInput& inp, StateCapacityOutcome& st) {
   const double totalUsed = st.endpointCarried + st.transitCarried;
@@ -493,10 +511,10 @@ inline std::optional<LogisticsCapacityReport> EvaluateLogisticsCapacity(
   const auto finalAlloc = detail::RunProgressiveBottleneck(work, baseBudgets).allocated;
 
   // Exact per-flow loss attribution against converged sibling P1 usage + state accounting.
-  std::map<uint32_t, double> totalP1Used, seaP1Used;
+  std::map<uint32_t, double> seaP1Used;
   for (size_t i = 0; i < n; ++i) {
+    detail::RecordCarried(out, work[i], finalAlloc[i]);
     for (const auto& v : work[i].endpointVisits) {
-      totalP1Used[v.state] += finalAlloc[i];
       if (v.usesSeaGate) seaP1Used[v.state] += finalAlloc[i];
     }
   }
@@ -504,41 +522,14 @@ inline std::optional<LogisticsCapacityReport> EvaluateLogisticsCapacity(
   out.flows.resize(n);
   for (size_t i = 0; i < n; ++i) {
     const auto& nf = work[i];
-    const double alloc = finalAlloc[i];
-    double seaMax = nf.requested;
+    double seaRoom = nf.requested;
     for (const auto& v : nf.endpointVisits) {
-      if (!v.usesSeaGate) continue;
-      const double remSea = std::max(0.0, baseBudgets.seaRem[v.state] - (seaP1Used[v.state] - alloc));
-      if (baseBudgets.seaStrictlySmaller[v.state]) seaMax = std::min(seaMax, remSea);
+      if (v.usesSeaGate && baseBudgets.seaStrictlySmaller[v.state])
+        seaRoom = std::min(seaRoom, baseBudgets.seaRem[v.state] - seaP1Used[v.state]);
     }
-    double p1Max = seaMax;
-    for (const auto& v : nf.endpointVisits) {
-      const double remTot = std::max(0.0, baseBudgets.totalRem[v.state] - (totalP1Used[v.state] - alloc));
-      p1Max = std::min(p1Max, remTot);
-    }
-    p1Max = std::max(p1Max, alloc);
-    seaMax = std::max(seaMax, p1Max);
-
-    FlowCapacityOutcome fo;
-    fo.good = nf.good;
-    fo.source = nf.source;
-    fo.destination = nf.destination;
-    fo.requested = nf.requested;
-    fo.allocated = alloc;
-    fo.lostSeaAccess = std::max(0.0, nf.requested - seaMax);
-    fo.lostLandCapacity = std::max(0.0, seaMax - p1Max);
-    fo.lostTransitCapacity = std::max(0.0, p1Max - alloc);
-    out.flows[nf.originalIndex] = fo;
-
-    auto& src = out.states.at(nf.source);
-    auto& dst = out.states.at(nf.destination);
-    detail::RecordCarried(out, nf, alloc);
-    src.unmet.seaAccessCap += fo.lostSeaAccess;
-    dst.unmet.seaAccessCap += fo.lostSeaAccess;
-    src.unmet.landCapacityCap += fo.lostLandCapacity;
-    dst.unmet.landCapacityCap += fo.lostLandCapacity;
-    src.unmet.transitCapacityCap += fo.lostTransitCapacity;
-    dst.unmet.transitCapacityCap += fo.lostTransitCapacity;
+    auto& fo = out.flows[nf.originalIndex];
+    fo = {nf.good, nf.source, nf.destination, nf.requested, finalAlloc[i]};
+    detail::RecordCapacityLoss(out, fo, seaRoom);
   }
 
   for (auto& [sid, st] : out.states) {

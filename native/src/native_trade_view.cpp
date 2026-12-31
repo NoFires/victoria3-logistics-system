@@ -23,7 +23,8 @@ struct DomesticTrip { size_t shipment; uint32_t from,to; };
 // One residual pass on the same physical hubs, without reopening any committed allocation.
 bool RerouteTransit(const NativeDomesticModel& dom,const std::vector<DomesticTrip>& trips,
     const LogisticsCapacityParams& params,const std::vector<StateCapacityInput>& states,
-    LogisticsCapacityReport& report,std::vector<NativeDomesticCarriage>& carriage,
+    const std::vector<LogisticsCandidateFlow>& flows,LogisticsCapacityReport& report,
+    std::vector<NativeDomesticCarriage>& carriage,
     const std::function<bool()>& cancelled){
   constexpr double eps=1e-9;
   auto flowFor=[&](const DomesticTrip& t)->const auto& {return report.flows[*carriage[t.shipment].flow];};
@@ -80,7 +81,8 @@ bool RerouteTransit(const NativeDomesticModel& dom,const std::vector<DomesticTri
     for(const auto& trip:requests){
       if(!std::isfinite(distance[trip.to]))continue;
       const auto& f=flowFor(trip);
-      detail::NormalizedFlow path{trip.shipment,f.good,f.source,f.destination,f.lostTransitCapacity};
+      // Share by pending demand and apply the new path's physical gates once.
+      detail::NormalizedFlow path{trip.shipment,f.good,f.source,f.destination,f.requested-f.allocated};
       auto& route=carriage[trip.shipment].detour;
       std::map<uint32_t,bool> visits{{f.source,false},{f.destination,false}};
       for(uint32_t v=trip.to;v!=source;){
@@ -97,6 +99,25 @@ bool RerouteTransit(const NativeDomesticModel& dom,const std::vector<DomesticTri
   }
   if(alternatives.empty())return true;
   const auto extra=detail::RunProgressiveBottleneck(alternatives,free);
+  // Only endpoint sea usage competes with another endpoint's request. A detour can
+  // bypass the primary port or use a different one, so charge each branch separately.
+  constexpr uint8_t origin=1,destination=2;
+  std::map<uint32_t,double> seaUsed;
+  auto seaGates=[&](const auto& f,const auto& visits,double amount){
+    uint8_t gates=0;
+    for(const auto& v:visits)if(v.usesSeaGate){
+      if(v.state==f.source)gates|=origin;
+      else if(v.state==f.destination)gates|=destination;
+    }
+    if(gates&origin)seaUsed[f.source]+=amount;
+    if(gates&destination)seaUsed[f.destination]+=amount;
+    return gates;
+  };
+  std::vector<std::pair<uint8_t,uint8_t>> ports(flows.size());
+  for(size_t i=0;i<flows.size();++i){
+    const auto gates=seaGates(flows[i],flows[i].visits,report.flows[i].allocated);
+    ports[i]={gates,gates};
+  }
   for(size_t i=0;i<alternatives.size();++i){
     const auto& path=alternatives[i];
     auto& row=carriage[path.originalIndex];
@@ -104,12 +125,29 @@ bool RerouteTransit(const NativeDomesticModel& dom,const std::vector<DomesticTri
     const double q=extra.allocated[i];
     if(q<=0){row.detour.clear();continue;}
     row.detourFreight=q;
-    f.allocated+=q;f.lostTransitCapacity-=q;
+    ports[*row.flow].second=seaGates(f,path.endpointVisits,q);
+    f.allocated+=q;
     detail::RecordCarried(report,path,q);
-    for(const auto& v:path.endpointVisits){
-      auto& s=report.states.at(v.state);
-      s.unmet.transitCapacityCap=std::max(0.0,s.unmet.transitCapacityCap-q);
+  }
+  for(auto& [id,s]:report.states)
+    s.unmet.seaAccessCap=s.unmet.landCapacityCap=s.unmet.transitCapacityCap=0;
+  auto seaRoom=[&](uint32_t id){
+    const auto& s=report.states.at(id);
+    return *s.seaCapacity<s.totalCapacity-eps?std::max(0.0,*s.seaCapacity-seaUsed.at(id)):
+                                             std::numeric_limits<double>::infinity();
+  };
+  for(size_t i=0;i<report.flows.size();++i){
+    auto& f=report.flows[i];
+    const auto [primary,detour]=ports[i];
+    double room=f.requested;
+    if(primary && detour){
+      const auto shared=primary&detour;
+      if(shared&origin)room=std::min(room,seaRoom(f.source));
+      if(shared&destination)room=std::min(room,seaRoom(f.destination));
+      // Opposite single-port paths can use their respective spare capacity independently.
+      if(!shared)room=seaRoom(f.source)+seaRoom(f.destination);
     }
+    detail::RecordCapacityLoss(report,f,room);
   }
   for(const auto& s:states)detail::FinalizeLogisticsState(params,s,report.states.at(s.state));
   return true;
@@ -364,7 +402,8 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
     if(!capReport)return fail(capErr.empty()?"logistics capacity evaluation failed":capErr.c_str());
     for(auto& row:result.domesticCarriage)if(row.flow)row.primaryFreight=capReport->flows[*row.flow].allocated;
     if(!domesticTrips.empty() &&
-       !RerouteTransit(*result.domestic,domesticTrips,trade.capacityParams,capStates,*capReport,result.domesticCarriage,cancelled))
+       !RerouteTransit(*result.domestic,domesticTrips,trade.capacityParams,capStates,capFlows,*capReport,
+                       result.domesticCarriage,cancelled))
       return fail("cancelled");
     // Keep the existing capacity estimate, but a missing or unreliable gate cannot attest carriage.
     for(auto i:unverifiedTrips)result.domesticCarriage[i]={};

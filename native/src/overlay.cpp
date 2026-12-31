@@ -22,6 +22,7 @@
 #include <dxgi1_2.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -2931,6 +2932,7 @@ void Overlay::CopyAtNativeScopeEnd(uint64_t caller) {
     ~FinishAttempt(){at.store(GetTickCount64());}
   } finish{m_lastNativeAttemptAt};
   const uint64_t revision=++m_economyRevision;
+  const auto copyStart=std::chrono::steady_clock::now();
   // Attach owned inputs before freezing the trade snapshot. Never clone its route tables on the UI thread.
   NativeCaptureRequest inputs=*request;
   inputs.capacityParams=config.CapacityParams();
@@ -2949,6 +2951,7 @@ void Overlay::CopyAtNativeScopeEnd(uint64_t caller) {
     return;
   }
   if(m_snapshotMailbox.Publish(request,copy)) {
+    const auto copied=std::chrono::steady_clock::now();
     m_lastNativeAttemptPublished.store(true);
     const auto restored = m_economyWrites.RestorePrices(memory, base, m_economyWorld, access->world,
                                                            copy->snapshot->nativeTrade->stateCapacities);
@@ -2956,9 +2959,12 @@ void Overlay::CopyAtNativeScopeEnd(uint64_t caller) {
                                      ReadNativeStateObject(memory,base,copy->anchorId)))
       RefreshEconomyWritePlan(copy->snapshot,config,generation);
     if (restored) V3_INFO("restored controlled price impacts: states=%zu", restored);
-    V3_INFO("native snapshot copied: thread=%lu world=%llu revision=%llu date=%u states=%zu goods=%zu legacy_orders/rails=not_collected total=%llu ms",
+    const auto planned=std::chrono::steady_clock::now();
+    V3_INFO("native snapshot copied: thread=%lu world=%llu revision=%llu date=%u states=%zu goods=%zu legacy_orders/rails=not_collected total=%llu ms capture=%.2f ms plan=%.2f ms",
         GetCurrentThreadId(),(unsigned long long)request->world,(unsigned long long)revision,
-        copy->identity.date,copy->states.size(),copy->catalog.goods.size(),(unsigned long long)(GetTickCount64()-start));
+        copy->identity.date,copy->states.size(),copy->catalog.goods.size(),(unsigned long long)(GetTickCount64()-start),
+        std::chrono::duration<double,std::milli>(copied-copyStart).count(),
+        std::chrono::duration<double,std::milli>(planned-copied).count());
     const auto& trade=*copy->snapshot->nativeTrade;
     size_t destinations=0,alternatives=0,selected=0;
     for(const auto& group:trade.groups)for(const auto& dest:group.destinations){

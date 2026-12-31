@@ -126,6 +126,14 @@ int main(){
     Check(conflicting.Read(0x10000,&wide,8),"first overlap observation copied");
     memory[3]=1;Check(conflicting.Read(0x10002,&narrow,4),"second overlap observation sees a mutation");memory[3]=0;
     Check(!conflicting.Unchanged(),"conflicting overlapping observations reject even after the byte changes back");
+    EconomyReadWindow batch(reader);
+    EconomyReadWindow first(EconomyReadWindow::Section{batch}),second(EconomyReadWindow::Section{batch});
+    reads.clear();
+    Check(first.Read(0x10000,&wide,8) && first.FinishSection(),"first decoder appends to the batch");
+    memory[3]=1;
+    Check(second.Read(0x10002,&narrow,4) && second.FinishSection(),"second decoder observes the live overlap");
+    memory[3]=0;
+    Check(!batch.Unchanged() && reads.size()==3,"one final check rejects conflicts across joined decoders");
     EconomyReadWindow separated(reader);
     Check(separated.Read(0x10000,&narrow,4) && separated.Read(0x10008,&narrow,4),"separated observations copied");
     reads.clear();Check(separated.Unchanged() && reads==std::vector<std::pair<uint64_t,size_t>>{{0x10000,4},{0x10008,4}},

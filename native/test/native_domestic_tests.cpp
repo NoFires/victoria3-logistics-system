@@ -71,6 +71,23 @@ int main(){
   auto run=[&](Memory& memory){return DecodeNativeDomesticSources(
       [&](auto a,auto p,auto n){return memory.Read(a,p,n);},base,states,2,network,[&]{return memory.current;},&error);};
   auto copy=run(good);
+  {
+    int headers=0;
+    auto measured=[&](uint64_t a,void* p,size_t n){
+      if(a>=world+0x5028+0x28 && a<world+0x5028+0x40)++headers;
+      return good.Read(a,p,n);
+    };
+    Check(DecodeNativeDomesticSources(measured,base,states,2,network,[]{return true;}) && headers==2,
+          "read the complete land array header once and recheck it once");
+    headers=0;
+    EconomyReadWindow batch(measured);
+    const EconomyReadWindow::Section section{batch};
+    Check(DecodeNativeDomesticSources(section,base,states,2,network,[]{return true;}) &&
+          batch.Unchanged() && headers==2,"combined snapshot rechecks pure domestic values only once");
+    good.bytes[world+0x5028+0x3f]^=1;
+    Check(!batch.Unchanged(),"outer validation covers the final byte of the header");
+    good.bytes[world+0x5028+0x3f]^=1;
+  }
   if(!copy)std::printf("reason: %s\n",error.c_str());
   Check(copy && copy->orders.size()==1 && copy->orders[0].state==first && copy->orders[0].production==12345 &&
       copy->orders[0].region==UINT32_MAX,"current local orders preserve full states and explicit scale without derived map");

@@ -5,6 +5,14 @@
 > [!NOTE]
 > This document records live checks, offline regressions, and performance benchmarks across builds targeting Victoria 3 `1.15.3` (Windows x64). Inline archive identifiers such as `v3-analysis/checkpoints/...` and `perf2-*.json` refer to the author's local, non-public verification archives, not missing files in this repository.
 
+## R310 weekly cost and detours
+
+On the same Steam installation, 1837 save, empty playset and V3 Performance 0.5.4 as R309, all four runs matched the earlier three plan summaries and 13 fields per state at load and day 14. Speeds 3 and 5 continued to day 70. Both R310 runs agreed on all 11 plan summaries and on 1,154 states at day 70. The last plan recorded two detours. All four runs used the 17-export chain. The original binaries, settings and saves matched their pre-test hashes after cleanup.
+
+Across 12 matching captures per build, median command-thread time for capture and planning fell from 476.5 to 312.5 ms (34.4%). Across all 28 R310 observations, separate medians were 169.5 ms for capture and 132.4 ms for planning. Part of the speed 5 run overlapped offline tests. Overall simulation speed, A25, Workshop combinations and long-term economic effects remain unverified.
+
+In an offline two-good regression with demand of 150 and 50 and capacity of 100, the final split went from about 66.2 and 33.8 to 75 and 25. Tests also cover bottleneck attribution after detours and quotes based on the fraction carried. These quotes do not move money in the game.
+
 ## R309 game weeks and freight quotes
 
 Using the original Steam 1.15.3 installation and V3 Performance 0.5.4, the same 1837 single-player save ran for 14 game days at each of speeds 1, 3 and 5 and with pauses to switch from 3 to 5 and back. All three plan digests and 13 fields per state at start and end matched across the four runs. The command thread spent 422–500 ms on each capture and plan. A25 performance acceptance remains open. The empty playset did not cover the save's missing mods.

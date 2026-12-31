@@ -34,6 +34,20 @@ int main() {
     CHECK(q->buyerPaidFixed - q->sellerReceivedFixed == lot.feeFixed);
   };
   checkBill(3014, 2574);
+  const auto half = QuoteCarriedFreight(lot, 200, 100);
+  CHECK(half && half->goodsFixed == 1375 * pound && half->buyerPaidFixed - half->sellerReceivedFixed == lot.feeFixed);
+  CHECK(!QuoteCarriedFreight(lot, 100, 0));
+  CHECK(!QuoteCarriedFreight(lot, 100, 101));
+  CHECK(!QuoteCarriedFreight(lot, 0, 1));
+  CHECK(!QuoteCarriedFreight(lot, NAN, 1));
+  CHECK(!QuoteCarriedFreight(lot, 100, INFINITY));
+  // Two deliveries of half a milli-order must not turn into two billable milli-orders.
+  CHECK(!QuoteCarriedFreight({1, pound, 0, pound}, .001, .0005));
+  CHECK(!QuoteCarriedFreight({INT64_MAX, pound, 0, INT64_MAX}, 2, 1));
+  // The rounded double for this three-quarter load hides a quarter milli-order.
+  constexpr int64_t large = int64_t{1} << 53;
+  CHECK(!QuoteCarriedFreight({large - 1, 1, 0, INT64_MAX}, 4, 3));
+  CHECK(QuoteCarriedFreight({large, 1, 0, INT64_MAX}, 4, 3));
   lot.adjustable = false;
   lot.buyerShareFixed = 100000;
   checkBill(3190, 2750);

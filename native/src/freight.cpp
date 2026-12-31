@@ -9,6 +9,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <queue>
 #include <stdexcept>
 #include <thread>
@@ -131,14 +132,31 @@ FreightResult AllocateFreight(const EconomySnapshot& snapshot, const SplineGraph
     // city anchor (suffix 0) can be rail-only; when that rail is not built the
     // state would look unreachable even though its port/road hub is usable.
     // Pick the best-connected allowed hub once for the whole allocation.
-    std::vector<uint32_t> activeDegree(graph.nodes.size(), 0);
-    for (const auto& e : graph.edges) {
+    std::vector<uint32_t> activeDegree(access.empty() ? graph.nodes.size() : 0);
+    // Physical access gates are not transit links. Keep the whole connected
+    // component of each active terminal, including hubs without orders.
+    std::vector<uint32_t> component(access.empty() ? 0 : graph.nodes.size());
+    std::iota(component.begin(),component.end(),0u);
+    const auto root = [&](uint32_t node) {
+      while (component[node] != node) {
+        component[node] = component[component[node]];
+        node = component[node];
+      }
+      return node;
+    };
+    std::vector<uint32_t> activeEdges;
+    for (const auto& [id,ei] : edgeIndex) {
+      const auto& e=graph.edges[ei];
       if (!(policy.allowedTypes & (1u << e.type)) || policy.closedEdges.count(e.id) ||
           (e.type == 1 && !snapshot.builtRailEdges.count(e.id)))
         continue;
-      ++activeDegree[e.from];
-      ++activeDegree[e.to];
+      activeEdges.push_back(ei);
+      if (access.empty()) {
+        ++activeDegree[e.from];
+        ++activeDegree[e.to];
+      } else component[root(e.from)] = root(e.to);
     }
+    for (uint32_t i=0;i<component.size();++i) component[i]=root(i);
     const auto anchorFor = [&](uint32_t region) -> uint32_t {
       uint32_t best = UINT32_MAX, bestDegree = 0;
       for (uint32_t suffix = 0; suffix < 5; ++suffix) {
@@ -166,10 +184,15 @@ FreightResult AllocateFreight(const EconomySnapshot& snapshot, const SplineGraph
       uint32_t source=uint32_t(graph.nodes.size()+(access.empty()?0:indices.size()*2)), sink=source+1;
       Network net(sink+1);
       const double groupFlowStart = nowMs();
-      for (const auto& [id,ei] : edgeIndex) {
+      std::vector<bool> needed(component.size());
+      if (!access.empty()) for (size_t i : indices) {
+        const auto& b=result.balances[i];
+        if (b.availableExport || b.targetImport)
+          for (uint32_t node : access.at(b.state)) needed[component[node]]=true;
+      }
+      for (uint32_t ei : activeEdges) {
         const auto& e=graph.edges[ei];
-        if (!(policy.allowedTypes & (1u<<e.type)) || policy.closedEdges.count(e.id) ||
-            (e.type == 1 && !snapshot.builtRailEdges.count(e.id))) continue;
+        if (!access.empty() && !needed[component[e.from]]) continue;
         double cost=e.length*policy.costPerDistance[e.type];
         AddArc(net,e.from,e.to,limit,cost,ei,true);
         AddArc(net,e.to,e.from,limit,cost,ei,false);

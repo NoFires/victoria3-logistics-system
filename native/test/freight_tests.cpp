@@ -24,6 +24,21 @@ EconomySnapshot Snapshot() {
 }
 int main() {
   {
+    SplineGraph g;g.nodes.resize(7);
+    g.edges={{512,0,1,0,0,0,1},{256,0,1,0,0,0,1},{768,1,2,0,0,0,1},
+             {0,3,4,0,0,0,1},{1024,5,6,0,0,0,1}};
+    auto input=Snapshot();
+    input.orders={{10,1,7,1,1000,0},{20,2,7,1,0,1000},{30,3,8,1,500,0},{40,4,8,1,0,500}};
+    const std::map<uint32_t,std::vector<uint32_t>> access{{10,{0}},{20,{2}},{30,{3}},{40,{4}}};
+    const auto flow=AllocateFreight(input,g,{}, {},access);
+    Require(flow.complete && flow.shipments.size()==2 && flow.shipments[0].route.size()==2 &&
+        flow.shipments[0].route[0].id==256 && flow.shipments[0].route[1].id==768 &&
+        flow.shipments[1].route.size()==1 && flow.shipments[1].route[0].id==0,
+        "physical components retain equal-cost edge order and transit hubs without orders");
+    g.edges.back().to=7;
+    Require(!AllocateFreight(input,g,{}, {},access).complete,"unused physical components still require valid edges");
+  }
+  {
     SplineGraph physical;physical.nodes={{100,0,0},{101,1,0},{102,2,0},{103,3,0}};
     physical.edges={{0,0,1,0,0,0,1},{256,2,3,0,0,0,1}};
     auto input=Snapshot();input.orders={{10,UINT32_MAX,7,1,1000,0},{20,UINT32_MAX,7,1,0,0},{30,UINT32_MAX,7,1,0,1000}};

@@ -1,6 +1,7 @@
 #pragma once
 #include "freight.h"
 #include <algorithm>
+#include <cmath>
 
 namespace v3 {
 
@@ -48,6 +49,27 @@ inline std::optional<FreightQuote> QuoteFreight(const FreightQuoteInput& lot) {
   if (!lot.adjustable && buyer != target) return {};
   const auto seller = lot.feeFixed - buyer;
   return FreightQuote{goods, buyer, seller, goods + buyer, goods - seller};
+}
+
+// Lossless delivery. Quantity is the original order. Fees and costs cover only
+// the carried portion. Do not round fractional milli-orders independently across lots.
+inline std::optional<FreightQuote> QuoteCarriedFreight(FreightQuoteInput lot,
+                                                       double requestedFreight, double carriedFreight) {
+  if (lot.quantityMilli <= 0 || !std::isfinite(requestedFreight) || !std::isfinite(carriedFreight) ||
+      carriedFreight <= 0 || carriedFreight > requestedFreight) return {};
+  if (carriedFreight < requestedFreight) {
+    if (lot.quantityMilli > (int64_t{1} << 53)) return {};
+    const double whole = std::round(double(lot.quantityMilli) * (carriedFreight / requestedFreight));
+    if (whole <= 0 || whole >= lot.quantityMilli) return {};
+    // Compare the cross products before rounding can hide a fractional milli-order.
+    const double product = whole * requestedFreight;
+    if (!std::isfinite(product)) return {};
+    const double error = std::fma(double(lot.quantityMilli), carriedFreight, -product)
+                       - std::fma(whole, requestedFreight, -product);
+    if (std::abs(error) > 1e-7 * requestedFreight) return {};
+    lot.quantityMilli = int64_t(whole);
+  }
+  return QuoteFreight(lot);
 }
 
 } // namespace v3

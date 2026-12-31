@@ -110,7 +110,7 @@ std::optional<NativeSeaGeography> DecodeNativeSeaGeography(const Reader& reader,
     auto identity=region(definition);
     if(!identity || !result.states.emplace(state.id,*identity).second)return fail("invalid or duplicate native state geography");
   }
-  if(!window.Unchanged())return fail("native sea geography changed during copy");
+  if(!window.FinishSection())return fail("native sea geography changed during copy");
   if(!current())return fail("retired native sea geography");
   if(error)error->clear();return result;
 }

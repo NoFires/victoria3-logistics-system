@@ -264,6 +264,29 @@ int main() {
   CHECK(capacity.availableTransportSupplyFixed == 1700000);
   CHECK(capacity.railInfrastructureFixed == 2000000 && !ToStateCapacityInput(capacity).grossInfraFallback);
   CHECK(capacity.priceImpactUnreliable);
+  // Two entries sharing one type. Still resolve each full handle and count rail sales once.
+  put(bucket + 0x18, uint32_t(2));
+  put(bucket + 0x1C, uint32_t(2));
+  put(bucket + 0x44, uint32_t(33));
+  unsigned names = 0, entriesRead = 0;
+  auto measured = [&](uint64_t at, void* dst, size_t n) {
+    if (at == type + 0x18) ++names;
+    if (at >= buildings + 0x100 + 33 * 16 && at < buildings + 0x100 + 34 * 16) ++entriesRead;
+    return read(at, dst, n);
+  };
+  auto observed = DecodeNativeStateCapacities(measured, module, world, {{fullHandle}}, goods, [] { return true; });
+  CHECK(observed && observed->front().availableTransportSupplyFixed == 1700000);
+  CHECK(names == 2 && entriesRead == 3);
+  EconomyReadWindow batch(read);
+  auto joined = DecodeNativeStateCapacities(EconomyReadWindow::Section{batch}, module, world,
+                                             {{fullHandle}}, goods, [] { return true; });
+  CHECK(joined && joined->front().availableTransportSupplyFixed == 1700000 && batch.Unchanged());
+  mem[type + 0x40 + 15] ^= 1;
+  CHECK(!batch.Unchanged());
+  mem[type + 0x40 + 15] ^= 1;
+  put(bucket + 0x44, uint32_t(0x01000021));
+  CHECK(decode()->front().capacityUnreliable);
+  put(bucket + 0x1C, uint32_t(1));
 
   // An unreadable MAPI aggregate must not erase 92 free + 34 rail freight or suppress railway orders.
   constexpr uint64_t direct = 0x250000, baseMod = 0x260000;
