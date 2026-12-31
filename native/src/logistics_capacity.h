@@ -243,18 +243,41 @@ inline BottleneckPassResult RunProgressiveBottleneck(
 
     // A looser gate covering a subset of the same routes must not reserve
     // capacity for endpoints before the tighter gate splits its demand.
-    auto redundant = [&](const Gate& gate) {
+    auto coversGate = [&](const std::pair<uint32_t, bool>& selfKey, const Gate& gate, bool strictOnly) {
       // Any covering gate must occur on the first pending route.
       const auto& first = flows[gate.visits.front().first];
       auto covers = [&](const LogisticsStateVisit& v) {
         for (bool sea : {false, true}) {
           if (sea && !v.usesSeaGate) break;
-          const auto it = gates.find({v.state, sea});
-          if (it == gates.end() || it->second.remaining >= gate.remaining) continue;
+          const std::pair<uint32_t, bool> key{v.state, sea};
+          if (key == selfKey) continue;
+          const auto it = gates.find(key);
+          if (it == gates.end()) continue;
+          const bool equalRem = !strictOnly && it->second.remaining <= gate.remaining + kEps &&
+                                gate.rate[1] < 1.0;
+          if (!strictOnly && it->second.remaining >= gate.remaining && !equalRem) continue;
+          if (strictOnly && it->second.remaining >= gate.remaining) continue;
           const auto& routes = it->second.visits;
-          if (routes.size() >= gate.visits.size() &&
-              std::includes(routes.begin(), routes.end(), gate.visits.begin(), gate.visits.end(),
-                            [](const auto& a, const auto& b) { return a.first < b.first; })) return true;
+          if (routes.size() < gate.visits.size()) continue;
+          // Two-pointer check: containment by flow ID plus whether every covered
+          // visit is P1 at the covering gate (so even unrelated P2 flows at the
+          // covering gate cannot violate equal-capacity symmetry).
+          size_t ri = 0;
+          bool included = true, allCoveredP1 = true;
+          for (const auto& gv : gate.visits) {
+            while (ri < routes.size() && routes[ri].first < gv.first) ++ri;
+            if (ri == routes.size() || routes[ri].first != gv.first) {
+              included = false;
+              break;
+            }
+            if (routes[ri].second) allCoveredP1 = false;
+            ++ri;
+          }
+          if (!included) continue;
+          if (it->second.remaining < gate.remaining ||
+              (equalRem && (it->second.rate[1] >= 1.0 || allCoveredP1))) {
+            return true;
+          }
         }
         return false;
       };
@@ -267,24 +290,56 @@ inline BottleneckPassResult RunProgressiveBottleneck(
     for (const auto& [key, gate] : gates) {
       if (gate.rate[1] < 1.0 &&
           std::any_of(gate.visits.begin(), gate.visits.end(), [](const auto& v) { return !v.second; }) &&
-          !redundant(gate))
+          !coversGate(key, gate, false))
         for (const auto& [i, transit] : gate.visits) if (transit) share[i] = -1.0;
     }
     for (auto& [key, gate] : gates) {
       double demand = 0.0;
       for (const auto& [i, transit] : gate.visits) if (share[i] >= 0.0) demand += flows[i].requested;
-      gate.rate[0] = gate.rate[1] = demand <= gate.remaining ? 1.0 : gate.remaining / demand;
+      gate.rate[0] = gate.rate[1] = demand <= gate.remaining + kEps ? 1.0 : gate.remaining / demand;
       for (const auto& [i, transit] : gate.visits) share[i] = std::min(share[i], gate.rate[0]);
     }
     if (settle()) continue;
-    if (std::erase_if(gates, [&](const auto& entry) { return redundant(entry.second); })) continue;
+    if (std::erase_if(gates, [&](const auto& entry) { return coversGate(entry.first, entry.second, true); })) continue;
 
-    // Cyclic reservations: the tightest physical gate can grant this fraction
-    // to all its routes without exceeding any other total or sea budget.
+    // Cyclic reservations: when one physical state is uniquely tightest and its
+    // P1-first rates satisfy every other gate, honor P1 priority on that gate.
+    // Otherwise grant the safe minimum ratio to all its routes (preserving
+    // order-independent fairness on symmetric cyclic ties).
+    const bool uniqueTightest = std::none_of(gates.begin(), gates.end(), [&](const auto& entry) {
+      if (entry.first.first == tightest->first.first) return false;
+      double total = 0.0;
+      for (const auto& [i, transit] : entry.second.visits) total += flows[i].requested;
+      return total > entry.second.remaining + kEps && entry.second.remaining / total <= ratio + kEps;
+    });
+    double p1Demand = 0.0, p2Demand = 0.0;
+    for (const auto& [i, transit] : tightest->second.visits)
+      (transit ? p2Demand : p1Demand) += flows[i].requested;
+    const double p1Rate = p1Demand <= tightest->second.remaining + kEps ? 1.0 : tightest->second.remaining / p1Demand;
+    const double p2Left = std::max(0.0, tightest->second.remaining - p1Demand);
+    const double p2Rate = p2Demand <= p2Left + kEps ? 1.0 : p2Left / p2Demand;
+    bool prioritySafe = uniqueTightest;
+    if (prioritySafe) {
+      std::unordered_map<size_t, double> grant;
+      for (const auto& [i, transit] : tightest->second.visits)
+        grant[i] = flows[i].requested * (transit ? p2Rate : p1Rate);
+      for (const auto& [key, gate] : gates) {
+        double used = 0.0;
+        for (const auto& [i, transit] : gate.visits) {
+          if (auto found = grant.find(i); found != grant.end()) used += found->second;
+        }
+        if (used > gate.remaining + kEps) {
+          prioritySafe = false;
+          break;
+        }
+      }
+    }
     for (const auto& [i, transit] : tightest->second.visits) {
-      done[i] = res.cappedByGate[i] = true;
-      res.cappedBySea[i] = tightest->first.second;
-      res.allocated[i] *= ratio;
+      const double rate = prioritySafe ? (transit ? p2Rate : p1Rate) : ratio;
+      done[i] = true;
+      res.cappedByGate[i] = rate < 1.0;
+      res.cappedBySea[i] = res.cappedByGate[i] && tightest->first.second;
+      res.allocated[i] *= rate;
     }
   }
   return res;
@@ -434,17 +489,26 @@ inline std::optional<LogisticsCapacityReport> EvaluateLogisticsCapacity(
     row.state = s.state;
     row.grossInfraFallback = s.grossInfraFallback;
     row.priceImpactUnreliable = s.priceImpactUnreliable;
-    const double deductions = s.grossInfraFallback ? 0.0 : (s.railInfrastructure + s.infrastructureUsage);
-    row.nonRailNetInfrastructure = std::max(0.0, *s.grossInfrastructure - deductions);
-    row.baseCapacity = row.nonRailNetInfrastructure * params.k1;
-    row.railCapacity = std::max(0.0, s.availableTransportSupply) * params.RailPerTransport();
-    row.totalCapacity = row.baseCapacity + row.railCapacity;
-    baseBudgets.totalRem[s.state] = row.totalCapacity;
-    if (s.seaAccessFactor.has_value()) {
-      const double fSea = std::clamp(*s.seaAccessFactor, params.seaAccessMin, 1.0);
-      row.seaCapacity = row.totalCapacity * fSea;
-      baseBudgets.seaRem[s.state] = *row.seaCapacity;
-      baseBudgets.seaStrictlySmaller[s.state] = (*row.seaCapacity < row.totalCapacity - 1e-9);
+    if (s.grossInfraFallback) {
+      row.nonRailNetInfrastructure = 0.0;
+      row.baseCapacity = 0.0;
+      row.railCapacity = 0.0;
+      row.totalCapacity = 0.0;
+      baseBudgets.totalRem[s.state] = 0.0;
+      row.seaCapacity = std::nullopt;
+    } else {
+      const double deductions = s.railInfrastructure + s.infrastructureUsage;
+      row.nonRailNetInfrastructure = std::max(0.0, *s.grossInfrastructure - deductions);
+      row.baseCapacity = row.nonRailNetInfrastructure * params.k1;
+      row.railCapacity = std::max(0.0, s.availableTransportSupply) * params.RailPerTransport();
+      row.totalCapacity = row.baseCapacity + row.railCapacity;
+      baseBudgets.totalRem[s.state] = row.totalCapacity;
+      if (s.seaAccessFactor.has_value()) {
+        const double fSea = std::clamp(*s.seaAccessFactor, params.seaAccessMin, 1.0);
+        row.seaCapacity = row.totalCapacity * fSea;
+        baseBudgets.seaRem[s.state] = *row.seaCapacity;
+        baseBudgets.seaStrictlySmaller[s.state] = (*row.seaCapacity < row.totalCapacity - 1e-9);
+      }
     }
     inputByState[s.state] = s;
     out.states[s.state] = row;
@@ -614,7 +678,8 @@ inline void BuildLogisticsCapacityInputsFromFreight(
     for (uint32_t nodeIdx : nodes) nodeToState[nodeIdx] = st;
   }
   for (const auto& ord : snapshot.orders) {
-    if (ord.region == UINT32_MAX || nodeToState.count(ord.state)) continue;
+    if (ord.region == UINT32_MAX || snapshot.stateTerminals.count(ord.state) ||
+        stateAccess.count(ord.state)) continue;
     auto it = graph.byId.find(ord.region * 100u);
     if (it != graph.byId.end()) nodeToState.emplace(it->second, ord.state);
   }

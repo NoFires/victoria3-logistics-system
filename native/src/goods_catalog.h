@@ -83,7 +83,7 @@ inline GoodsCatalog DecodeGoodsCatalog(const GoodsMemoryReader& reader, uint64_t
 #if defined(FREIGHT_PROFILE_1153)
     int16_t price=0;
     field(bytes,0x44,&price);
-    result.goods.back().basePriceFixed=(price>0?price:1)*100000LL;
+    result.goods.back().basePriceFixed=price>0?int64_t(price)*100000LL:0;
     result.goods.back().fixedPrice=bool(flags&4);
 #endif
   }

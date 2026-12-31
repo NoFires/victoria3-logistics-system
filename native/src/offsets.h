@@ -90,10 +90,12 @@ constexpr uint32_t kRvaRefreshAssetRoots  = ProfileValue(0x03E16BD0, 0x03E3D950)
 constexpr uint32_t kRvaArrowSubmitDomain  = ProfileValue(0x0541CE90, 0x0544BEB0);
 constexpr uint32_t kRvaArrowSubmitStage   = ProfileValue(0x05418A98, 0x05447A90);
 
-// Stage 2B / Stage 3 controlled economy write hooks (default disabled).
+// Stage 2B / Stage 3 controlled economy write hooks (single-player default on, multiplayer refused).
 constexpr uint32_t kRvaStateUpdateAccessAndImpact = ProfileValue(0x00D9DF00, 0x00DACDD0);
 constexpr uint32_t kRvaStateRebuildOrders         = ProfileValue(0x00D9E180, 0x00DAD050);
 constexpr uint32_t kRvaGoodsCounterAdd            = ProfileValue(0x01477BD0, 0x0148ACC0);
+// GameIsMultiplayer (RVA 0x2038B70) tests the entire DWORD in 1.15.3; 0 (fail-closed) on 1.15.1.
+constexpr uint32_t kRvaGameIsMultiplayer          = ProfileValue(0, 0x05C9D6D0);
 
 // Object layout observed from the constructor and both constructor wrappers.
 constexpr uint32_t kObjectSize            = 0x000000E0;

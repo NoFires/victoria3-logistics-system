@@ -29,11 +29,13 @@ struct NativeStateCapacitySnapshot {
   int64_t infrastructureUsageFixed = 0;
   int64_t availableTransportSupplyFixed = 0;
   int64_t seaAccessFactorFixed = 0;
+  bool hasSeaAccess = false; // Distinguishes coastal (incl. 100% blockaded 0.0) from inland states.
   int64_t basePriceImpactFixed = 75000;
   int64_t scriptPriceModifiersFixed = 0;
   int64_t vanillaMarketAccessFixed = 100000;
   int64_t stateOutputValueFixed = 0;
   int64_t localTransPriceFixed = 0;
+  std::vector<int64_t> localPricesFixed; // Optional read-only CState local prices (1e5 fixed).
   bool priceImpactUnreliable = false;
   bool operator==(const NativeStateCapacitySnapshot&) const = default;
 };
@@ -155,7 +157,11 @@ inline StateCapacityInput ToStateCapacityInput(const NativeStateCapacitySnapshot
   in.railInfrastructure = std::max(0.0, double(raw.railInfrastructureFixed) / 100000.0);
   in.infrastructureUsage = std::max(0.0, double(raw.infrastructureUsageFixed) / 100000.0);
   in.availableTransportSupply = raw.capacityUnreliable ? 0.0 : std::max(0.0, double(raw.availableTransportSupplyFixed) / 100000.0);
-  in.seaAccessFactor = std::clamp(double(raw.seaAccessFactorFixed) / 100000.0, 0.0, 1.0);
+  if (!raw.capacityUnreliable && (raw.hasSeaAccess || raw.seaAccessFactorFixed > 0)) {
+    in.seaAccessFactor = std::clamp(double(raw.seaAccessFactorFixed) / 100000.0, 0.0, 1.0);
+  } else {
+    in.seaAccessFactor = std::nullopt;
+  }
   in.basePriceImpact = double(raw.basePriceImpactFixed) / 100000.0;
   in.scriptPriceModifiers = double(raw.scriptPriceModifiersFixed) / 100000.0;
   in.vanillaMarketAccess = std::clamp(double(raw.vanillaMarketAccessFixed) / 100000.0, 0.0, 1.0);
@@ -171,7 +177,8 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
     const Reader& reader, uint64_t module, uint64_t world,
     const std::vector<NativeStateEconomy>& states,
     const GoodsVec& catalogGoods,
-    const Current& current, std::string* error = nullptr) {
+    const Current& current, std::string* error = nullptr,
+    const std::set<uint32_t>* seaEligibleStates = nullptr) {
   auto fail = [&](const char* why) -> std::optional<std::vector<NativeStateCapacitySnapshot>> {
     if (error) *error = why;
     return std::nullopt;
@@ -281,7 +288,8 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
   out.reserve(states.size());
   detail::GoodsValues bldgSell, totalSell, vanillaBuy, localPrices;
   std::vector<uint32_t> stateBldgs;
-  std::unordered_map<uint64_t, bool> railwayTypes;
+  enum class BuildingKind : uint8_t { Other, Railway, Port };
+  std::unordered_map<uint64_t, BuildingKind> buildingKinds;
 
   for (const auto& s : states) {
     const uint64_t obj = ReadNativeStateObject(read, module, s.id);
@@ -328,12 +336,16 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
     const bool havePrices = detail::ReadGoodsCounterValues(read, obj + kStateOffLocalPrices, goodCount, localPrices);
     if (!haveBldgSell || !haveTotalSell || !haveVanillaBuy) return fail("unreadable CState building goods counters");
 
-    if (havePrices && transGoodId < goodCount) {
-      row.localTransPriceFixed = localPrices[transGoodId];
-      row.stateOutputValueFixed = detail::BuildingSalesFixed(bldgSell, localPrices, goodCount);
+    if (havePrices) {
+      row.localPricesFixed.assign(localPrices.begin(), localPrices.begin() + goodCount);
+      if (transGoodId < goodCount) {
+        row.localTransPriceFixed = localPrices[transGoodId];
+        row.stateOutputValueFixed = detail::BuildingSalesFixed(bldgSell, localPrices, goodCount);
+      }
     }
 
     // A state's spare transportation is only a ceiling, never a substitute for railway sales.
+    bool hasPortBuilding = false;
     auto readRailCapacity = [&]() {
       if (!lookupStateBuildings(s.id, stateBldgs)) return false;
       std::set<uint32_t> railways;
@@ -345,13 +357,20 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
         if (level <= 0) continue;
         uint64_t bType = 0;
         if (!field(bObj, 0xF0, bType) || !bType || bType > UINT64_MAX - 0x18) return false;
-        auto kind = railwayTypes.find(bType);
-        if (kind == railwayTypes.end()) {
+        auto kind = buildingKinds.find(bType);
+        if (kind == buildingKinds.end()) {
           std::string key;
           if (!detail::ReadPdxShortString(read, bType + 0x18, &key)) return false;
-          kind = railwayTypes.emplace(bType, key == "building_railway").first;
+          BuildingKind parsed = BuildingKind::Other;
+          if (key == "building_railway") parsed = BuildingKind::Railway;
+          else if (key == "building_port") parsed = BuildingKind::Port;
+          kind = buildingKinds.emplace(bType, parsed).first;
         }
-        if (!kind->second || !railways.insert(bh).second) continue;
+        if (kind->second == BuildingKind::Port) {
+          hasPortBuilding = true;
+          continue;
+        }
+        if (kind->second != BuildingKind::Railway || !railways.insert(bh).second) continue;
         if (transGoodId < goodCount) {
           const auto sales = readBldgSellGood(bh, transGoodId);
           if (!sales || *sales > INT64_MAX - railTransSell) return false;
@@ -414,6 +433,9 @@ inline std::optional<std::vector<NativeStateCapacitySnapshot>> DecodeNativeState
       return true;
     };
     row.capacityUnreliable = !readRailCapacity();
+    row.hasSeaAccess = !row.capacityUnreliable &&
+        (row.seaAccessFactorFixed > 0 || hasPortBuilding ||
+         (seaEligibleStates && seaEligibleStates->count(s.id) != 0));
     out.push_back(row);
   }
 

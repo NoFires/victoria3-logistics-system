@@ -544,6 +544,128 @@ void TestTenYearCapacityShocks() {
   CHECK(wrongLa == 0);
 }
 
+void TestWaveACapacityEdgeCases() {
+  // 1. grossInfraFallback zero-out inside EvaluateLogisticsCapacity even with positive inputs.
+  {
+    v3::LogisticsCapacityParams p;
+    p.k1 = 20.0;
+    p.transportPerFreight = 0.05;
+    v3::StateCapacityInput fallback{1, 100.0, 10.0, 5.0, true, 50.0, 0.80};
+    auto res = v3::EvaluateLogisticsCapacity(p, {fallback}, {}, {});
+    CHECK(res.has_value());
+    if (res) {
+      const auto& st = res->states.at(1);
+      CHECK(st.grossInfraFallback);
+      CHECK_NEAR(st.nonRailNetInfrastructure, 0.0, 1e-12);
+      CHECK_NEAR(st.baseCapacity, 0.0, 1e-12);
+      CHECK_NEAR(st.railCapacity, 0.0, 1e-12);
+      CHECK_NEAR(st.totalCapacity, 0.0, 1e-12);
+      CHECK(!st.seaCapacity.has_value());
+    }
+  }
+
+  // 2. Equal-capacity boundary continuity: A(100) - B(b) - C(200) must stay 50/50 at b == 100.0.
+  {
+    v3::LogisticsCapacityParams p;
+    p.k1 = 1.0;
+    for (double b : {100.0, 100.0001, 140.0, 150.0}) {
+      std::vector<v3::StateCapacityInput> states{{1, 100}, {2, b}, {3, 200}};
+      std::vector<v3::StateEndpointDemand> demands{{1, 1, 0, 200}, {2, 1, 100, 0}, {3, 1, 100, 0}};
+      std::vector<v3::LogisticsCandidateFlow> flows{
+          {1, 1, 2, 100, {{1, false}, {2, false}}},
+          {1, 1, 3, 100, {{1, false}, {2, false}, {3, false}}},
+      };
+      for (int rev = 0; rev < 2; ++rev) {
+        auto res = v3::EvaluateLogisticsCapacity(p, states, demands, flows);
+        CHECK(res.has_value());
+        if (res) {
+          CHECK_NEAR(res->flows[0].allocated, 50.0, 1e-8);
+          CHECK_NEAR(res->flows[1].allocated, 50.0, 1e-8);
+        }
+        std::reverse(flows.begin(), flows.end());
+      }
+    }
+  }
+
+  // 3. Asymmetric cyclic interlock: uniquely tightest gate X(50) must still prefer P1 over P2.
+  {
+    v3::LogisticsCapacityParams p;
+    p.k1 = 1.0;
+    std::vector<v3::StateCapacityInput> states{{1, 100}, {2, 100}, {3, 50}, {4, 800}};
+    std::vector<v3::LogisticsCandidateFlow> flows{
+        {1, 3, 4, 50, {{3, false}, {2, false}, {4, false}}}, // P1 at X(3), P2 at B(2)
+        {2, 1, 4, 50, {{1, false}, {3, false}, {4, false}}}, // P1 at A(1), P2 at X(3)
+        {3, 2, 4, 100, {{2, false}, {1, false}, {4, false}}}, // P1 at B(2), P2 at A(1)
+    };
+    std::vector<v3::StateEndpointDemand> demands;
+    for (const auto& f : flows) {
+      demands.push_back({f.source, f.good, 0, f.quantity});
+      demands.push_back({f.destination, f.good, f.quantity, 0});
+    }
+    for (int rev = 0; rev < 2; ++rev) {
+      auto res = v3::EvaluateLogisticsCapacity(p, states, demands, flows);
+      CHECK(res.has_value());
+      if (res) {
+        std::map<uint32_t, double> byGood;
+        for (const auto& f : res->flows) {
+          byGood[f.good] = f.allocated;
+          CHECK_NEAR(f.allocated + f.lostLandCapacity + f.lostSeaAccess + f.lostTransitCapacity, f.requested, 1e-8);
+        }
+        CHECK_NEAR(byGood[1], 50.0, 1e-8);
+        CHECK_NEAR(byGood[2], 0.0, 1e-8);
+        CHECK_NEAR(byGood[3], 50.0, 1e-8);
+        for (const auto& [id, st] : res->states) {
+          CHECK(st.endpointCarried + st.transitCarried <= st.totalCapacity + 1e-8);
+          CHECK_NEAR(st.FulfilledTotal() + st.unmet.Total(), st.TargetTotal(), 1e-8);
+        }
+      }
+      std::reverse(flows.begin(), flows.end());
+    }
+  }
+
+  // 4. Cycle-breaking pass must apply kEps tolerance when demand exceeds remaining by 1e-15.
+  {
+    std::vector<v3::detail::NormalizedFlow> flows(2);
+    flows[0].endpointVisits = {{1, false}};
+    flows[0].transitVisits = {{2, false}};
+    flows[0].requested = 50.0 + 1e-15;
+    flows[1].endpointVisits = {{2, false}};
+    flows[1].transitVisits = {{1, false}};
+    flows[1].requested = 50.0;
+    v3::detail::GateBudgets budgets{{{1, 100.0}, {2, 100.0}}, {}, {}};
+    auto r = v3::detail::RunProgressiveBottleneck(flows, budgets);
+    CHECK(Near(r.allocated[0], flows[0].requested, 1e-12) && !r.cappedByGate[0]);
+    CHECK(Near(r.allocated[1], flows[1].requested, 1e-12) && !r.cappedByGate[1]);
+  }
+
+  // 5. Legacy nodeToState fallback must check stateTerminals/stateAccess by state ID, not nodeToState[stateId].
+  {
+    v3::EconomySnapshot snap;
+    snap.world = 1; snap.revision = 1;
+    snap.goods = {{1, "grain", "staple", 1.0, false, "Grain", 1.0, false, true}};
+    snap.orders = {
+        {1, 10, 1, 1, 100000, 0},
+        {2, 20, 1, 1, 0, 100000},
+    };
+    v3::SplineGraph g;
+    g.nodes = {{0, 0, 0}, {1, 10, 0}}; // nodeIdx 1 collides with state ID 1
+    g.byId = {{1000, 0}, {2000, 1}};
+    g.edges = {{5, 0, 1, 0, 0, 0, 10.0f}};
+    v3::FreightResult fr;
+    fr.complete = true;
+    fr.shipments = {{1, 2, 1, 1, 100000, 10.0, 10.0, 10.0, {{5, true}}}};
+    std::vector<v3::StateEndpointDemand> demands;
+    std::vector<v3::LogisticsCandidateFlow> flows;
+    // Give node 1 an unrelated state ID 99 via stateTerminals while state 1 has no explicit terminal.
+    snap.stateTerminals = {{99, 1}};
+    v3::BuildLogisticsCapacityInputsFromFreight(snap, g, {}, fr, demands, flows);
+    CHECK(flows.size() == 1);
+    bool sawState1 = false;
+    for (const auto& v : flows.front().visits) sawState1 |= (v.state == 1);
+    CHECK(sawState1);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -559,6 +681,7 @@ int main() {
   TestBetaZeroDampingAndSolverIntegration();
   TestDerivedMap48StateReplay();
   TestTenYearCapacityShocks();
+  TestWaveACapacityEdgeCases();
   std::printf("logistics_capacity_tests: %d passed, %d failed\n", g_passed, g_failed);
   return g_failed == 0 ? 0 : 1;
 }

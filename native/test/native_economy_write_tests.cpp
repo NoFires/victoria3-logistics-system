@@ -90,6 +90,9 @@ int main() {
   CHECK(LimitTransportOrderFixed(2500000, 200, 3750000000LL, 3000000) == 200);
   CHECK(LimitTransportOrderFixed(2500000, 200, 10000000000LL, 5100000) == 200);
   CHECK(LimitTransportOrderFixed(2500000, 200, 10000000000LL, 5099999) == 2500000);
+  // Dual clamp: price >= 51 AND transit exceeds the strict <2% sales cap.
+  CHECK(MaxTransportOrderFixed(3750000000LL, 5100000) == 1470588);
+  CHECK(LimitTransportOrderFixed(3000000, 2500000, 3750000000LL, 5100000) == 1470588);
   for (int64_t price : {1, 2999999, 3000000, 5100000, 5250000}) {
     for (int64_t sales = 1; sales < 5000000000LL; sales += 817871) {
       auto limit = MaxTransportOrderFixed(sales, price);
@@ -262,8 +265,26 @@ int main() {
   CHECK(capacity.grossInfrastructureFixed == 6400000 && capacity.infrastructureUsageFixed == 2100000);
   CHECK(capacity.localTransPriceFixed == 3000000 && capacity.stateOutputValueFixed == 4000000000LL);
   CHECK(capacity.availableTransportSupplyFixed == 1700000);
+  CHECK(capacity.hasSeaAccess && ToStateCapacityInput(capacity).seaAccessFactor == 0.62);
+  CHECK(capacity.localPricesFixed.size() == 2 && capacity.localPricesFixed[0] == 4000000 &&
+        capacity.localPricesFixed[1] == 3000000);
   CHECK(capacity.railInfrastructureFixed == 2000000 && !ToStateCapacityInput(capacity).grossInfraFallback);
   CHECK(capacity.priceImpactUnreliable);
+  // Distinguish inland (no sea access -> nullopt) from 100% blockaded coastal (port/eligible -> 0.0).
+  put(stateObj + 0x68, int64_t(0));
+  const auto inlandZero = decode();
+  CHECK(inlandZero && !inlandZero->front().hasSeaAccess && !ToStateCapacityInput(inlandZero->front()).seaAccessFactor.has_value());
+  const std::set<uint32_t> eligible{fullHandle};
+  const auto eligibleZero = DecodeNativeStateCapacities(read, module, world, {{fullHandle}}, goods, [] { return true; }, nullptr, &eligible);
+  CHECK(eligibleZero && eligibleZero->front().hasSeaAccess && ToStateCapacityInput(eligibleZero->front()).seaAccessFactor == 0.0);
+  for (size_t i = 0; i < 13; ++i) mem[type + 0x40 + i] = "building_port"[i];
+  mem[type + 0x28] = uint64_t(13);
+  const auto portBlockaded = decode();
+  CHECK(portBlockaded && portBlockaded->front().hasSeaAccess && portBlockaded->front().availableTransportSupplyFixed == 0 &&
+        ToStateCapacityInput(portBlockaded->front()).seaAccessFactor == 0.0);
+  for (size_t i = 0; i < 16; ++i) mem[type + 0x40 + i] = "building_railway"[i];
+  mem[type + 0x28] = uint64_t(16);
+  put(stateObj + 0x68, int64_t(62000));
   // Two entries sharing one type. Still resolve each full handle and count rail sales once.
   put(bucket + 0x18, uint32_t(2));
   put(bucket + 0x1C, uint32_t(2));
@@ -363,7 +384,8 @@ int main() {
     const auto degraded = decode();
     CHECK(degraded && degraded->front().availableTransportSupplyFixed == 0);
     const auto input = ToStateCapacityInput(degraded->front());
-    CHECK(input.grossInfraFallback && input.grossInfrastructure == 0 && input.availableTransportSupply == 0);
+    CHECK(input.grossInfraFallback && input.grossInfrastructure == 0 && input.availableTransportSupply == 0 &&
+        !input.seaAccessFactor.has_value());
     mem.insert(std::move(missing));
   }
 #if defined(FREIGHT_PROFILE_1153)
@@ -409,41 +431,44 @@ int main() {
   CHECK(!decode());
 
   uint32_t outId = 0;
-#if defined(FREIGHT_PROFILE_1153)
-  constexpr uint64_t multiplayer = module + 0x05C9D6D0;
-  CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
-  put(multiplayer, uint32_t(0x100));
-  CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
-  put(multiplayer, uint32_t(1));
-  CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
-  put(multiplayer, uint32_t(0));
-#endif
-  CHECK(ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId) && outId == fullHandle);
+  if constexpr (kRvaGameIsMultiplayer != 0) {
+    constexpr uint64_t multiplayer = module + kRvaGameIsMultiplayer;
+    CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
+    put(multiplayer, uint32_t(0x100));
+    CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
+    put(multiplayer, uint32_t(1));
+    CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
+    put(multiplayer, uint32_t(0));
+    CHECK(ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId) && outId == fullHandle);
 
-  // The additional machine flag must also be clear.
-  put(machine + 0x148, uint8_t(1));
-  CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
-  put(machine + 0x148, uint8_t(0));
+    // The additional machine flag must also be clear.
+    put(machine + 0x148, uint8_t(1));
+    CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
+    put(machine + 0x148, uint8_t(0));
 
-  // Wrong world -> refused!
-  CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world + 1, stateObj + 0x18, &outId));
+    // Wrong world -> refused!
+    CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world + 1, stateObj + 0x18, &outId));
 
-  // Non-ingame phase -> refused!
-  put(root + 0x588, uint32_t(2));
-  CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
-  put(root + 0x588, uint32_t(4));
+    // Non-ingame phase -> refused!
+    put(root + 0x588, uint32_t(2));
+    CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
+    put(root + 0x588, uint32_t(4));
 
-  // Stale handle generation -> plan lookup by full 32-bit handle misses recycled slot; replaced DB slot rejected!
-  const uint32_t planHandle = (2u << 24) | 5u;
-  EconomyWritePlan keyedPlan = plan1;
-  keyedPlan.states.clear();
-  keyedPlan.states.emplace(planHandle, e5);
-  CHECK(keyedPlan.states.count(outId) == 1);
-  put(stateObj + 8, (3u << 24) | 5u);
-  CHECK(ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId) &&
-        keyedPlan.states.count(outId) == 0);
-  put(table + 8 + 5ull * 16ull, uint64_t(0x90000));
-  CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
+    // Stale handle generation -> plan lookup by full 32-bit handle misses recycled slot; replaced DB slot rejected!
+    const uint32_t planHandle = (2u << 24) | 5u;
+    EconomyWritePlan keyedPlan = plan1;
+    keyedPlan.states.clear();
+    keyedPlan.states.emplace(planHandle, e5);
+    CHECK(keyedPlan.states.count(outId) == 1);
+    put(stateObj + 8, (3u << 24) | 5u);
+    CHECK(ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId) &&
+          keyedPlan.states.count(outId) == 0);
+    put(table + 8 + 5ull * 16ull, uint64_t(0x90000));
+    CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
+  } else {
+    // Profiles without a verified multiplayer flag fail closed.
+    CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
+  }
 
   EconomyWriteRegistry reg;
   EconomySettings cfg;

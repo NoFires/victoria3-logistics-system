@@ -62,8 +62,8 @@ int main(){
   Check(catalog.goods[3].key=="long_example_goods_key","heap key copied");
 #if defined(FREIGHT_PROFILE_1153)
   Check(catalog.goods[0].basePriceFixed==2000000 && !catalog.goods[0].fixedPrice,"ordinary base price in 1e5 units");
-  Check(catalog.goods[1].basePriceFixed==100000 && !catalog.goods[1].fixedPrice,"zero price uses one");
-  Check(catalog.goods[2].basePriceFixed==100000 && catalog.goods[2].fixedPrice,"negative price uses one and fixed price is independent");
+  Check(catalog.goods[1].basePriceFixed==0 && !catalog.goods[1].fixedPrice,"zero price remains unknown instead of fabricating one pound");
+  Check(catalog.goods[2].basePriceFixed==0 && catalog.goods[2].fixedPrice,"negative price remains unknown and fixed price is independent");
   Check(catalog.goods[3].basePriceFixed==3276700000LL,"maximum signed price scales without overflow");
 #else
   for(const auto& good:catalog.goods)Check(!good.basePriceFixed && !good.fixedPrice,"legacy catalog leaves prices unknown");

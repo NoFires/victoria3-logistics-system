@@ -21,19 +21,36 @@ int main() {
   assert(mailbox.Publish(request, copy));
   EconomySettings cfg;
   assert(cfg.economyBeta == 1.0f && cfg.economySettle);
+  bool invalid = false;
   for (const auto bad : {"-1", "1.1", "1junk", "NaN", "inf", "1e20", ""}) {
-    cfg.Read("economy_settle", bad);
-    cfg.Read("economy_beta", bad);
-    assert(cfg.economySettle && cfg.economyBeta == 1.0f);
+    cfg.Read("economy_settle", bad, &invalid);
+    assert(invalid && !cfg.economySettle);
+    cfg.Read("economy_beta", bad, &invalid);
+    assert(invalid && cfg.economyBeta == 0.0f);
   }
-  cfg.Read("economy_settle", "0");
-  cfg.Read("economy_beta", "0");
-  assert(!cfg.economySettle && cfg.economyBeta == 0.0f);
+  cfg.Read("economy_settle", "true", &invalid);
+  assert(!invalid && cfg.economySettle);
+  cfg.Read(" economy_settle ", " FALSE ", &invalid);
+  assert(!invalid && !cfg.economySettle);
+  cfg.Read("economy_settle", "Yes", &invalid);
+  assert(!invalid && cfg.economySettle);
+  cfg.Read("economy_settle", "off", &invalid);
+  assert(!invalid && !cfg.economySettle);
+  cfg.Read("\xEF\xBB\xBF" "economy_beta", " 0.25 ", &invalid);
+  assert(!invalid && cfg.economyBeta == 0.25f);
+  cfg.Read("economy_settle", "0", &invalid);
+  cfg.Read("economy_beta", "0", &invalid);
+  assert(!invalid && !cfg.economySettle && cfg.economyBeta == 0.0f);
   for (const auto bad : {"-1", "1.1", "1junk", "NaN", "inf", "1e20", ""}) {
-    cfg.Read("economy_settle", bad);
-    cfg.Read("economy_beta", bad);
-    assert(cfg.economySettle && cfg.economyBeta == 1.0f);
+    cfg.Read("economy_settle", bad, &invalid);
+    assert(invalid && !cfg.economySettle);
+    cfg.Read("economy_beta", bad, &invalid);
+    assert(invalid && cfg.economyBeta == 0.0f);
   }
+  cfg.Read("economy_bata", "0", &invalid);
+  assert(invalid);
+  cfg.Read("other_key", "1", &invalid);
+  assert(!invalid);
   cfg.Read("economy_k1", "NaN");
   cfg.Read("economy_c_trans", "0");
   assert(cfg.economyK1 == 20 && cfg.economyTransportPerFreight == 0.05f);
@@ -136,46 +153,71 @@ int main() {
   EconomySettings disabled;
   disabled.economyBeta = 0;
   std::vector<NativeStateCapacitySnapshot> capacities{{.state=id, .world=nativeWorld, .priceImpactModId=153}};
-  auto restore = [&] {return registry.RestorePrices(read, module, world, nativeWorld, capacities);};
+  PriceRestoreStats stats;
+  auto restore = [&] {
+    stats = {};
+    return registry.RestorePrices(read, module, world, nativeWorld, capacities, &stats);
+  };
   auto unpriced = std::make_shared<EconomyWritePlan>(*priced);
   unpriced->states[id].priceImpactUnreliable = true;
   registry.Configuration(changed);
   assert(registry.SetPlan(unpriced, changed));
   cache = 95000;
   assert(!registry.CommitPrice(unpriced, world, mailbox, id, 95000, cache) && cache == 95000);
-  auto writeThenDisable = [&] {
+  auto writeThenDisable = [&](bool keepSettle = false) {
     registry.Configure(EconomySettings{});
     registry.Configuration(changed);
     assert(registry.SetPlan(priced, changed));
     cache = 95000;
     assert(registry.CommitPrice(priced, world, mailbox, id, 95000, cache));
     assert(cache == 51099 && restore() == 0);
-    registry.Configure(disabled);
+    EconomySettings next = disabled;
+    next.economySettle = keepSettle;
+    registry.Configure(next);
     assert(!registry.CommitPrice(priced, world, mailbox, id, 95000, cache));
   };
-  writeThenDisable();
-  capacities.front().priceImpactModId = 0xFFFF;
-  assert(restore() == 0 && cache == 51099);
-  capacities.front().priceImpactModId = 153;
-  capacities.front().priceImpactUnreliable = true;
-  assert(restore() == 0 && cache == 51099);
-  capacities.front().priceImpactUnreliable = false;
-  put(bucket + 4, uint8_t(0));
-  assert(restore() == 0 && cache == 51099);
-  put(bucket + 4, uint8_t(1));
-  put(machine + 0x148, uint8_t(1));
-  assert(restore() == 0 && cache == 51099);
-  put(machine + 0x148, uint8_t(0));
-  assert(restore() == 1 && cache == 95000 && restore() == 0);
-  writeThenDisable();
-  cache = 65000;
-  assert(restore() == 0 && cache == 65000);
-  writeThenDisable();
-  put(bucket + 16, int64_t(85000));
-  assert(restore() == 1 && cache == 85000);
-  writeThenDisable();
-  ++world;
-  assert(restore() == 0 && cache == 51099);
+  if constexpr (kRvaGameIsMultiplayer != 0) {
+    writeThenDisable(true);
+    std::vector<NativeStateCapacitySnapshot> emptyCaps;
+    assert(registry.RestorePrices(read, module, world, nativeWorld, emptyCaps, &stats) == 0);
+    assert(stats.missingState == 1 && stats.sampleSkippedStates.size() == 1 && stats.sampleSkippedStates[0] == id);
+    capacities.front().priceImpactModId = 0xFFFF;
+    assert(restore() == 0 && stats.skippedUnreliable == 1 && cache == 51099);
+    capacities.front().priceImpactModId = 153;
+    capacities.front().priceImpactUnreliable = true;
+    assert(restore() == 0 && stats.skippedUnreliable == 1 && cache == 51099);
+    capacities.front().priceImpactUnreliable = false;
+    put(bucket + 4, uint8_t(0));
+    assert(restore() == 0 && stats.skippedUnreliable == 1 && cache == 51099);
+    put(bucket + 4, uint8_t(1));
+    put(machine + 0x148, uint8_t(1));
+    assert(restore() == 0 && stats.refusedSession == 1 && cache == 51099);
+    put(machine + 0x148, uint8_t(0));
+    assert(restore() == 1 && stats.restored == 1 && !stats.casFailed && cache == 95000 && restore() == 0);
+    // beta=0 with settle=1 keeps the 3B plan usable after restoring prices.
+    auto settleOnly = std::make_shared<EconomyWritePlan>();
+    settleOnly->world = world.load();
+    settleOnly->nativeWorld = nativeWorld;
+    settleOnly->revision = request->revision;
+    settleOnly->settleWriteEnabled = true;
+    registry.Configuration(changed);
+    assert(registry.SetPlan(settleOnly, changed) && currentPlan() == settleOnly);
+    writeThenDisable();
+    cache = 65000;
+    assert(restore() == 0 && stats.casFailed == 1 && stats.sampleCasFailedStates.size() == 1 &&
+           stats.sampleCasFailedStates[0] == id && cache == 65000);
+    assert(restore() == 0 && !stats.casFailed);
+    writeThenDisable();
+    put(bucket + 16, int64_t(85000));
+    assert(restore() == 1 && cache == 85000);
+    writeThenDisable();
+    ++world;
+    assert(restore() == 0 && cache == 51099);
+  } else {
+    writeThenDisable();
+    assert(!ValidateEconomySession(read, module, nativeWorld));
+    assert(restore() == 0 && stats.refusedSession == 1 && cache == 51099);
+  }
 
   std::puts("PASS: default-on economy settings, explicit disable, independent toggles and stale plan rejection");
 }

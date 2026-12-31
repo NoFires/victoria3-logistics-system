@@ -1,9 +1,11 @@
 #pragma once
 #include "profile.h"
+#include "offsets.h"
 #include "logistics_capacity.h"
 #include "native_state_capacity.h"
 #include "native_snapshot.h"
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -11,7 +13,9 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace v3 {
 
@@ -33,25 +37,58 @@ struct EconomySettings {
     return params;
   }
 
-  void Read(std::string_view key, std::string_view text) {
+  void Read(std::string_view key, std::string_view text, bool* outInvalid = nullptr) {
+    if (outInvalid) *outInvalid = false;
+    auto isSpace = [](unsigned char c) {
+      return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    auto trim = [&](std::string_view s) {
+      while (!s.empty() && isSpace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+      while (!s.empty() && isSpace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+      return s;
+    };
+    if (key.starts_with("\xEF\xBB\xBF")) key.remove_prefix(3);
+    key = trim(key);
+    text = trim(text);
+    auto asciiEqIgnoreCase = [](std::string_view a, std::string_view b) {
+      if (a.size() != b.size()) return false;
+      for (size_t i = 0; i < a.size(); ++i) {
+        auto lower = [](unsigned char c) { return (c >= 'A' && c <= 'Z') ? char(c + ('a' - 'A')) : char(c); };
+        if (lower(static_cast<unsigned char>(a[i])) != lower(static_cast<unsigned char>(b[i]))) return false;
+      }
+      return true;
+    };
     auto number = [&](float lo, float hi, float fallback) {
       float value = 0;
       const auto end = text.data() + text.size();
       const auto parsed = std::from_chars(text.data(), end, value);
-      return parsed.ec == std::errc{} && parsed.ptr == end && std::isfinite(value) &&
-             value >= lo && value <= hi ? value : fallback;
+      if (parsed.ec == std::errc{} && parsed.ptr == end && std::isfinite(value) &&
+          value >= lo && value <= hi) {
+        return value;
+      }
+      if (outInvalid) *outInvalid = true;
+      return fallback;
     };
     const EconomySettings defaults;
-    if (key == "economy_beta") economyBeta = number(0, 1, defaults.economyBeta);
+    // Write-enable switches fail closed on unrecognized values instead of enabling writes.
+    if (key == "economy_beta") economyBeta = number(0, 1, 0.0f);
     else if (key == "economy_settle") {
-      if (text == "1") economySettle = true;
-      else if (text == "0") economySettle = false;
-      else economySettle = defaults.economySettle;
+      if (text == "1" || asciiEqIgnoreCase(text, "true") ||
+          asciiEqIgnoreCase(text, "yes") || asciiEqIgnoreCase(text, "on")) {
+        economySettle = true;
+      } else if (text == "0" || asciiEqIgnoreCase(text, "false") ||
+                 asciiEqIgnoreCase(text, "no") || asciiEqIgnoreCase(text, "off")) {
+        economySettle = false;
+      } else {
+        economySettle = false;
+        if (outInvalid) *outInvalid = true;
+      }
     }
     else if (key == "economy_k1") economyK1 = number(0, std::numeric_limits<float>::max(), defaults.economyK1);
     else if (key == "economy_c_trans") economyTransportPerFreight = number(0.01f, 100, defaults.economyTransportPerFreight);
     else if (key == "economy_impact_min") economyImpactMin = number(0, 1, defaults.economyImpactMin);
     else if (key == "economy_max_la_step") economyMaxLaStep = number(0.01f, 1, defaults.economyMaxLaStep);
+    else if (key.starts_with("economy_") && outInvalid) *outInvalid = true;
   }
 };
 
@@ -155,11 +192,13 @@ inline bool ValidateEconomySession(const GoodsMemoryReader& read, uint64_t modul
       !field(machine, 0x148, machineFlag) || machineFlag != 0) {
     return false;
   }
-#if defined(FREIGHT_PROFILE_1153)
-  // GameIsMultiplayer (RVA 0x2038B70) tests the entire DWORD in 1.15.3.
-  uint32_t multiplayer = 1;
-  if (!field(module, 0x05C9D6D0, multiplayer) || multiplayer != 0) return false;
-#endif
+  if constexpr (kRvaGameIsMultiplayer == 0) {
+    // Fail closed when this profile lacks a verified multiplayer flag offset.
+    return false;
+  } else {
+    uint32_t multiplayer = 1;
+    if (!field(module, kRvaGameIsMultiplayer, multiplayer) || multiplayer != 0) return false;
+  }
   return true;
 }
 
@@ -190,6 +229,16 @@ inline std::optional<int64_t> ReadLivePriceImpact(const GoodsMemoryReader& read,
   if (!detail::LookupNativeModifier(read, node + 0x10, modId, &raw, &found) || !found) return std::nullopt;
   return raw;
 }
+
+struct PriceRestoreStats {
+  size_t restored = 0;
+  size_t skippedUnreliable = 0;
+  size_t missingState = 0;
+  size_t casFailed = 0;
+  size_t refusedSession = 0;
+  std::vector<uint32_t> sampleCasFailedStates;
+  std::vector<uint32_t> sampleSkippedStates;
+};
 
 class EconomyWriteRegistry {
  public:
@@ -232,7 +281,7 @@ class EconomyWriteRegistry {
     if (value == std::clamp<int64_t>(raw, 0, 100000)) m_written.erase(id);
     else m_written[id] = value;
     m_priceModId = plan->priceImpactModId;
-    cache = value;
+    std::atomic_ref<int64_t>(cache).store(value);
     return true;
   }
 
@@ -250,32 +299,73 @@ class EconomyWriteRegistry {
   // Only at a verified completed-command boundary, after a successful snapshot.
   size_t RestorePrices(const GoodsMemoryReader& read, uint64_t module,
                        const std::atomic<uint64_t>& world, uint64_t nativeWorld,
-                       const std::vector<NativeStateCapacitySnapshot>& capacities) {
+                       const std::vector<NativeStateCapacitySnapshot>& capacities,
+                       PriceRestoreStats* outStats = nullptr) {
+    PriceRestoreStats stats;
+    auto finish = [&] {
+      if (outStats) *outStats = stats;
+      return stats.restored;
+    };
+    auto recordSample = [](std::vector<uint32_t>& samples, uint32_t stateId) {
+      if (samples.size() < 16) samples.push_back(stateId);
+    };
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_written.empty()) return 0;
+    if (m_written.empty()) return finish();
     if (m_priceWorld != world.load() || m_nativeWorld != nativeWorld) {
       m_written.clear();
-      return 0;
+      return finish();
     }
-    if (m_settings.economyBeta > 0) return 0;
-    size_t restored = 0;
-    for (const auto& row : capacities) {
-      if (row.world != nativeWorld || row.priceImpactUnreliable || row.priceImpactModId != m_priceModId) continue;
-      const auto entry = m_written.find(row.state);
-      if (entry == m_written.end()) continue;
-      const auto state = ReadNativeStateObject(read, module, row.state);
-      if (!state || state > UINT64_MAX - kStateOffModifierNode || (state & 7)) continue;
+    if (m_settings.economyBeta > 0) return finish();
+    if (!ValidateEconomySession(read, module, nativeWorld)) {
+      stats.refusedSession = 1;
+      return finish();
+    }
+    std::map<uint32_t, const NativeStateCapacitySnapshot*> byState;
+    for (const auto& row : capacities) byState.emplace(row.state, &row);
+    for (auto entry = m_written.begin(); entry != m_written.end();) {
+      const uint32_t stateId = entry->first;
+      const auto found = byState.find(stateId);
+      if (found == byState.end()) {
+        ++stats.missingState;
+        recordSample(stats.sampleSkippedStates, stateId);
+        ++entry;
+        continue;
+      }
+      const auto& row = *found->second;
+      if (row.world != nativeWorld || row.priceImpactUnreliable || row.priceImpactModId != m_priceModId) {
+        ++stats.skippedUnreliable;
+        recordSample(stats.sampleSkippedStates, stateId);
+        ++entry;
+        continue;
+      }
+      const auto state = ReadNativeStateObject(read, module, stateId);
+      if (!state || state > UINT64_MAX - kStateOffModifierNode || (state & 7)) {
+        ++stats.skippedUnreliable;
+        recordSample(stats.sampleSkippedStates, stateId);
+        ++entry;
+        continue;
+      }
       const auto raw = ReadLivePriceImpact(read, state, m_priceModId);
       uint32_t id = UINT32_MAX;
       if (!raw || !ValidateLiveStateMarketWriteTarget(read, module, nativeWorld, state + 0x18, &id) ||
-          id != row.state || m_priceWorld != world.load()) continue;
+          id != stateId || m_priceWorld != world.load()) {
+        ++stats.skippedUnreliable;
+        recordSample(stats.sampleSkippedStates, stateId);
+        ++entry;
+        continue;
+      }
       // A vanilla refresh or another mod may already have replaced our value.
       auto expected = entry->second;
       std::atomic_ref<int64_t> cache(*reinterpret_cast<int64_t*>(state + 0x60));
-      if (cache.compare_exchange_strong(expected, std::clamp<int64_t>(*raw, 0, 100000))) ++restored;
-      m_written.erase(entry);
+      if (cache.compare_exchange_strong(expected, std::clamp<int64_t>(*raw, 0, 100000))) {
+        ++stats.restored;
+      } else {
+        ++stats.casFailed;
+        recordSample(stats.sampleCasFailedStates, stateId);
+      }
+      entry = m_written.erase(entry);
     }
-    return restored;
+    return finish();
   }
 
   void Clear() {
