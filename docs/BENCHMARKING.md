@@ -44,6 +44,7 @@
 
 - 使用独立存档副本、用户目录与非输入桌面。自动化仅用已验证的窗口消息、测试指针和渲染线程读回。不得抢用户焦点、移动物理鼠标、覆盖玩家设置或强制关闭游戏。
 - 记录 PID、启动时间与实际模块。对 `autosave_exit`、`pdx_settings`、`freight.ini`、`content_load.json`、`continue_game.json` 记录存在性和哈希。仅正常关闭自己的测试会话，核对退出码和输入。发生外部变化时先保护现状。
+- [R304 实测](RESULTS.md#价格与买单恢复)中，NVIDIA App 识别了独立游戏副本，仍在退出后改写正式用户目录的 `pdx_settings.json`。使用 `-userdir` 时也应先在仓库外备份正式设置原件，退出后等外部优化完成再复核。遇到差异先核对来源，避免覆盖玩家新改动。
 - 原版与 GORA 分开。专项可用 `python -B tools\test_native_gui.py`、`python -B tools\test_flow_gpu.py` 和 `powershell -ExecutionPolicy Bypass -File tools\test_native_gui_runtime.ps1 -GoraFile '<实际模板路径>'`。另测目录与 ZIP 改图、州定义变化、同 key 换几何、省份归属与覆盖优先级。模板匹配和地图解码通过后仍需实机打开相应页面。
 - 重载前后核对世界、修订、旧任务撤回、新快照、新提交和实际可见效果。超时不能仅凭最后一张截图判通过。窗口尺寸变化不能代替真实设备丢失。
 - 单独验证安装冲突、不同工作目录、不可写目录、配置迁移、用户编辑保护及真实回滚。保留上一个正常构建，安装和卸载遵循[部署说明](../README.md)。
