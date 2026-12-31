@@ -21,9 +21,6 @@ if (-not $tools) {
     if ($tools) { $tools = $tools.Trim() }
   }
 }
-if (-not $tools -and (Test-Path -LiteralPath 'E:\Program\C Compiler\MSYS2\ucrt64\bin\g++.exe')) {
-  $tools = 'E:\Program\C Compiler\MSYS2\ucrt64\bin'
-}
 if (-not $tools) {
   $gxx = Get-Command g++.exe -ErrorAction SilentlyContinue
   if ($gxx) { $tools = Split-Path -Parent $gxx.Source }
@@ -82,7 +79,7 @@ function Compile-C($src, $obj) {
     return
   }
   Write-Host "CC  $src"
-  & $gcc -O2 -D_WIN32_WINNT=0x0A00 "-I$here\third_party\minhook" -c $src -o $obj
+  & $gcc -O2 "-ffile-prefix-map=$root=." -D_WIN32_WINNT=0x0A00 "-I$here\third_party\minhook" -c $src -o $obj
   if ($LASTEXITCODE -ne 0) { throw "compile failed: $src" }
   $script:objects += $obj
 }

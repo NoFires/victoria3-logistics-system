@@ -50,7 +50,11 @@ struct VS_OUTPUT { float4 vPosition: SV_POSITION; float2 vTexCoord: TEXCOORD0; }
 cbuffer NativeArrow : register(b0) {
     float AnimationLength; float MoveLength; float ClipLength; float TotalLength; float Width;
 };
-cbuffer NativeFlags : register(b1) { int IsSelected; int IsFaded; };
+cbuffer NativeFlags : register(b1) {
+    int IsSelected; int IsFaded;
+    float Weight; float LaneCenter; float PatternOffset;
+    int SuppressStartFade; float WeightBefore; float WeightAfter; float3 LineColor;
+};
 cbuffer EngineStub : register(b2) { float4x4 ViewProjectionMatrix; float _FlatmapHeight; float _FlatmapLerp; float GlobalTime; float _WaterHeight; };
 float4 FixProjectionAndMul(float4x4 m, float4 p) { return mul(m,p); }
 float GetHeight(float2 p) { return 0; }
@@ -61,12 +65,16 @@ SamplerState LinearSampler: register(s0);
 '''
     for variant in ('OUTPUT', 'INPUT', 'YELLOW', 'BLUE', 'TRAFFIC_GREEN', 'TRAFFIC_LIME',
                     'TRAFFIC_YELLOW', 'TRAFFIC_ORANGE', 'TRAFFIC_RED'):
-        prefix = declarations + f'\n#define IRONROAD_{variant}\n'
-        vertex = bodies[0].replace('PDX_MAIN', 'VS_OUTPUT main(VS_INPUT Input)')
-        pixel = bodies[1].replace('PDX_MAIN', 'float4 main(VS_OUTPUT Input): SV_TARGET')
-        compile_hlsl(prefix + vertex, 'vs_5_0')
-        compile_hlsl(prefix + pixel, 'ps_5_0')
-    print('PASS: building-flow vertex/pixel HLSL compiles in all nine palettes (engine bindings stubbed).')
+        for balanced in (False, True):
+            defines = f'\n#define IRONROAD_{variant}\n'
+            if balanced:
+                defines += '#define IRONROAD_BALANCED\n'
+            prefix = declarations + defines
+            vertex = bodies[0].replace('PDX_MAIN', 'VS_OUTPUT main(VS_INPUT Input)')
+            pixel = bodies[1].replace('PDX_MAIN', 'float4 main(VS_OUTPUT Input): SV_TARGET')
+            compile_hlsl(prefix + vertex, 'vs_5_0')
+            compile_hlsl(prefix + pixel, 'ps_5_0')
+    print('PASS: building-flow vertex/pixel HLSL compiles in all nine palettes x directional/balanced (18 variants, engine bindings stubbed).')
 
 
 if __name__ == '__main__':

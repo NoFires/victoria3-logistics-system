@@ -56,6 +56,11 @@ jobs:
               b'tools/verify_embedded.py',
               b'tools/test_freight_loader.py',
               b'tools/package_release.py',
+              b'tools/release_notes.py',
+              b'tools/ironpe.py',
+              b'tools/native_profile.py',
+              b'tools/recovery_core.py',
+              b'tools/verify_native_profile.py',
           ) for p in paths):
               scope = 'python'
           print('PR checks:', scope)
@@ -126,6 +131,11 @@ jobs:
           python -m pip install --quiet numpy==1.26.4
           python -B tools/verify_embedded.py
           python -B tools/test_freight_loader.py
+      - name: Run offline C++ core unit tests
+        shell: pwsh
+        run: |
+          $toolchain = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'ucrt64\bin'
+          ./native/build_tests.ps1 -Offline -CoreOnly -Toolchain $toolchain
       - name: Package one-step release ZIP and SHA256SUMS.txt
         id: package
         if: github.event_name != 'pull_request'
@@ -184,6 +194,32 @@ jobs:
           $sumsPath = "release_out/SHA256SUMS.txt"
           $notesFile = "release_out/NOTES.md"
           if (-not (Test-Path -LiteralPath $zipPath)) { throw "Missing release archive: $zipPath" }
+          if (-not (Test-Path -LiteralPath $sumsPath)) { throw "Missing checksum manifest: $sumsPath" }
+          python -B -c @"
+          import hashlib, sys, zipfile
+          from pathlib import Path
+          zip_path = Path(r'$zipPath')
+          sums_path = Path(r'$sumsPath')
+          expected = {}
+          for line in sums_path.read_text(encoding='utf-8').splitlines():
+              if not line.strip():
+                  continue
+              digest, name = line.split('  ', 1)
+              expected[name] = digest.lower()
+          actual_zip = hashlib.sha256(zip_path.read_bytes()).hexdigest().lower()
+          if expected.get(zip_path.name) != actual_zip:
+              sys.exit(f'Archive SHA-256 mismatch for {zip_path.name}')
+          with zipfile.ZipFile(zip_path) as zf:
+              names = zf.namelist()
+              if set(names) != (set(expected) - {zip_path.name}):
+                  sys.exit(f'ZIP entries {sorted(names)} do not match SHA256SUMS.txt')
+              for name in names:
+                  actual = hashlib.sha256(zf.read(name)).hexdigest().lower()
+                  if expected[name] != actual:
+                      sys.exit(f'Entry SHA-256 mismatch for {name}')
+          print('PASS: verified release archive and all entries against SHA256SUMS.txt')
+          "@
+          if ($LASTEXITCODE -ne 0) { throw "Release checksum verification failed" }
           python -B tools/release_notes.py $tag $zipName $env:GITHUB_REPOSITORY $notesFile
           if ($LASTEXITCODE -ne 0) { throw "Release notes generation failed" }
           $prevEap = $ErrorActionPreference

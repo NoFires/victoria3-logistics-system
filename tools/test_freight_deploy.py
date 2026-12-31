@@ -1,10 +1,23 @@
 """Test deployment and proxy conflicts with sandbox files only."""
+import ctypes
+from ctypes import wintypes as w
 from pathlib import Path
 import os
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _lock_file(path: Path, share_mode: int):
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, ctypes.c_void_p, w.DWORD, w.DWORD, w.HANDLE]
+    kernel.CreateFileW.restype = w.HANDLE
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    kernel.CloseHandle.restype = w.BOOL
+    handle = kernel.CreateFileW(str(path), 0x80000000, share_mode, None, 3, 0x80, None)
+    assert handle not in (0, w.HANDLE(-1).value), f"CreateFileW failed: {ctypes.get_last_error()}"
+    return kernel, handle
 
 
 def run():
@@ -69,7 +82,83 @@ def run():
         (repo / "dist/version.dll").write_bytes(core)
         deploy(succeeds=False)
         assert not dll.exists() and not payload.exists()
-        print("PASS sandbox deployment: install, upgrade, uninstall, backup restoration, config retention, foreign DLL refusal")
+
+        # Binary markers beyond findstr's 8,191-byte line limit and across the 1 MiB chunk boundary.
+        large_proxy = b"MZ" + b"\x00" * (1024 * 1024 - 10) + proxy
+        large_core = b"MZ" + b"\x00" * 24000 + core
+        (repo / "dist/version.dll").write_bytes(large_proxy)
+        (repo / "dist/freight/freight.dll").write_bytes(large_core)
+        deploy()
+        assert dll.read_bytes() == large_proxy and payload.read_bytes() == large_core
+
+        # Locked unreadable target must report read failure rather than misidentifying as foreign.
+        kernel, handle = _lock_file(dll, 0)
+        try:
+            res = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                                  "-File", str(script), "-GameRoot", str(game)],
+                                 capture_output=True, text=True, timeout=20, env=env)
+            assert res.returncode != 0
+            combined = res.stdout + res.stderr
+            assert "Cannot read" in combined and "Another version.dll" not in combined, combined
+        finally:
+            kernel.CloseHandle(handle)
+
+        # Transactional rollback when version.dll replacement fails during upgrade.
+        updated_core = b"MZ" + b"\x00" * 16 + core + b"v2"
+        (repo / "dist/freight/freight.dll").write_bytes(updated_core)
+        kernel, handle = _lock_file(dll, 1)  # FILE_SHARE_READ: readable, cannot be replaced
+        try:
+            deploy(succeeds=False)
+            assert payload.read_bytes() == large_core, "upgrade failure must restore previous freight.dll"
+        finally:
+            kernel.CloseHandle(handle)
+
+        # Transactional rollback during fresh install leaves no orphan freight.dll.
+        payload.unlink()
+        kernel, handle = _lock_file(dll, 1)
+        try:
+            deploy(succeeds=False)
+            assert not payload.exists(), "fresh-install failure must remove newly copied freight.dll"
+        finally:
+            kernel.CloseHandle(handle)
+
+        # Fallback SHA-256 works when Get-FileHash is unavailable.
+        wrapper = repo / "deploy_no_get_filehash.ps1"
+        wrapper.write_text(
+            "function Get-FileHash { throw 'Get-FileHash unavailable' }\n"
+            f"& '{script}' -GameRoot '{game}' @args\n",
+            encoding="utf-8",
+        )
+        res = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                              "-File", str(wrapper)],
+                             capture_output=True, text=True, timeout=20, env=env)
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert payload.read_bytes() == updated_core and dll.read_bytes() == large_proxy
+
+        # Post-install SHA-256 verification failure on freight.dll must still trigger rollback.
+        tampered_script = repo / "deploy_post_hash_fail.ps1"
+        needle = "    $installedHash = Get-DllSha256 $target\n"
+        assert needle in source.replace("\r\n", "\n"), "post-install hash line missing"
+        injected = source.replace("\r\n", "\n").replace(
+            needle,
+            "    $installedHash = if ($target -eq $core) { '0' * 64 } else { Get-DllSha256 $target }\n",
+            1,
+        )
+        tampered_script.write_text(injected, encoding="utf-8")
+        rebuilt_core = b"MZ" + b"\x00" * 32 + core + b"v3"
+        (repo / "dist/freight/freight.dll").write_bytes(rebuilt_core)
+        res = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                              "-File", str(tampered_script), "-GameRoot", str(game)],
+                             capture_output=True, text=True, timeout=20, env=env)
+        assert res.returncode != 0 and "SHA-256 mismatch" in (res.stdout + res.stderr)
+        assert payload.read_bytes() == updated_core, "post-install hash failure must restore prior freight.dll"
+        payload.unlink()
+        res = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                              "-File", str(tampered_script), "-GameRoot", str(game)],
+                             capture_output=True, text=True, timeout=20, env=env)
+        assert res.returncode != 0 and "SHA-256 mismatch" in (res.stdout + res.stderr)
+        assert not payload.exists(), "post-install hash failure on fresh install must remove new freight.dll"
+        print("PASS sandbox deployment: install, upgrade, uninstall, backup restoration, config retention, foreign DLL refusal, >1MiB marker, rollback, post-install hash rollback, SHA-256 fallback")
 
 
 if __name__ == "__main__":

@@ -31,13 +31,16 @@ HTML_LINK_RE = re.compile(
 )
 REF_DEF_RE = re.compile(r"^[ ]{0,3}\[[^\]]+\]:[ \t]*<?([^\s>]+)>?")
 PATH_LEAK_RE = re.compile(
-    r"(?i)(?:c:[\\/]+users[\\/]|e:[\\/]+(?:code|program)[\\/]|(?<![a-z0-9_.:/-])/users/)"
+    r"(?i)(?:[a-z]:[\\/]+users[\\/](?!<)|e:[\\/]+(?:code|program)[\\/]|(?<![a-z0-9_.:/-])/users/|(?<![a-z0-9_.:/-])/home/[a-z0-9_.-]+/)"
 )
-BLACKLISTED_IDENT_RE = re.compile(r"\bclaude\b|anthropic\.com", re.IGNORECASE)
+BLACKLISTED_IDENT_RE = re.compile(r"\b(?:claude|anthropic)\b", re.IGNORECASE)
 BLACKLISTED_TRAILER_RE = re.compile(
-    r"^[ \t]*co-authored-by:[ \t]*.*(?:\bclaude\b|anthropic\.com)",
+    r"^[ \t]*co-authored-by:[ \t]*.*\b(?:claude|anthropic)\b",
     re.IGNORECASE,
 )
+SOURCE_CHECK_SUFFIXES = {
+    ".py", ".ps1", ".yml", ".yaml", ".cpp", ".h", ".c", ".txt", ".json", ".gui", ".shader",
+}
 
 STARTER_DOCS = (
     "00_START_HERE.md",
@@ -342,7 +345,7 @@ def check_code_sync(root: Path, texts: dict[Path, str], errors: list[str]) -> No
         errors.append(str(exc))
         sha_1153 = ""
     if sha_1153:
-        for rel in ("docs/ENGINE_RE_NOTES.md", "README.md", "README.en.md"):
+        for rel in ("docs/ENGINE_RE_NOTES.md", "docs/en/ENGINE_RE_NOTES.md", "README.md", "README.en.md"):
             page = root / rel
             content = texts.get(page)
             if content is None:
@@ -358,7 +361,7 @@ def check_code_sync(root: Path, texts: dict[Path, str], errors: list[str]) -> No
         errors.append(str(exc))
         economy_keys = []
     if economy_keys:
-        for rel in ("docs/ECONOMY_DESIGN.md", "README.md", "README.en.md"):
+        for rel in ("docs/ECONOMY_DESIGN.md", "docs/en/ECONOMY_DESIGN.md", "README.md", "README.en.md"):
             page = root / rel
             content = texts.get(page)
             if content is None:
@@ -427,17 +430,66 @@ def check_contributor_blacklist(root: Path, errors: list[str]) -> None:
                 errors.append(f"commit {short}: blacklisted co-author trailer ({line.strip()!r})")
 
 
+def check_source_path_leaks(root: Path, errors: list[str]) -> None:
+    """Scan tracked source/script files for personal/local absolute paths."""
+    candidates: list[Path] = []
+    if (root / ".git").exists():
+        try:
+            raw = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"])
+            for entry in raw.split(b"\0"):
+                if not entry:
+                    continue
+                rel = entry.decode("utf-8", errors="surrogateescape")
+                if rel.endswith(".md") or rel.startswith("docs/archive/") or rel == "tools/check_docs.py":
+                    continue
+                path = root / rel
+                if path.suffix.lower() in SOURCE_CHECK_SUFFIXES and path.is_file():
+                    candidates.append(path)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            errors.append(f"source path leak check failed to run git ls-files: {exc}")
+            return
+    else:
+        skip_dirs = {".git", ".local", "dist", "release_out", "__pycache__"}
+        for path in root.rglob("*"):
+            if not path.is_file() or path.suffix.lower() not in SOURCE_CHECK_SUFFIXES:
+                continue
+            rel = path.relative_to(root).as_posix()
+            if rel.startswith("docs/archive/") or rel == "tools/check_docs.py":
+                continue
+            if any(part in skip_dirs for part in path.parts):
+                continue
+            if rel.startswith("native/build/"):
+                continue
+            candidates.append(path)
+
+    for path in sorted(candidates, key=lambda p: p.relative_to(root).as_posix().lower()):
+        rel = path.relative_to(root).as_posix()
+        try:
+            text = path.read_bytes().decode("utf-8", errors="ignore")
+        except OSError as exc:
+            errors.append(f"{rel}: failed to read for path leak check ({exc})")
+            continue
+        for lineno, line in enumerate(text.splitlines(), 1):
+            match = PATH_LEAK_RE.search(line)
+            if match:
+                errors.append(f"{rel}:{lineno}: personal/local path leak ({match.group(0)!r})")
+
+
 def run_checks(root: Path, tag: str | None = None) -> tuple[int, list[str]]:
     errors: list[str] = []
     pages = collect_pages(root)
     texts = check_encoding_and_privacy(root, pages, errors)
+    check_source_path_leaks(root, errors)
     check_links_and_bilingual(root, texts, errors)
     check_code_sync(root, texts, errors)
     check_starter_archive(root, errors)
     check_contributor_blacklist(root, errors)
     if tag:
         try:
-            from release_notes import render as render_release_notes
+            try:
+                from release_notes import render as render_release_notes
+            except ImportError:
+                from tools.release_notes import render as render_release_notes
 
             render_release_notes(tag, f"Victoria3-Logistics-System-{tag}-win64-v3-1.15.3.zip", "owner/repo", root)
         except Exception as exc:

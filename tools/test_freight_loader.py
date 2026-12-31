@@ -29,7 +29,6 @@ def find_gpp() -> Path:
             if line.strip():
                 candidates.append(Path(line.strip()) / "g++.exe")
                 break
-    candidates.append(Path(r"E:\Program\C Compiler\MSYS2\ucrt64\bin\g++.exe"))
     which = shutil.which("g++")
     if which:
         candidates.append(Path(which))
@@ -152,7 +151,9 @@ def current_child(stage):
 
 
 def runtime():
-    with tempfile.TemporaryDirectory(prefix="freight-runtime-", dir=ROOT / "native/build/tests") as temp:
+    build = ROOT / "native/build/tests"
+    build.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="freight-runtime-", dir=build) as temp:
         stage = Path(temp)
         (stage / "freight").mkdir()
         shutil.copy2(ROOT / "dist/version.dll", stage / "version.dll")

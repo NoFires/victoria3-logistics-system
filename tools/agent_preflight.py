@@ -9,13 +9,22 @@ Exit codes: 0 = allowed, 1 = blocked, 2 = usage/environment error.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import getpass
 import json
+import math
 import os
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 for stream in (sys.stdout, sys.stderr):
     try:
@@ -94,14 +103,66 @@ def parse_claim(path: Path) -> dict | None:
         print(f"claim 文件损坏，拒绝继续：{path}: {exc}")
         raise SystemExit(2)
     try:
-        data["_expires"] = dt.datetime.fromisoformat(data["expires"])
-    except (KeyError, ValueError):
+        expires = dt.datetime.fromisoformat(data["expires"])
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=UTC)
+        data["_expires"] = expires.astimezone(UTC)
+    except (KeyError, TypeError, ValueError):
         data["_expires"] = now() - dt.timedelta(seconds=1)
     return data
 
 
+@contextlib.contextmanager
+def claim_lock(claim_path: Path, timeout: float = 10.0):
+    """Serialize claim check/write/release across concurrent processes."""
+    claim_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = claim_path.with_name(CLAIM_NAME + ".lock")
+    fh = lock_path.open("a+b")
+    locked = False
+    deadline = time.monotonic() + timeout
+    try:
+        if os.name == "nt":
+            fh.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"获取 claim 锁超时：{lock_path}")
+                    time.sleep(0.05)
+        else:
+            while True:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"获取 claim 锁超时：{lock_path}")
+                    time.sleep(0.05)
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
+
+
 def owner_name(args: argparse.Namespace) -> str:
-    return args.owner or os.environ.get("CLAUDE_SESSION_ID") or os.environ.get("CLAUDE_JOB_ID") or getpass.getuser()
+    return (
+        args.owner
+        or os.environ.get("CLAUDE_SESSION_ID")
+        or os.environ.get("CLAUDE_JOB_ID")
+        or f"{getpass.getuser()}@{socket.gethostname()}-pid{os.getpid()}"
+    )
 
 
 def print_claim(claim: dict | None) -> None:
@@ -216,10 +277,26 @@ def main() -> int:
 
     if args.claim and args.release:
         parser.error("--claim 与 --release 不能同时使用")
+    if not math.isfinite(args.hours) or args.hours <= 0 or args.hours > 8760:
+        print(f"BLOCKED: --hours 必须为 (0, 8760] 内的有限正数，收到 {args.hours!r}")
+        return 2
 
     try:
+        claim_path = common_dir() / CLAIM_NAME
         if args.release:
-            return release(args)
+            with claim_lock(claim_path):
+                return release(args)
+
+        if args.claim:
+            with claim_lock(claim_path):
+                claim, errors, warnings = check(args)
+                describe(args, claim, warnings)
+                for item in errors:
+                    print(f"BLOCKED: {item}")
+                if errors:
+                    return 1
+                write_claim(args, claim)
+                return 0
 
         claim, errors, warnings = check(args)
         describe(args, claim, warnings)
@@ -229,11 +306,11 @@ def main() -> int:
             return 0 if not errors else 1
         if errors:
             return 1
-        if args.claim:
-            write_claim(args, claim)
-        else:
-            print("PRECHECK OK")
+        print("PRECHECK OK")
         return 0
+    except TimeoutError as exc:
+        print(f"BLOCKED: {exc}")
+        return 1
     except subprocess.CalledProcessError as exc:
         print(f"git 调用失败：{exc}")
         return 2

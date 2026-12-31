@@ -152,6 +152,15 @@ def check_1153(pe, v):
             'lea r8, [rsp + 0x50]', 'lea rdx, [rsp + 0x40]', 'lea rcx, [rsp + 0x30]', call('PreEnumerateAssets'))
     ordered(code('PreEnumerateAssets'), 'mov r14d, r9d', 'mov rdi, r8', 'mov rbx, rdx', 'mov rsi, rcx')
 
+    # GameIsMultiplayer tests the entire DWORD global used by ValidateEconomySession.
+    mp_global = v.get('kRvaGameIsMultiplayer', 0x05C9D6D0)
+    in_data = any(name == '.data' and va <= mp_global and mp_global + 4 <= va + vsize
+                  for name, va, vsize, _raw, _rsize in pe.secs)
+    check(not pe.in_text(mp_global) and in_data, 'GameIsMultiplayer global outside writable .data section')
+    mp_body = [line.strip() for line in body(pe, 0x2038B70)[:3]]
+    check(mp_body == [f'cmp dword ptr [{mp_global:#x}], 0', 'setne al', 'ret'],
+          f'GameIsMultiplayer DWORD check mismatch: {mp_body}')
+
 
 def verify(exe, version):
     pe = PE(exe)
@@ -172,7 +181,7 @@ def verify(exe, version):
     discover_arrow(rec, values)
     if current:
         check_1153(pe, values)
-        print('PASS 1.15.3 panel dispatch, balance callables, arrow ownership and VFS call sites')
+        print('PASS 1.15.3 panel dispatch, balance callables, arrow ownership, VFS call sites and GameIsMultiplayer DWORD')
     print(f'PASS {version} sha256={sha} complete=true signatures=25+6 RTTI=10 arrow discovery')
     print('OUTSIDE THIS STATIC CHECK: VFS timing and archive visibility, UI rows, simulation access, graphics device, '
           'path lifetime, rendering and world replacement')

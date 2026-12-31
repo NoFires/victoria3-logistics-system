@@ -1,4 +1,5 @@
 """Validate the generated Ironroad map data (offline, stdlib only)."""
+import math
 import struct
 import sys
 from pathlib import Path
@@ -93,12 +94,71 @@ def main():
     if not (DATA / "terrain_names.txt").is_file():
         return fail("terrain_names.txt missing")
 
+    splines_path = DATA / "splines.bin"
+    if not splines_path.is_file():
+        return fail("data/splines.bin missing (run tools/gen_splines.py)")
+    sp = splines_path.read_bytes()
+    if len(sp) < 28:
+        return fail("splines.bin truncated header")
+    smagic, sver, sw, sh, sn, se, sp_pts = struct.unpack_from("<IIffIII", sp, 0)
+    if smagic != 0x47535249 or sver != 3:
+        return fail("splines.bin header")
+    if (sw, sh) != (WORLD_W, WORLD_H):
+        return fail("splines.bin world bounds")
+    if sn == 0 or se == 0 or sp_pts < se * 2:
+        return fail("splines.bin implausible counts")
+    link_table_off = 28 + sn * 12 + se * 28 + sp_pts * 8
+    if len(sp) < link_table_off + 4:
+        return fail("splines.bin truncated payload")
+    node_ids = set()
+    for i in range(sn):
+        rid, nx, nz = struct.unpack_from("<Iff", sp, 28 + i * 12)
+        if rid in node_ids:
+            return fail(f"splines.bin duplicate node id {rid}")
+        node_ids.add(rid)
+        if not (math.isfinite(nx) and math.isfinite(nz)
+                and -512.0 <= nx <= WORLD_W + 512.0 and -512.0 <= nz <= WORLD_H + 512.0):
+            return fail(f"splines.bin node {rid} out of bounds ({nx},{nz})")
+    strip_ids = set()
+    edges_off = 28 + sn * 12
+    for i in range(se):
+        sid, u, v_idx, typ, first, cnt, length = struct.unpack_from("<IIIIIIf", sp, edges_off + i * 28)
+        if u >= sn or v_idx >= sn or typ > 4 or cnt < 2 or first + cnt > sp_pts:
+            return fail(f"splines.bin invalid edge {i}")
+        if not math.isfinite(length) or length < 0.0:
+            return fail(f"splines.bin non-finite/negative edge length {i}")
+        if typ <= 3:
+            if sid in strip_ids:
+                return fail(f"splines.bin duplicate strip id {sid}")
+            strip_ids.add(sid)
+    pts_off = edges_off + se * 28
+    for i in range(sp_pts):
+        px, pz = struct.unpack_from("<ff", sp, pts_off + i * 8)
+        if not (math.isfinite(px) and math.isfinite(pz)):
+            return fail(f"splines.bin non-finite point {i}")
+    nlinks, = struct.unpack_from("<I", sp, link_table_off)
+    cursor = link_table_off + 4
+    for i in range(nlinks):
+        if cursor + 12 > len(sp):
+            return fail(f"splines.bin truncated link header {i}")
+        _key, ref_count = struct.unpack_from("<QI", sp, cursor)
+        cursor += 12
+        if ref_count == 0 or cursor + ref_count * 4 > len(sp):
+            return fail(f"splines.bin invalid link refs {i}")
+        for ref in struct.unpack_from("<" + "I" * ref_count, sp, cursor):
+            if ref not in strip_ids:
+                return fail(f"splines.bin unknown strip ref {ref} in link {i}")
+        cursor += ref_count * 4
+    if cursor != len(sp):
+        return fail("splines.bin trailing unexpected bytes")
+
     states_with_city = sum(1 for r in rows if len(r) > 6 and r[6])
     print(f"OK: {len(rows)} states, {len(keys)} unique keys, {states_with_city} with a city colour")
     print(f"OK: x[{min(r[3] for r in rows):.0f}..{max(r[3] for r in rows):.0f}] "
           f"z[{min(r[5] for r in rows):.0f}..{max(r[5] for r in rows):.0f}]")
     print(f"OK: height field {w}x{h}, {len(raw)} bytes")
     print(f"OK: province graph {pn} nodes, {pe} edges, {len(p)} bytes")
+    print(f"OK: splines graph {sn} nodes, {se} edges, {sp_pts} points, {nlinks} links, {len(sp)} bytes")
     return 0
 
 

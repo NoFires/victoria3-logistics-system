@@ -1,24 +1,49 @@
 # -Offline skips deployment and runtime tests. Exact ABI checks need the selected game binary.
+# -CoreOnly builds and runs only the offline C++ core unit tests (no game files or GUI window needed).
 param([switch]$Offline,
-      [ValidateSet('1.15.1','1.15.3')][string]$Profile = '1.15.3')
+      [switch]$CoreOnly,
+      [ValidateSet('1.15.1','1.15.3')][string]$Profile = '1.15.3',
+      [string]$Toolchain = $env:V3_TOOLCHAIN,
+      [string]$GameRoot = $env:V3_GAME_ROOT)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = Split-Path -Parent $here
-$tools = 'E:\Program\C Compiler\MSYS2\ucrt64\bin'
-$gpuPython = (Get-Command python -ErrorAction Stop).Source
+# Capture the host Python before prepending MSYS2 to PATH (MSYS2 may ship its own python.exe).
+$pythonCmd = Get-Command python -ErrorAction SilentlyContinue
+if (-not $pythonCmd) { $pythonCmd = Get-Command python3 -ErrorAction SilentlyContinue }
+if (-not $pythonCmd) { throw 'Python not found in PATH.' }
+$gpuPython = $pythonCmd.Source
+$tools = $Toolchain
+if (-not $tools) {
+  $localHint = Join-Path $root '.local\toolchain.txt'
+  if (Test-Path -LiteralPath $localHint) {
+    $tools = (Get-Content -LiteralPath $localHint | Where-Object { $_.Trim() } | Select-Object -First 1)
+    if ($tools) { $tools = $tools.Trim() }
+  }
+}
+if (-not $tools) {
+  $gxx = Get-Command g++.exe -ErrorAction SilentlyContinue
+  if ($gxx) { $tools = Split-Path -Parent $gxx.Source }
+}
+if (-not $tools) { $tools = 'C:\msys64\ucrt64\bin' }
+if (-not (Test-Path -LiteralPath (Join-Path $tools 'g++.exe'))) {
+  throw "MSYS2 UCRT64 g++.exe not found in '$tools'. Pass -Toolchain, set V3_TOOLCHAIN, or write the path to .local/toolchain.txt."
+}
 $env:Path = "$tools;$env:Path"
 $testBuild = Join-Path $here 'build\tests'
 if ($Offline) { $testBuild = Join-Path $testBuild "offline-$Profile" }
 $profileFlags = @()
 if ($Profile -eq '1.15.3') { $profileFlags += '-DFREIGHT_PROFILE_1153' }
 New-Item -ItemType Directory -Force $testBuild | Out-Null
-& $gpuPython (Join-Path $root 'tools/test_recovery_core.py')
-if ($LASTEXITCODE -ne 0) { throw 'native discovery regression tests failed' }
-& (Join-Path $tools 'g++.exe') @profileFlags -std=c++20 -O2 -municode -static `
-  -o (Join-Path $testBuild 'harness.exe') (Join-Path $here 'test\harness.cpp') `
-  '-ld3d11' '-ldxgi' '-luser32' '-lgdi32'
-if ($LASTEXITCODE -ne 0) { throw "harness build failed" }
-Write-Host "Built $testBuild\harness.exe"
+if (-not $CoreOnly) {
+  & $gpuPython -B (Join-Path $root 'tools/test_recovery_core.py')
+  if ($LASTEXITCODE -ne 0) { throw 'native discovery regression tests failed' }
+  & (Join-Path $tools 'g++.exe') @profileFlags -std=c++20 -O2 -municode -static `
+    -o (Join-Path $testBuild 'harness.exe') (Join-Path $here 'test\harness.cpp') `
+    '-ld3d11' '-ldxgi' '-luser32' '-lgdi32'
+  if ($LASTEXITCODE -ne 0) { throw "harness build failed" }
+  Write-Host "Built $testBuild\harness.exe"
+}
 $desktopHooks = @()
 foreach ($source in @('buffer.c', 'hook.c', 'trampoline.c', 'hde/hde64.c')) {
   $object = Join-Path $testBuild ('desktop_' + [IO.Path]::GetFileNameWithoutExtension($source) + '.o')
@@ -27,13 +52,15 @@ foreach ($source in @('buffer.c', 'hook.c', 'trampoline.c', 'hde/hde64.c')) {
   if ($LASTEXITCODE -ne 0) { throw 'desktop test hook build failed' }
   $desktopHooks += $object
 }
-& (Join-Path $tools 'g++.exe') @profileFlags -std=c++20 -O2 -static -municode -DNOMINMAX `
-  "-I$here\src" "-I$here\third_party\minhook\include" `
-  -o (Join-Path $testBuild 'desktop_test_input_tests.exe') `
-  (Join-Path $here 'test/desktop_test_input_tests.cpp') @desktopHooks '-luser32'
-if ($LASTEXITCODE -ne 0) { throw 'desktop input tests build failed' }
-& (Join-Path $testBuild 'desktop_test_input_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'desktop input tests failed' }
+if (-not $CoreOnly) {
+  & (Join-Path $tools 'g++.exe') @profileFlags -std=c++20 -O2 -static -municode -DNOMINMAX `
+    "-I$here\src" "-I$here\third_party\minhook\include" `
+    -o (Join-Path $testBuild 'desktop_test_input_tests.exe') `
+    (Join-Path $here 'test/desktop_test_input_tests.cpp') @desktopHooks '-luser32'
+  if ($LASTEXITCODE -ne 0) { throw 'desktop input tests build failed' }
+  & (Join-Path $testBuild 'desktop_test_input_tests.exe')
+  if ($LASTEXITCODE -ne 0) { throw 'desktop input tests failed' }
+}
 & (Join-Path $tools 'g++.exe') @profileFlags -std=c++20 -O2 -static "-I$here\src" `
   -o (Join-Path $testBuild 'readback_format_tests.exe') (Join-Path $here 'test/readback_format_tests.cpp')
 if ($LASTEXITCODE -ne 0) { throw 'readback format tests build failed' }
@@ -121,12 +148,14 @@ if ($LASTEXITCODE -ne 0) { throw 'native sea geography tests failed' }
 if ($LASTEXITCODE -ne 0) { throw 'native port tests build failed' }
 & (Join-Path $testBuild 'native_ports_tests.exe')
 if ($LASTEXITCODE -ne 0) { throw 'native port tests failed' }
-if (!$Offline -or $Profile -eq '1.15.3') {
+if (-not $CoreOnly -and (!$Offline -or $Profile -eq '1.15.3')) {
+  $exeArgs = @()
+  if ($GameRoot) { $exeArgs = @('--exe', (Join-Path $GameRoot 'binaries\victoria3.exe')) }
   foreach ($test in @('verify_native_profile', 'test_native_trade_selector', 'test_native_sort_abi', 'test_native_world_hub')) {
-    & $gpuPython -B (Join-Path $root "tools\$test.py") --profile $Profile
+    & $gpuPython -B (Join-Path $root "tools\$test.py") --profile $Profile @exeArgs
     if ($LASTEXITCODE -ne 0) { throw "Exact-build $Profile test failed: $test" }
   }
-} else {
+} elseif (-not $CoreOnly) {
   Write-Host "SKIP exact-build ABI for legacy $Profile offline fixtures"
 }
 & (Join-Path $tools 'g++.exe') @profileFlags -std=c++20 -O2 -static "-I$here\src" `
@@ -171,8 +200,10 @@ if ($LASTEXITCODE -ne 0) { throw "arrow geometry tests failed" }
 if ($LASTEXITCODE -ne 0) { throw "native spline tests build failed" }
 & (Join-Path $testBuild 'spline_tests.exe')
 if ($LASTEXITCODE -ne 0) { throw "native spline tests failed" }
-& python (Join-Path $root 'tools\test_splines.py')
-if ($LASTEXITCODE -ne 0) { throw 'spline source/link decoder tests failed' }
+if (-not $CoreOnly) {
+  & $gpuPython -B (Join-Path $root 'tools\test_splines.py')
+  if ($LASTEXITCODE -ne 0) { throw 'spline source/link decoder tests failed' }
+}
 & (Join-Path $tools 'g++.exe') @profileFlags -std=c++20 -O2 -static "-I$here\src" `
   -o (Join-Path $testBuild 'arrow_scope_tests.exe') (Join-Path $here 'test\arrow_scope_tests.cpp')
 if ($LASTEXITCODE -ne 0) { throw "arrow scope tests build failed" }
@@ -202,6 +233,16 @@ if ($LASTEXITCODE -ne 0) { throw "logistics capacity tests failed" }
 if ($LASTEXITCODE -ne 0) { throw "freight quote tests build failed" }
 & (Join-Path $testBuild 'freight_quote_tests.exe')
 if ($LASTEXITCODE -ne 0) { throw "freight quote tests failed" }
+& (Join-Path $tools 'g++.exe') @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX "-I$here\src" `
+  -o (Join-Path $testBuild 'domestic_shadow_economy_tests.exe') (Join-Path $here 'test\domestic_shadow_economy_tests.cpp')
+if ($LASTEXITCODE -ne 0) { throw "domestic shadow economy tests build failed" }
+& (Join-Path $testBuild 'domestic_shadow_economy_tests.exe')
+if ($LASTEXITCODE -ne 0) { throw "domestic shadow economy tests failed" }
+& (Join-Path $tools 'g++.exe') @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX "-I$here\src" `
+  -o (Join-Path $testBuild 'shadow_state_store_tests.exe') (Join-Path $here 'test\shadow_state_store_tests.cpp')
+if ($LASTEXITCODE -ne 0) { throw "shadow state store tests build failed" }
+& (Join-Path $testBuild 'shadow_state_store_tests.exe')
+if ($LASTEXITCODE -ne 0) { throw "shadow state store tests failed" }
 & (Join-Path $tools 'g++.exe') @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX "-I$here\src" `
   -o (Join-Path $testBuild 'native_economy_write_tests.exe') (Join-Path $here 'test\native_economy_write_tests.cpp')
 if ($LASTEXITCODE -ne 0) { throw "native economy write tests build failed" }
@@ -283,35 +324,50 @@ if ($LASTEXITCODE -ne 0) { throw 'logistics UI tests build failed' }
 & (Join-Path $testBuild 'logistics_ui_tests.exe')
 if ($LASTEXITCODE -ne 0) { throw 'logistics UI tests failed' }
 
-& $gpuPython (Join-Path $root "tools\test_flow_gpu.py")
+if ($CoreOnly) {
+  Write-Host "PASS core C++ unit tests ($Profile)"
+  return
+}
+
+$flowArgs = @('--toolchain', $tools, '--out-dir', $testBuild)
+if ($GameRoot) { $flowArgs += @('--game-root', $GameRoot) }
+& $gpuPython -B (Join-Path $root "tools\test_flow_gpu.py") @flowArgs
 if ($LASTEXITCODE -ne 0) { throw 'flow shader GPU tests failed' }
 
-& python (Join-Path $root "tools\test_freight_loader.py")
-if ($LASTEXITCODE -ne 0) { throw "freight loader tests failed" }
+foreach ($test in @('test_flow_shader.py', 'test_helpers.py', 'test_native_gui.py')) {
+  & $gpuPython -B (Join-Path $root "tools\$test")
+  if ($LASTEXITCODE -ne 0) { throw "Offline Python test failed: $test" }
+}
+
+$savedToolchain = $env:V3_TOOLCHAIN
+try {
+  $env:V3_TOOLCHAIN = $tools
+  & $gpuPython -B (Join-Path $root "tools\test_freight_loader.py")
+  if ($LASTEXITCODE -ne 0) { throw "freight loader tests failed" }
+} finally {
+  $env:V3_TOOLCHAIN = $savedToolchain
+}
 
 if ($Offline) {
-  foreach ($test in @('test_native_gui.py', 'test_flow_shader.py', 'test_helpers.py')) {
-    & $gpuPython -B (Join-Path $root "tools\$test")
-    if ($LASTEXITCODE -ne 0) { throw "Offline test failed: $test" }
-  }
   Write-Host 'PASS offline tests (deployment and DLL runtime suites are separate)'
   return
 }
 
-& python (Join-Path $root "tools\test_freight_deploy.py")
+& $gpuPython -B (Join-Path $root "tools\test_freight_deploy.py")
 if ($LASTEXITCODE -ne 0) { throw "freight deployment tests failed" }
 
-if (Test-Path -LiteralPath (Join-Path $root "dist\freight\freight.dll")) {
+if ((Test-Path -LiteralPath (Join-Path $root "dist\freight\freight.dll")) -and
+    (Test-Path -LiteralPath (Join-Path $root "dist\version.dll"))) {
   & (Join-Path $testBuild 'desktop_test_input_tests.exe') --runtime (Join-Path $root 'dist/version.dll')
   if ($LASTEXITCODE -ne 0) { throw 'isolated desktop GPU capture tests failed' }
   & (Join-Path $testBuild 'desktop_test_input_tests.exe') --runtime-bgra (Join-Path $root 'dist/version.dll')
   if ($LASTEXITCODE -ne 0) { throw 'isolated desktop BGRA capture tests failed' }
-  & python (Join-Path $root "tools\test_freight_loader.py") --runtime
+  & $gpuPython -B (Join-Path $root "tools\test_freight_loader.py") --runtime
   if ($LASTEXITCODE -ne 0) { throw "freight runtime directory tests failed" }
-  & powershell -ExecutionPolicy Bypass -File (Join-Path $root 'tools/test_native_gui_runtime.ps1')
+  $guiRuntimeArgs = @('-Toolchain', $tools, '-Profile', $Profile)
+  if ($GameRoot) { $guiRuntimeArgs += @('-GameRoot', $GameRoot) }
+  & powershell -ExecutionPolicy Bypass -File (Join-Path $root 'tools/test_native_gui_runtime.ps1') @guiRuntimeArgs
   if ($LASTEXITCODE -ne 0) { throw 'native GUI runtime/archive tests failed' }
-  & python (Join-Path $root 'tools/test_native_gui.py')
-  if ($LASTEXITCODE -ne 0) { throw 'native GUI bindings/layout/legend tests failed' }
   & powershell -ExecutionPolicy Bypass -File (Join-Path $root 'tools/test_frame_timing_runtime.ps1')
   if ($LASTEXITCODE -ne 0) { throw 'frame timing runtime tests failed' }
 }
