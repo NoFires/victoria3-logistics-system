@@ -23,7 +23,9 @@ struct GuiVariableProbe {
 // explicit debug setting; see docs/ENGINE_RE_NOTES.md (D17).
 GuiVariableProbe ProbeGuiVariables(uint8_t* base);
 // Formal UI polling: copy only exact requested keys, resolving hash collisions
-// by the full key. Same verified getter/map layout and UI-thread ownership.
+// by the full key. Uses Robin-Hood bucket probing when the map layout and
+// Murmur3(seed=0) hash validate, with a safe linear fallback otherwise.
+// Same verified getter/map layout and UI-thread ownership.
 GuiVariableProbe ProbeGuiVariableKeys(uint8_t* base,const std::vector<std::string>& keys);
 // Reads a second instance of the same string-map template at a static address.
 // Used only to validate the entry layout/hash on populated maps; read-only.

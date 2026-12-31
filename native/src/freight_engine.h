@@ -43,7 +43,11 @@ class FreightEngine {
   // content changed are accepted and invalidate allocations; identical content
   // keeps the caches warm.
   bool SetSnapshot(EconomySnapshot snapshot, std::string* reason = nullptr);
-  bool HasSnapshot() const { return m_snapshot != nullptr; }
+  // Seed the allocation cache with facts already computed for the exact current
+  // world, revision and immutable NativeWorldTradeSnapshot instance.
+  bool SetPrecomputedFacts(uint64_t world, uint64_t revision,
+                           std::shared_ptr<const NativeTradeFacts> facts);
+  bool HasSnapshot() const;
   uint64_t World() const { return m_world; }
   uint64_t EconomyRevision() const { return m_revision; }
   // World change: retire the accepted world, drop both caches and advance epoch.
@@ -53,7 +57,7 @@ class FreightEngine {
   std::shared_ptr<const FreightFrame> Build(const FreightFilter& filter,
       float coordScale = 1, float heightScale = 0, float heightOffset = 0,
       const std::function<bool()>& cancelled = {});
-  const FreightEngineStats& Stats() const { return m_stats; }
+  FreightEngineStats Stats() const;
   size_t AllocationCacheSize() const { return m_allocations.size(); }
   size_t ViewCacheSize() const { return m_views.size(); }
   uint64_t SnapshotFingerprint() const { return m_fingerprint; }

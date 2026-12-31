@@ -107,5 +107,19 @@ int main() {
   Check(full.Size()==8192 && full.Active().size()==8192 && full.Dropped()==8,"hard cap is global 8192 even with larger requested capacity");
   Check(full.Stats().attempts==8192 && full.Stats().dropped==8 && full.Stats().peakFrameAttempts==16,
       "pressure statistics count all uploads and rejected entries across the global pool");
+  RibbonBatch incompatible;
+  for (int i=0;i<25;++i) incompatible.push_back(Shape(float(10000+i),"orange"));
+  unsigned badUploads=0;
+  auto rejectUpload=[&](size_t,const RibbonGeometry&){++badUploads;return true;};
+  full.Request(PrepareRibbonBatch(incompatible));
+  full.Pump(600,rejectUpload,clock);
+  Check(badUploads==0 && full.Dropped()==24 && full.Pending()==9 && full.Stats().attempts==8192 &&
+        full.Stats().peakFrameAttempts==16,
+      "full-pool incompatible drops consume the 16/frame budget instead of scanning unboundedly");
+  full.Pump(600,rejectUpload,clock);
+  Check(full.Pending()==9 && full.Dropped()==24,"same frame cannot retry dropped incompatible entries");
+  full.Pump(601,rejectUpload,clock);
+  Check(badUploads==0 && full.Pending()==0 && full.Dropped()==33 && full.Stats().attempts==8192,
+      "remaining incompatible drops finish on the next frame");
   std::puts("PASS: native cache identity/dedup, collision, reopen, 8192 cap, style-safe pinning/LRU, cancellation, failed suppression, 16/frame and 2ms policy");
 }

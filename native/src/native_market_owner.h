@@ -9,20 +9,41 @@ namespace v3 {
 class NativeMarketOwner {
  public:
   struct Change {bool changed=false, closed=false;};
+  static constexpr unsigned kTransientFilterTicks = 12;
+  static bool IsTransientFilterError(const std::string& error) {
+    return error == "native goods rows pending refresh" ||
+           error == "native goods query not settled" ||
+           error == "native category rows not settled" ||
+           error == "native goods cache generation expired" ||
+           error == "native market registry unavailable or busy";
+  }
   Change Update(LogisticsSession& session,const NativeMarketPanelState& panel,
                 const std::unordered_set<uint32_t>& markets,bool metadataReady,int overrideMarket=0) {
     const auto status=session.Status();
     const uint32_t market=overrideMarket>0?uint32_t(overrideMarket):panel.market;
-    const bool active=metadataReady && status.snapshotReady && !status.synthetic &&
+    const bool panelMatches=metadataReady && status.snapshotReady && !status.synthetic &&
         panel.available && panel.ingame && panel.marketOpen && panel.tab=="ironroad_logistics" &&
-        panel.visibleGoods.has_value() && markets.count(market);
-    if(!active){
+        markets.count(market);
+    if(!panelMatches){
       if(!m_active)return {};
       Close(session);return {true,true};
     }
+    const bool sameContext=m_active && market==m_market && panel.market==m_panelMarket && status.world==m_world;
+    if(!panel.visibleGoods.has_value()){
+      // Tolerate brief unsettled filter refreshes on the same open logistics tab
+      // so typing/category toggles do not flash "--" or wipe the user's color mode.
+      // Explicit hard errors, empty errors, switches or sustained stalls fail closed.
+      if(sameContext && IsTransientFilterError(panel.error) &&
+         ++m_pendingFilterTicks<=kTransientFilterTicks){
+        return {};
+      }
+      if(!m_active)return {};
+      Close(session);return {true,true};
+    }
+    m_pendingFilterTicks=0;
     auto goods=*panel.visibleGoods;
     std::sort(goods.begin(),goods.end());goods.erase(std::unique(goods.begin(),goods.end()),goods.end());
-    const bool contextChanged=!m_active || market!=m_market || panel.market!=m_panelMarket || status.world!=m_world;
+    const bool contextChanged=!sameContext;
     if(!contextChanged && goods==m_goods)return {};
     if(m_hover>=0){session.Close(kOwnerHover);m_hover=-1;}
     if(contextChanged)m_color=FreightColorMode::Business;
@@ -82,17 +103,20 @@ class NativeMarketOwner {
     }
     m_hover=good;return true;
   }
+  bool Active() const{return m_active;}
+  bool IsPendingFilter() const{return m_active && m_pendingFilterTicks>0;}
   const std::string& Context() const{return m_context;}
   void Close(LogisticsSession& session){
     if(m_hover>=0)session.Close(kOwnerHover);
     if(m_active)session.Close(kOwnerNativePanel);
     Reset();
   }
-  void Reset(){m_active=false;m_market=0;m_world=0;m_goods.clear();m_hover=-1;m_context="ironroad-hover-inactive";m_color=FreightColorMode::Business;}
+  void Reset(){m_active=false;m_market=0;m_panelMarket=UINT32_MAX;m_world=0;m_pendingFilterTicks=0;m_goods.clear();m_hover=-1;m_context="ironroad-hover-inactive";m_color=FreightColorMode::Business;}
  private:
   bool m_active=false;
   uint32_t m_market=0,m_panelMarket=UINT32_MAX;
   uint64_t m_world=0,m_epoch=0;
+  unsigned m_pendingFilterTicks=0;
   int64_t m_hover=-1;
   std::string m_context="ironroad-hover-inactive";
   std::vector<uint32_t> m_goods;

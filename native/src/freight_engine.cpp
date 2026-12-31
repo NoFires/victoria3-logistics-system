@@ -3,8 +3,10 @@
 #include "native_trade_view.h"
 #include "log.h"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
+#include <mutex>
 #include <tuple>
 #include <type_traits>
 
@@ -84,10 +86,27 @@ uint64_t HashNativeTrade(uint64_t hash, const NativeWorldTradeSnapshot& trade) {
     value(strait->id); value(strait->definition);
     for (auto province : strait->seaProvinces) value(province);
     for (auto mode : strait->tariffModes) value(mode);
+    for (auto control : strait->accessControls) value(control);
+    value(strait->canalDefinition);
   }
   value(bool(trade.geometry));
   value(bool(trade.domestic));
   if(trade.domestic){
+    auto accessMap=[&](const std::optional<std::map<uint32_t,std::vector<uint32_t>>>& table){
+      value(table.has_value());if(!table)return;
+      value(table->size());
+      for(const auto& [owner,ids]:*table){
+        value(owner);value(ids.size());
+        for(auto id:ids)value(id);
+      }
+    };
+    accessMap(trade.domestic->straitAccess);
+    accessMap(trade.domestic->laneStraitAccess);
+    value(trade.domestic->landHubs.size());
+    for(const auto& [state,controls]:trade.domestic->landHubs){
+      value(state);value(controls.size());
+      for(auto control:controls)value(control);
+    }
     auto directLeg=[&](const NativeLandConnection& link){
       value(bool(link.direct));if(!link.direct)return;
       value(link.direct->distanceFixed);for(auto anchor:link.direct->anchors)value(anchor);
@@ -176,11 +195,14 @@ uint64_t HashNativeTrade(uint64_t hash, const NativeWorldTradeSnapshot& trade) {
     value(cap->infrastructureUsageFixed);
     value(cap->availableTransportSupplyFixed);
     value(cap->seaAccessFactorFixed);
+    value(cap->hasSeaAccess);
     value(cap->basePriceImpactFixed);
     value(cap->scriptPriceModifiersFixed);
     value(cap->vanillaMarketAccessFixed);
     value(cap->stateOutputValueFixed);
     value(cap->localTransPriceFixed);
+    value(cap->localPricesFixed.size());
+    for (int64_t price : cap->localPricesFixed) value(price);
   }
   value(trade.capacityParams.k1);
   value(trade.capacityParams.transportPerFreight);
@@ -247,12 +269,18 @@ uint64_t Fingerprint(const EconomySnapshot& snapshot) {
   for(const auto& [state,node]:terminals){hash=HashValue(hash,state);hash=HashValue(hash,node);}
   return hash;
 }
+std::mutex& EngineMutex(const FreightEngine* self) {
+  static std::array<std::mutex, 16> locks;
+  return locks[(reinterpret_cast<uintptr_t>(self) >> 6) & (locks.size() - 1)];
+}
 }  // namespace
 
 FreightEngine::FreightEngine(GeographyHandle geography, FreightPolicy policy)
     : m_geography(std::move(geography)), m_policy(std::move(policy)) {}
 
 bool FreightEngine::SetSnapshot(EconomySnapshot snapshot, std::string* reason) {
+  const uint64_t fingerprint = Fingerprint(snapshot);
+  std::lock_guard<std::mutex> lock(EngineMutex(this));
   if (m_haveIdentity) {
     if (snapshot.world < m_world || (m_worldRetired && snapshot.world == m_world)) {
       if (reason) *reason = "stale world generation";
@@ -263,7 +291,6 @@ bool FreightEngine::SetSnapshot(EconomySnapshot snapshot, std::string* reason) {
       return false;
     }
   }
-  const uint64_t fingerprint = Fingerprint(snapshot);
   const bool crossWorld = m_snapshot && snapshot.world != m_world;
   const bool changed = !m_snapshot || snapshot.revision != m_revision || fingerprint != m_fingerprint;
   if (crossWorld || changed) {
@@ -281,7 +308,18 @@ bool FreightEngine::SetSnapshot(EconomySnapshot snapshot, std::string* reason) {
   return true;
 }
 
+bool FreightEngine::HasSnapshot() const {
+  std::lock_guard<std::mutex> lock(EngineMutex(this));
+  return m_snapshot != nullptr;
+}
+
+FreightEngineStats FreightEngine::Stats() const {
+  std::lock_guard<std::mutex> lock(EngineMutex(this));
+  return m_stats;
+}
+
 void FreightEngine::ResetWorld() {
+  std::lock_guard<std::mutex> lock(EngineMutex(this));
   m_snapshot.reset();
   m_allocations.clear();
   m_views.clear();
@@ -289,6 +327,25 @@ void FreightEngine::ResetWorld() {
   m_worldRetired = m_haveIdentity;
   // m_world/m_revision keep the last accepted identities so a late adapter
   // result from the old world is still rejected by SetSnapshot.
+}
+
+bool FreightEngine::SetPrecomputedFacts(uint64_t world, uint64_t revision,
+                                        std::shared_ptr<const NativeTradeFacts> facts) {
+  std::lock_guard<std::mutex> lock(EngineMutex(this));
+  if (!facts || !m_snapshot || m_worldRetired || !m_snapshot->nativeTrade ||
+      world != m_world || revision != m_revision ||
+      facts->world != world || facts->revision != revision ||
+      facts->source != m_snapshot->nativeTrade) {
+    return false;
+  }
+  AllocationEntry key;
+  key.world = m_world;
+  key.revision = m_revision;
+  key.fingerprint = m_fingerprint;
+  key.epoch = m_epoch;
+  auto& entry = TouchAllocation(key);
+  entry.nativeFacts = std::move(facts);
+  return true;
 }
 
 FreightEngine::AllocationEntry& FreightEngine::TouchAllocation(const AllocationEntry& key) {
@@ -344,10 +401,17 @@ std::shared_ptr<const FreightFrame> FreightEngine::Build(const FreightFilter& in
   double allocationMs = 0;
   double viewMs = 0;
   auto frame = std::make_shared<FreightFrame>();
-  frame->world = m_world;
-  frame->economyRevision = m_revision;
-  frame->graphRevision = m_policy.graphRevision;
-  frame->epoch = m_epoch;
+  std::shared_ptr<const EconomySnapshot> snapshot;
+  uint64_t fingerprint = 0;
+  {
+    std::lock_guard<std::mutex> lock(EngineMutex(this));
+    snapshot = m_snapshot;
+    fingerprint = m_fingerprint;
+    frame->world = m_world;
+    frame->economyRevision = m_revision;
+    frame->graphRevision = m_policy.graphRevision;
+    frame->epoch = m_epoch;
+  }
   frame->filter = filter;
   const auto finish = [&]() {
     frame->computeMs = std::chrono::duration<double, std::milli>(
@@ -357,29 +421,62 @@ std::shared_ptr<const FreightFrame> FreightEngine::Build(const FreightFilter& in
             int(frame->viewReused));
     return frame;
   };
-  if (!m_snapshot) {
+  if (!snapshot) {
     frame->error = "no economy snapshot";
     return finish();
   }
-  if (m_snapshot->nativeTrade) {
-    AllocationEntry key;key.world=m_world;key.revision=m_revision;key.fingerprint=m_fingerprint;key.epoch=m_epoch;
-    auto& facts=TouchAllocation(key);
-    if(facts.nativeFacts){frame->allocationReused=true;++m_stats.allocationHits;}
-    else {
-      auto built=BuildNativeTradeFacts(*m_snapshot,cancelled,&frame->error);
+  auto matchesCurrent = [&] {
+    return m_snapshot && m_world == frame->world && m_revision == frame->economyRevision &&
+        m_fingerprint == fingerprint && m_epoch == frame->epoch;
+  };
+  if (snapshot->nativeTrade) {
+    AllocationEntry key;key.world=frame->world;key.revision=frame->economyRevision;key.fingerprint=fingerprint;key.epoch=frame->epoch;
+    std::shared_ptr<const NativeTradeFacts> nativeFacts;
+    {
+      std::lock_guard<std::mutex> lock(EngineMutex(this));
+      if (matchesCurrent()) {
+        auto& facts = TouchAllocation(key);
+        if (facts.nativeFacts) {
+          nativeFacts = facts.nativeFacts;
+          frame->allocationReused = true;
+          ++m_stats.allocationHits;
+        }
+      }
+    }
+    if(!nativeFacts){
+      auto built=BuildNativeTradeFacts(*snapshot,cancelled,&frame->error);
       if(!built)return finish();
-      facts.nativeFacts=std::make_shared<const NativeTradeFacts>(std::move(*built));++m_stats.allocations;
-      if(facts.nativeFacts->domestic){
-        const auto& domestic=*facts.nativeFacts->domestic;
+      auto computed=std::make_shared<const NativeTradeFacts>(std::move(*built));
+      bool stored=false;
+      {
+        std::lock_guard<std::mutex> lock(EngineMutex(this));
+        if (matchesCurrent()) {
+          auto& facts=TouchAllocation(key);
+          if(facts.nativeFacts){
+            nativeFacts=facts.nativeFacts;
+            frame->allocationReused=true;
+            ++m_stats.allocationHits;
+          } else {
+            facts.nativeFacts=computed;
+            nativeFacts=std::move(computed);
+            ++m_stats.allocations;
+            stored=true;
+          }
+        } else {
+          nativeFacts=std::move(computed);
+        }
+      }
+      if(stored && nativeFacts->domestic){
+        const auto& domestic=*nativeFacts->domestic;
         auto lanes=[&](const std::vector<uint32_t>& ids){
           std::string out;
-          const auto& transfers=m_snapshot->nativeTrade->domestic->portTransfers;
+          const auto& transfers=snapshot->nativeTrade->domestic->portTransfers;
           auto port=[&](uint32_t state){
             for(const auto& transfer:transfers)if(transfer.state==state)return true;
             return false;
           };
           for(uint32_t id:ids){
-            for(const auto& lane:m_snapshot->nativeTrade->domestic->shipping.lanes){
+            for(const auto& lane:snapshot->nativeTrade->domestic->shipping.lanes){
               if(lane.id!=id)continue;
               if(!out.empty())out+=';';
               out+=std::to_string(id)+':'+std::to_string(lane.fromState)+(port(lane.fromState)?"P":"-")+'>'+
@@ -397,22 +494,40 @@ std::shared_ptr<const FreightFrame> FreightEngine::Build(const FreightFilter& in
             lanes(domestic.partialSeaIds).c_str(),lanes(domestic.unavailableSeaIds).c_str());
       }
     }
-    frame->nativeFacts=facts.nativeFacts;
+    frame->nativeFacts=std::move(nativeFacts);
     allocationMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
-    ViewEntry viewKey;viewKey.world=m_world;viewKey.revision=m_revision;viewKey.fingerprint=m_fingerprint;
-    viewKey.epoch=m_epoch;viewKey.graphRevision=m_policy.graphRevision;viewKey.filter=filter;
+    ViewEntry viewKey;viewKey.world=frame->world;viewKey.revision=frame->economyRevision;viewKey.fingerprint=fingerprint;
+    viewKey.epoch=frame->epoch;viewKey.graphRevision=frame->graphRevision;viewKey.filter=filter;
     viewKey.coordScale=coordScale;viewKey.heightScale=heightScale;viewKey.heightOffset=heightOffset;
-    auto& cached=TouchView(viewKey);
-    if(cached.nativeView){frame->viewReused=true;++m_stats.viewHits;}
-    else {
-      auto view=BuildNativeTradeView(*m_snapshot,*frame->nativeFacts,filter,cancelled,&frame->error);
+    std::shared_ptr<const NativeTradeView> nativeView;
+    RibbonBatch ribbons;
+    {
+      std::lock_guard<std::mutex> lock(EngineMutex(this));
+      if (matchesCurrent()) {
+        auto& cached = TouchView(viewKey);
+        if (cached.nativeView) {
+          nativeView = cached.nativeView;
+          ribbons = cached.ribbons;
+          frame->viewReused = true;
+          ++m_stats.viewHits;
+        }
+      }
+    }
+    if(!nativeView){
+      auto view=BuildNativeTradeView(*snapshot,*frame->nativeFacts,filter,cancelled,&frame->error);
       if(!view)return finish();
-      auto ribbons=BuildNativeTradeRibbons(*frame->nativeFacts,*view,coordScale,heightOffset,cancelled,&frame->error);
-      if(!ribbons)return finish();
-      cached.nativeView=std::make_shared<const NativeTradeView>(std::move(*view));cached.ribbons=std::move(*ribbons);++m_stats.views;
+      auto builtRibbons=BuildNativeTradeRibbons(*frame->nativeFacts,*view,coordScale,heightOffset,cancelled,&frame->error);
+      if(!builtRibbons)return finish();
+      nativeView=std::make_shared<const NativeTradeView>(std::move(*view));
+      ribbons=std::move(*builtRibbons);
+      std::lock_guard<std::mutex> lock(EngineMutex(this));
+      if (matchesCurrent()) {
+        auto& cached=TouchView(viewKey);
+        cached.nativeView=nativeView;cached.ribbons=ribbons;++m_stats.views;
+      }
     }
     if(cancelled && cancelled()){frame->error="cancelled";return finish();}
-    frame->nativeView=cached.nativeView;frame->ribbons=cached.ribbons;
+    frame->nativeView=std::move(nativeView);frame->ribbons=std::move(ribbons);
     viewMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count()-allocationMs;
     return finish();
   }
@@ -428,24 +543,37 @@ std::shared_ptr<const FreightFrame> FreightEngine::Build(const FreightFilter& in
     return finish();
   }
   AllocationEntry allocationKey;
-  allocationKey.world = m_world;
-  allocationKey.revision = m_revision;
-  allocationKey.fingerprint = m_fingerprint;
-  allocationKey.epoch = m_epoch;
-  auto& allocation = TouchAllocation(allocationKey);
-  if (allocation.value) {
-    frame->allocationReused = true;
-    ++m_stats.allocationHits;
-  } else {
-    auto result = AllocateFreight(*m_snapshot, m_geography->splines, m_policy, cancelled);
+  allocationKey.world = frame->world;
+  allocationKey.revision = frame->economyRevision;
+  allocationKey.fingerprint = fingerprint;
+  allocationKey.epoch = frame->epoch;
+  std::shared_ptr<const FreightResult> allocationValue;
+  {
+    std::lock_guard<std::mutex> lock(EngineMutex(this));
+    if (matchesCurrent()) {
+      auto& allocation = TouchAllocation(allocationKey);
+      if (allocation.value) {
+        allocationValue = allocation.value;
+        frame->allocationReused = true;
+        ++m_stats.allocationHits;
+      }
+    }
+  }
+  if (!allocationValue) {
+    auto result = AllocateFreight(*snapshot, m_geography->splines, m_policy, cancelled);
     if (!result.complete) {
       frame->error = result.cancelled ? "cancelled" : result.error;
       return finish();
     }
-    allocation.value = std::make_shared<const FreightResult>(std::move(result));
-    ++m_stats.allocations;
+    allocationValue = std::make_shared<const FreightResult>(std::move(result));
+    std::lock_guard<std::mutex> lock(EngineMutex(this));
+    if (matchesCurrent()) {
+      auto& allocation = TouchAllocation(allocationKey);
+      allocation.value = allocationValue;
+      ++m_stats.allocations;
+    }
   }
-  frame->allocation = allocation.value;
+  frame->allocation = std::move(allocationValue);
   allocationMs = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - started).count();
   if (cancelled && cancelled()) {
@@ -453,32 +581,48 @@ std::shared_ptr<const FreightFrame> FreightEngine::Build(const FreightFilter& in
     return finish();
   }
   ViewEntry viewKey;
-  viewKey.world = m_world;
-  viewKey.revision = m_revision;
-  viewKey.fingerprint = m_fingerprint;
-  viewKey.epoch = m_epoch;
-  viewKey.graphRevision = m_policy.graphRevision;
+  viewKey.world = frame->world;
+  viewKey.revision = frame->economyRevision;
+  viewKey.fingerprint = fingerprint;
+  viewKey.epoch = frame->epoch;
+  viewKey.graphRevision = frame->graphRevision;
   viewKey.filter = filter;
   viewKey.coordScale = coordScale;
   viewKey.heightScale = heightScale;
   viewKey.heightOffset = heightOffset;
-  auto& cached = TouchView(viewKey);
-  if (cached.view) {
-    frame->viewReused = true;
-    ++m_stats.viewHits;
-  } else {
-    auto view = BuildFreightView(*m_snapshot, *frame->allocation, filter);
-    cached.view = std::make_shared<const FreightView>(std::move(view));
-    cached.ribbons = BuildFreightRibbons(*cached.view, m_geography->splines, m_geography->heights,
-                                         coordScale, heightScale, heightOffset);
-    ++m_stats.views;
+  std::shared_ptr<const FreightView> viewValue;
+  RibbonBatch ribbons;
+  {
+    std::lock_guard<std::mutex> lock(EngineMutex(this));
+    if (matchesCurrent()) {
+      auto& cached = TouchView(viewKey);
+      if (cached.view) {
+        viewValue = cached.view;
+        ribbons = cached.ribbons;
+        frame->viewReused = true;
+        ++m_stats.viewHits;
+      }
+    }
+  }
+  if (!viewValue) {
+    auto view = BuildFreightView(*snapshot, *frame->allocation, filter);
+    viewValue = std::make_shared<const FreightView>(std::move(view));
+    ribbons = BuildFreightRibbons(*viewValue, m_geography->splines, m_geography->heights,
+                                  coordScale, heightScale, heightOffset);
+    std::lock_guard<std::mutex> lock(EngineMutex(this));
+    if (matchesCurrent()) {
+      auto& cached = TouchView(viewKey);
+      cached.view = viewValue;
+      cached.ribbons = ribbons;
+      ++m_stats.views;
+    }
   }
   if (cancelled && cancelled()) {
     frame->error = "cancelled";
     return finish();
   }
-  frame->view = cached.view;
-  frame->ribbons = cached.ribbons;
+  frame->view = std::move(viewValue);
+  frame->ribbons = std::move(ribbons);
   viewMs = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - started).count() - allocationMs;
   return finish();

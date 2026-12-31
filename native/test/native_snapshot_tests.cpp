@@ -24,13 +24,37 @@ int main(){
     Check(!clock.Begin(1,3,498) && clock.Begin(1,3,504),"use game hours and not elapsed seconds");
     Check(!clock.Begin(1,3,504) && clock.Begin(1,3,510),"retry a failed copy only after time advances");
     Check(clock.Previous().at(7)<.301 && clock.PreviousShares()==next,"retry keeps the previous committed week");
+    Check(clock.Active() && clock.CurrentWeek()==3,"clock tracks active week");
     clock.Commit({{7,.4}});
     clock.Retry();
-    Check(!clock.Begin(1,3,510) && clock.Begin(1,3,516) && clock.Previous().at(7)<.301,
-          "an interrupted plan retries without consuming another LA step");
+    Check(clock.Begin(1,3,510) && clock.Previous().at(7)<.301,
+          "explicit Retry allows immediate same-hour retry without consuming another LA step");
     Check(clock.Begin(1,3,504) && clock.Previous().empty() && clock.PreviousShares().empty(),"date rollback retires old state");
     clock.Commit({{7,.9}},next);
     Check(clock.Begin(2,3,672) && clock.Previous().empty() && clock.PreviousShares().empty(),"changed world has no price history");
+    clock.Commit({{7,.8}},next);
+    clock.Disable();
+    Check(!clock.Active() && clock.CurrentWeek()==-1 && clock.Previous().empty() && clock.PreviousShares().empty(),
+          "Disable clears week and history so re-enabling later cannot promote stale state");
+    Check(clock.Begin(2,4,672+168*4) && clock.Previous().empty() && clock.PreviousShares().empty(),
+          "re-enabling weeks later starts fresh without promoting stale m_latest");
+    clock.RestoreState(5,336,{{7,.42}},first);
+    Check(clock.Active() && clock.CurrentWeek()==2 && clock.Previous().at(7)==.42 && clock.PreviousShares()==first,
+          "RestoreState reloads persisted clock week and history");
+    Check(clock.Begin(5,1,336) && clock.Previous().at(7)==.42 && clock.PreviousShares()==first,
+          "restored clock retries immediately in the restored week");
+    clock.Commit({{7,.52}},next);
+    Check(clock.Begin(5,1,504) && clock.Previous().at(7)==.52 && clock.PreviousShares()==next,
+          "restored clock advances cleanly into the next game week");
+    clock.Reset();
+    Check(!clock.Active() && clock.CurrentWeek()==-1 && clock.Previous().empty() && clock.PreviousShares().empty(),
+          "Reset clears all clock state");
+    {
+      std::thread t1([&]{for(uint32_t i=0;i<64;++i){clock.Begin(9,1,i*24);clock.Commit({{7,.5}});(void)clock.Previous();}});
+      std::thread t2([&]{for(uint32_t i=0;i<64;++i){clock.Retry();(void)clock.CurrentWeek();(void)clock.Active();}});
+      t1.join();t2.join();
+      clock.Reset();
+    }
     auto replay=[](int commands){
       NativeEconomyClock c;
       std::vector<uint32_t> dates;
@@ -239,8 +263,12 @@ int main(){
     // rejection must be reached without those former prerequisites.
     auto valid=bytes;auto request=*a;
     auto rejected=[&](uint64_t caller){
-      Check(!CopyNativeSnapshot(memory,module,tlsArray,caller,request,request.revision,[]{return true;},&why,forbidden,forbiddenAccess) &&
+      NativeSnapshotTiming timing;
+      timing.goodsUs=123;
+      Check(!CopyNativeSnapshot(memory,module,tlsArray,caller,request,request.revision,[]{return true;},&why,forbidden,forbiddenAccess,nullptr,{},&timing) &&
           why=="outside completed command scope","selector cannot run outside the verified completed-command access scope");
+      Check(timing.goodsUs==0 && timing.statesUs==0 && timing.worldTradeUs==0 && timing.capacitiesUs==0,
+          "NativeSnapshotTiming resets all fields on entry");
     };
     rejected(kRvaCommandScopeReturn+1);
     for(auto [at,value]:{std::pair{tls+0x53c,uint32_t(0)},std::pair{module+v3::ProfileValue(0x054368a8,0x054658c8),uint32_t(1)},
@@ -248,6 +276,12 @@ int main(){
       put(at,value);rejected(kRvaCommandScopeReturn);bytes=valid;
     }
     put(tls+v3::ProfileValue(0x5b60,0x5b70),uint8_t(0));rejected(kRvaCommandScopeReturn);bytes=valid;
+    // Verify DecodeNativeStateCapacities seaEligibleStates contract used by CopyNativeSnapshot.
+    NativeStateCapacitySnapshot rawCap;
+    rawCap.state=42;rawCap.world=1;rawCap.seaAccessFactorFixed=0;rawCap.hasSeaAccess=false;
+    Check(!ToStateCapacityInput(rawCap).seaAccessFactor.has_value(),"inland zero stays nullopt");
+    rawCap.hasSeaAccess=true;
+    Check(ToStateCapacityInput(rawCap).seaAccessFactor==0.0,"port-eligible zero stays coastal 0.0");
   }
   std::puts("PASS: completed command gate, owned snapshot mailbox and stale/world rejection");
 }

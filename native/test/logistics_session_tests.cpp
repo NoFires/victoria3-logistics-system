@@ -561,5 +561,65 @@ int main() {
     Check(!CopyNativeStateRoster(std::make_shared<const EconomySnapshot>(invalid)).snapshot,"unknown state IDs reject whole roster");
     Check(IsNativeLogisticsOwner(kOwnerNativeState),"state native owner does not require debug UI visibility");
   }
+  {
+    // SetPrecomputedFacts hits worker cache before first Build and rejects stale world/revision/source.
+    NativeWorldTradeSnapshot trade;
+    trade.states={{10,1,7},{30,3,7}};
+    trade.centers={{10,10},{30,30}};
+    trade.stateCapacities={{.state=10,.world=1,.hasSeaAccess=true,.localPricesFixed={3000000}},
+                           {.state=30,.world=1,.hasSeaAccess=false,.localPricesFixed={2500000}}};
+    auto otherSea=trade;otherSea.stateCapacities[1].hasSeaAccess=true;
+    Check(!NativeTradeEquivalent(trade,otherSea),"hasSeaAccess change invalidates snapshot equivalence");
+    auto otherPrice=trade;otherPrice.stateCapacities[0].localPricesFixed[0]=3100000;
+    Check(!NativeTradeEquivalent(trade,otherPrice),"localPricesFixed change invalidates snapshot equivalence");
+    Check(NativeTradeEquivalent(trade,trade),"identical capacity snapshot stays equivalent");
+    NativeSplineNetwork geo;geo.width=100;geo.height=50;
+    trade.geometry=std::make_shared<const NativeSplineNetwork>(geo);
+    trade.seaGeography=std::make_shared<const NativeSeaGeography>();
+    auto snap=std::make_shared<EconomySnapshot>(Snapshot(1,1));
+    snap->nativeTrade=std::make_shared<const NativeWorldTradeSnapshot>(trade);
+    auto facts=std::make_shared<NativeTradeFacts>();
+    facts->world=1;facts->revision=1;facts->source=snap->nativeTrade;
+    LogisticsSession precomputed(Geo());
+    Check(precomputed.SetSnapshot(snap),"precomputed session accepts native snapshot");
+    precomputed.SetPrecomputedFacts(2,1,facts); // wrong world ignored
+    precomputed.SetPrecomputedFacts(1,2,facts); // wrong revision ignored
+    auto wrongSource=std::make_shared<NativeTradeFacts>(*facts);
+    wrongSource->source=std::make_shared<const NativeWorldTradeSnapshot>(trade);
+    precomputed.SetPrecomputedFacts(1,1,wrongSource); // different source instance ignored
+    precomputed.SetPrecomputedFacts(1,1,facts);
+    LogisticsSelection sel;sel.market=7;
+    precomputed.SetSelection(kOwnerNativePanel,kOwnerNativePanel,sel);
+    auto doc=Await(precomputed,{});
+    Check(doc && precomputed.Frame() && precomputed.Frame()->nativeFacts==facts &&
+          precomputed.Status().allocationReused && precomputed.Status().allocationBuilds==0 &&
+          precomputed.Status().allocationHits==1,
+          "SetPrecomputedFacts reuses precomputed native facts without rebuilding");
+    auto nextSnap=std::make_shared<EconomySnapshot>(Snapshot(1,2));
+    nextSnap->nativeTrade=std::make_shared<const NativeWorldTradeSnapshot>(trade);
+    precomputed.SetSnapshot(nextSnap);
+    precomputed.SetPrecomputedFacts(1,1,facts); // old revision cannot poison new snapshot
+    auto nextDoc=Await(precomputed,{});
+    Check(nextDoc && precomputed.Frame() && precomputed.Frame()->nativeFacts!=facts,
+          "stale precomputed facts cannot apply to newer revision");
+    // #61 P0 #1 regression: World 1 -> ResetWorld() -> World 2 SetSnapshot + SetPrecomputedFacts
+    // must never trigger double ResetWorld() locking out World 2 with "stale world generation".
+    auto w2Trade=trade;
+    w2Trade.states={{10,1,7},{30,3,7}};
+    auto snap2=std::make_shared<EconomySnapshot>(Snapshot(2,1));
+    snap2->nativeTrade=std::make_shared<const NativeWorldTradeSnapshot>(w2Trade);
+    auto facts2=std::make_shared<NativeTradeFacts>();
+    facts2->world=2;facts2->revision=1;facts2->source=snap2->nativeTrade;
+    precomputed.ResetWorld();
+    Check(precomputed.SetSnapshot(snap2),"world 2 snapshot accepted after ResetWorld");
+    precomputed.SetPrecomputedFacts(2,1,facts2);
+    LogisticsSelection sel2;sel2.market=7;
+    precomputed.SetSelection(kOwnerNativePanel,kOwnerNativePanel,sel2);
+    auto w2Doc=Await(precomputed,[](const auto& d){return d.world==2;});
+    Check(w2Doc && precomputed.Frame() && precomputed.Frame()->world==2 &&
+          precomputed.Frame()->nativeFacts==facts2 &&
+          precomputed.Status().allocationReused && precomputed.Status().error.empty(),
+          "world 2 after ResetWorld succeeds and hits SetPrecomputedFacts without stale world lockout");
+  }
   std::puts("PASS: logistics session gating, multi-owner arbitration, native market bridge and state roster/scope/publication lifecycle (offline)");
 }

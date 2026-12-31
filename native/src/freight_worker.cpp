@@ -45,6 +45,9 @@ FreightWorkerReply FreightWorker::Compute(const FreightJob& job, const Cancelled
     reply.error = "no economy snapshot";
     return reply;
   }
+  if (auto pending = TakePendingFacts(m_engine.World(), m_engine.EconomyRevision())) {
+    m_engine.SetPrecomputedFacts(pending->world, pending->revision, std::move(pending->facts));
+  }
   reply.frame = m_engine.Build(job.filter, job.coordScale, job.heightScale, job.heightOffset,
                                cancelled);
   reply.stats = m_engine.Stats();

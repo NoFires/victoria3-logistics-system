@@ -25,8 +25,13 @@
 #include "state_region.h"
 #include "native_snapshot.h"
 #include "native_economy_write.h"
+#include "shadow_state_store.h"
+#include <condition_variable>
+#include <deque>
+#include <thread>
 
 namespace v3 {
+class ShadowStateStore;
 
 struct Settings : EconomySettings {
   std::string arrowType = "ironroadBuildingOutput";
@@ -93,6 +98,7 @@ class Overlay {
 
  private:
   Overlay() = default;
+  ~Overlay();
 
   void OnPresent(IDXGISwapChain* swap);
   bool InitImGui(IDXGISwapChain* swap);
@@ -115,6 +121,11 @@ class Overlay {
   void DrawStatus();
   bool PickState(const char* label, int* value, const char* filterId);
   void EnsureBackbufferRtv(IDXGISwapChain* swap);
+  void ReleaseBackbuffer();
+  void ShutdownImGuiState();
+  void ResetNativePoolForNewDevice();
+  void HandleDeviceLost(IDXGISwapChain* swap);
+  void LogVideoMemory(const char* tag, IDXGISwapChain* swap);
   void DebugReadbackOnce();
   bool IsMainSwapchain(IDXGISwapChain* swap);
   void ReinitForSwapchain(IDXGISwapChain* swap);
@@ -123,6 +134,8 @@ class Overlay {
   static HRESULT WINAPI PresentThunk(IDXGISwapChain* self, UINT sync, UINT flags);
   static HRESULT WINAPI Present1Thunk(IDXGISwapChain1* self, UINT sync, UINT flags,
                                       const DXGI_PRESENT_PARAMETERS* params);
+  static HRESULT WINAPI ResizeBuffersThunk(IDXGISwapChain* self, UINT bufferCount, UINT width,
+                                             UINT height, DXGI_FORMAT format, UINT flags);
   static void __fastcall PassThunk(void* ctx);
   static void __fastcall SetPathThunk(void* arrow, void* path);
   static void __fastcall AppendThunk(void* arrow, void* ctx);
@@ -132,11 +145,23 @@ class Overlay {
   static void __fastcall StateRebuildOrdersThunk(void* stateMarketData, uint8_t flag);
   void EnsureEconomyWriteHooks();
   void RefreshEconomyWritePlan(const std::shared_ptr<const EconomySnapshot>& snapshot,
-                               const EconomySettings& settings, uint64_t generation);
+                               const EconomySettings& settings, uint64_t generation,
+                               uint32_t gameHour,
+                               uint64_t* outFactsUs = nullptr,
+                               uint64_t* outWritePlanUs = nullptr,
+                               uint64_t* outSidecarUs = nullptr,
+                               std::shared_ptr<const NativeTradeFacts>* outFacts = nullptr);
+  void ResetCaptureSidecarState();
+  std::string EnsureSidecarWorldKey(const NativeCaptureResult& copy, uint64_t firstWeek);
+  void EnqueueSidecarCheckpoint(std::string worldKey, uint64_t world, uint64_t weekIndex,
+                                ShadowEconomyState state);
+  void StopSidecarWriter();
+  void SidecarWriterLoop();
   static LRESULT CALLBACK WndProcThunk(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
   // D3D
   ID3D11Device* m_device = nullptr;
+  std::atomic<ID3D11Device*> m_activeDevice{nullptr}; // identity only for render-thread comparison
   ID3D11DeviceContext* m_context = nullptr;
   IDXGISwapChain* m_swap = nullptr;
   ID3D11RenderTargetView* m_rtv = nullptr;
@@ -145,16 +170,20 @@ class Overlay {
   HWND m_hwnd = nullptr;
   WNDPROC m_origWndProc = nullptr;
   bool m_imguiReady = false;
-  bool m_visible = false;
+  std::atomic<bool> m_visible{false};
+  bool m_wasVisible = false; // Present thread only
   bool m_presentHooked = false;
   bool m_emptyUi = false;
   bool m_noRender = false;
+  bool m_clearTest = false;
   bool m_frameTiming = false; // diagnostic IRONROAD_FRAME_TIMING=1, default off
   uint64_t m_frameTimingFrequency = 0;
   uint32_t m_debugFrames = 0;
   D3D11_VIEWPORT m_viewport{0.f, 0.f, 0.f, 0.f, 0.f, 1.f};
   bool m_initializing = false;
   bool m_imguiDisabled = false;
+  std::atomic<uint64_t> m_imguiRetryAt{0};
+  uint64_t m_lastVramLogAt = 0;
   bool m_passWarned = false;
   bool m_captureFrameRequested = false;
   uint64_t m_autoCaptureAt = 0;
@@ -164,6 +193,7 @@ class Overlay {
   // Hooks
   void* m_origPresent = nullptr;
   void* m_origPresent1 = nullptr;
+  void* m_origResizeBuffers = nullptr;
   void* m_origPass = nullptr;
   void* m_origSetPath = nullptr;
   void* m_origAppend = nullptr;
@@ -196,15 +226,20 @@ class Overlay {
     std::string style;
     ArrowPath path;
     void* pointBuffer = nullptr;
+    bool broken = false; // arrow was created/registered; retain slot to keep &path alive
   };
   // Pool slots stay at stable addresses. The scheduler reuses a slot only for
   // its constructor-time style and never calls an unverified destructor.
   std::vector<std::unique_ptr<NativeSlot>> m_slots;
   ID3D11Device* m_nativePoolDevice = nullptr; // identity only; m_device owns its reference
-  bool m_nativePoolDeviceChanged = false; // replacement requires verified native buffer rebuilding
+  std::atomic<bool> m_nativePoolDeviceChanged{false}; // true until render thread resets pool on a new healthy device
+  std::atomic<bool> m_nativePoolResetPending{false};
+  std::atomic<bool> m_deviceReadyForPool{false};
+  std::atomic<bool> m_needUiResync{false};
   uint64_t m_nativePoolGraphics = 0;
   uint64_t m_nativeRecoveryAttempt = 0;
   std::string m_nativeRecoveryError;
+  bool m_deviceLostLogged = false;
   bool RecoverNativeWorld();
   RibbonCache m_ribbons;
   RibbonCache::Statistics m_ribbonBatchStart;
@@ -216,7 +251,7 @@ class Overlay {
   bool m_routeActive = false;
   // Identity of the freight frame currently requested into m_ribbons. Zero when
   // the freight view owns no native ribbons.
-  uint64_t m_freightKey = 0;
+  std::atomic<uint64_t> m_freightKey{0};
   std::atomic<bool> m_wantsRoute{false};
   uint64_t m_builtGeneration = 0;
   std::atomic<uint64_t> m_generation{0};
@@ -323,6 +358,29 @@ class Overlay {
   std::atomic<uint64_t> m_lastNativeAttemptAt{0},m_lastNativeRequestRevision{0},
       m_lastNativeAttemptWorld{0};
   std::atomic<bool> m_lastNativeCommandPaused{false},m_lastNativeAttemptPublished{false};
+  Mutex m_precomputedMutex;
+  std::shared_ptr<const NativeTradeFacts> m_precomputedFacts;
+  std::string m_lastNativeCaptureError;
+  std::unique_ptr<ShadowStateStore> m_shadowStore;
+  ShadowEconomyState m_shadowState; // strictly read-only R308 checkpoint state; never fed into v1 m_economyClock
+  std::string m_sidecarWorldKey;
+  uint64_t m_sidecarWorld = 0;
+  uint64_t m_sidecarSavedWeek = 0;
+  uint32_t m_sidecarLastHour = 0;
+  bool m_sidecarBound = false;
+  bool m_sidecarSaved = false;
+  struct SidecarSaveJob {
+    std::string worldKey;
+    uint64_t world = 0;
+    uint64_t weekIndex = 0;
+    ShadowEconomyState state;
+  };
+  std::mutex m_sidecarQueueMutex;
+  std::condition_variable m_sidecarQueueCv;
+  std::deque<SidecarSaveJob> m_sidecarQueue;
+  std::thread m_sidecarThread;
+  bool m_sidecarThreadStarted = false;
+  bool m_sidecarStopping = false;
   void RequestNativeSnapshot(bool refresh = false);
   void CopyAtNativeScopeEnd(uint64_t caller);
   // UI drains owned copies only. Engine database copies run in the completed

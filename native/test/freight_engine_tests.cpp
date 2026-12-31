@@ -1,6 +1,8 @@
 #include "freight_engine.h"
 #include "freight_worker.h"
 #include "native_sea_geography.h"
+#include "native_trade_identity.h"
+#include "native_trade_view.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -107,6 +109,36 @@ int main() {
     changed([](auto& t,auto&,auto&){++t.straits[0].definition;},"runtime strait definition association participates in identity");
     changed([](auto& t,auto&,auto&){++t.straits[0].tariffModes[0];},"native tariffs invalidate selection-dependent results");
     changed([](auto& t,auto&,auto&){++t.straits[0].seaProvinces[0];},"native passage endpoints participate in identity");
+    changed([](auto& t,auto&,auto&){t.straits[0].accessControls[2]^=1;},"strait accessControls participate in identity");
+    changed([](auto& t,auto&,auto&){t.straits[0].canalDefinition^=1;},"strait canalDefinition participates in identity");
+    {
+      NativeDomesticSources dom;
+      dom.landHubs={{10,{1,2}}};
+      dom.straitAccess=std::map<uint32_t,std::vector<uint32_t>>{{1,{0x7f000001}}};
+      dom.laneStraitAccess=std::map<uint32_t,std::vector<uint32_t>>{{2,{0x88000002}}};
+      auto withDom=original;
+      withDom.domestic=std::make_shared<const NativeDomesticSources>(dom);
+      const auto domBase=set(withDom);
+      auto checkDom=[&](auto edit,const char* why){
+        auto copy=dom;edit(copy);
+        auto alt=withDom;alt.domestic=std::make_shared<const NativeDomesticSources>(std::move(copy));
+        Check(!NativeTradeEquivalent(withDom,alt),why);
+        Check(set(alt)!=domBase,why);
+        Check(set(withDom)==domBase,"original domestic content restores its fingerprint");
+      };
+      checkDom([](auto& d){d.landHubs[10].push_back(3);},"domestic landHubs participate in fingerprint");
+      checkDom([](auto& d){d.straitAccess.reset();},"absent vs engaged straitAccess differs in fingerprint");
+      checkDom([](auto& d){(*d.straitAccess)[1].push_back(0x88000002);},"straitAccess entries participate in fingerprint");
+      checkDom([](auto& d){d.laneStraitAccess.reset();},"absent vs engaged laneStraitAccess differs in fingerprint");
+      checkDom([](auto& d){(*d.laneStraitAccess)[2].clear();},"laneStraitAccess entries participate in fingerprint");
+      auto emptyAccess=dom;emptyAccess.straitAccess=std::map<uint32_t,std::vector<uint32_t>>{};
+      auto absentAccess=dom;absentAccess.straitAccess.reset();
+      auto a=withDom,b=withDom;
+      a.domestic=std::make_shared<const NativeDomesticSources>(emptyAccess);
+      b.domestic=std::make_shared<const NativeDomesticSources>(absentAccess);
+      Check(!NativeTradeEquivalent(a,b) && set(a)!=set(b),"empty engaged straitAccess differs from absent");
+      Check(set(original)==baseline,"restoring non-domestic snapshot restores baseline fingerprint");
+    }
     changed([](auto&,auto& g,auto&){g.points[2].x+=.25f;},"same native keys and endpoints with changed controls invalidate geometry");
     changed([](auto&,auto& g,auto&){g.points[2].z+=.25f;},"native second map coordinate participates in identity");
     changed([](auto&,auto& g,auto&){++g.width;},"current map width participates in identity");
@@ -391,5 +423,72 @@ int main() {
         "coalesced reset rejects a later revision of the retired world");
   worker.Stop();
 
+  {
+    // Precomputed facts seam must validate exact (world, revision, immutable source ptr)
+    // and clear on ResetWorld without recomputing BuildNativeTradeFacts.
+    NativeWorldTradeSnapshot trade;
+    trade.states={{10,1,7},{30,3,7}};
+    trade.centers={{10,10},{30,30}};
+    NativeSplineNetwork geo;geo.width=100;geo.height=50;
+    trade.geometry=std::make_shared<const NativeSplineNetwork>(geo);
+    trade.seaGeography=std::make_shared<const NativeSeaGeography>();
+    auto snap=Snapshot();snap.world=3;snap.revision=5;
+    snap.nativeTrade=std::make_shared<const NativeWorldTradeSnapshot>(trade);
+    auto facts=std::make_shared<NativeTradeFacts>();
+    facts->world=3;facts->revision=5;facts->source=snap.nativeTrade;
+    FreightEngine seeded(Geo());
+    Check(!seeded.SetPrecomputedFacts(3,5,facts),"precomputed facts rejected before snapshot");
+    Check(seeded.SetSnapshot(snap),"snapshot accepted for precomputed facts");
+    Check(!seeded.SetPrecomputedFacts(2,5,facts),"wrong world rejected");
+    Check(!seeded.SetPrecomputedFacts(3,4,facts),"wrong revision rejected");
+    auto otherFacts=std::make_shared<NativeTradeFacts>(*facts);
+    otherFacts->source=std::make_shared<const NativeWorldTradeSnapshot>(trade);
+    Check(!seeded.SetPrecomputedFacts(3,5,otherFacts),"different source instance rejected");
+    Check(seeded.SetPrecomputedFacts(3,5,facts),"matching precomputed facts accepted");
+    FreightFilter nf;nf.market=7;
+    auto frame=seeded.Build(nf);
+    Check(frame->error.empty() && frame->allocationReused && frame->nativeFacts==facts &&
+          seeded.Stats().allocations==0 && seeded.Stats().allocationHits==1,
+          "seeded precomputed facts reused without calling BuildNativeTradeFacts");
+    seeded.ResetWorld();
+    Check(!seeded.SetPrecomputedFacts(3,5,facts),"ResetWorld rejects retired precomputed facts");
+  }
+  {
+    // EconomyReadWindow deduplicates overlapping/adjacent spans while still detecting single-byte changes.
+    std::array<uint8_t,32> mem{};
+    for(size_t i=0;i<mem.size();++i)mem[i]=uint8_t(i+10);
+    std::vector<std::pair<uint64_t,size_t>> ops;
+    GoodsMemoryReader reader=[&](uint64_t addr,void* out,size_t n){
+      ops.emplace_back(addr,n);
+      if(addr<0x20000 || addr-0x20000>mem.size() || n>mem.size()-(addr-0x20000))return false;
+      std::memcpy(out,mem.data()+(addr-0x20000),n);return true;
+    };
+    EconomyReadWindow win(reader);
+    uint8_t buf[16]{};
+    Check(win.Read(0x20000,buf,8) && win.Read(0x20000,buf,8) && win.Read(0x20004,buf,8) &&
+          win.Read(0x2000c,buf,4),"overlapping and adjacent reads recorded");
+    Check(win.TrackedByteCount()==16 && win.TrackedRangeCount()==1,"overlapping and adjacent extents coalesced to one");
+    ops.clear();
+    Check(win.Unchanged() && ops==std::vector<std::pair<uint64_t,size_t>>{{0x20000,16}},
+          "Unchanged issues one coalesced read");
+    mem[15]^=1;
+    Check(!win.Unchanged(),"single trailing byte mutation detected after coalescing");
+    mem[15]^=1;
+    Check(win.Read(0x20014,buf,4),"disjoint range recorded");
+    Check(win.TrackedRangeCount()==2 && win.TrackedByteCount()==20,"disjoint gap not filled");
+    mem[18]^=1;
+    Check(win.Unchanged(),"mutation in unobserved gap ignored");
+    mem[21]^=1;
+    Check(!win.Unchanged(),"mutation inside second extent detected");
+    mem[21]^=1;
+    // Live mutation between overlapping reads is still rejected even if reverted before Unchanged.
+    EconomyReadWindow mut(reader);
+    Check(mut.Read(0x20000,buf,8),"first overlap read");
+    mem[2]^=1;
+    Check(mut.Read(0x20001,buf,4),"second overlap read observes transient mutation");
+    mem[2]^=1;
+    ops.clear();
+    Check(!mut.Unchanged() && ops.size()==1,"reverted overlap conflict rejected while preserving verification read");
+  }
   std::puts("PASS: freight allocation/view caches, fixed heat scale, revision/world gating, ordering identity, bounded eviction, cancellation and worker handoff");
 }

@@ -59,7 +59,9 @@ inline bool NativeTradeEquivalent(const NativeWorldTradeSnapshot& a,const Native
         byKey(x.shipping.lanes,y.shipping.lanes,[](const auto& l){return l.id;},[](const auto& u,const auto& v){return u==v;});
   };
   return a.capacityParams==b.capacityParams && a.previousLa==b.previousLa && a.previousShares==b.previousShares &&
-      byKey(a.stateCapacities,b.stateCapacities,[](const auto& x){return x.state;},std::equal_to<>{}) &&
+      byKey(a.stateCapacities,b.stateCapacities,[](const auto& x){return x.state;},[](const auto& x,const auto& y){
+        return x==y && x.hasSeaAccess==y.hasSeaAccess && x.localPricesFixed==y.localPricesFixed;
+      }) &&
       a.centers==b.centers && a.hasGroupedExports==b.hasGroupedExports &&
       byKey(a.states,b.states,[](const auto& x){return x.id;},[](const auto& x,const auto& y){return std::tie(x.id,x.region,x.market)==std::tie(y.id,y.region,y.market);}) &&
       amounts(a.statePairs,b.statePairs) && amounts(a.groupPairs,b.groupPairs) &&

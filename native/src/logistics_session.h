@@ -47,6 +47,10 @@ class LogisticsSession {
   bool SetSnapshot(std::shared_ptr<const EconomySnapshot> snapshot,
                    std::string* reason = nullptr, bool synthetic = false,
                    std::shared_ptr<const std::atomic<uint64_t>> laneEpoch = {}, uint64_t laneGeneration = 0);
+  // Seed precomputed native trade facts for the exact current snapshot to avoid
+  // recomputing BuildNativeTradeFacts on the worker thread.
+  void SetPrecomputedFacts(uint64_t world, uint64_t revision,
+                           std::shared_ptr<const NativeTradeFacts> facts);
   // A timer capture with identical owned inputs retains the current snapshot,
   // revision and worker request. Failed/retired/synthetic inputs never match.
   bool HasEquivalentSnapshot(const EconomySnapshot& snapshot,

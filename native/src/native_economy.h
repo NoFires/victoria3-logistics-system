@@ -4,6 +4,7 @@
 #include "state_market.h"
 #include "state_region.h"
 #include <algorithm>
+#include <map>
 #include <unordered_map>
 
 namespace v3 {
@@ -20,42 +21,76 @@ class EconomyReadWindow {
   bool Read(uint64_t address,void* out,size_t size) {
     if(m_owner)return m_owner->Read(address,out,size);
     if(!m_reader || !address || !size || size>UINT64_MAX-address || size>kLimit-m_bytes.size() ||
-       m_copies.size()>=kLimit/sizeof(Copy) || !m_reader(address,out,size))return false;
-    const auto offset=uint32_t(m_bytes.size());
+       m_extents.size()>=kLimit/sizeof(Extent) || !m_reader(address,out,size))return false;
     const auto* bytes=static_cast<const uint8_t*>(out);
-    m_bytes.insert(m_bytes.end(),bytes,bytes+size);
-    m_copies.push_back({address,offset,uint32_t(size)});
+    const uint64_t end=address+size;
+    struct PendingGap {uint64_t address;uint32_t srcOffset,size;};
+    std::vector<PendingGap> gaps;
+    auto it=m_extents.lower_bound(address);
+    if(it!=m_extents.begin())--it;
+    uint64_t cur=address;
+    while(it!=m_extents.end() && it->first<end){
+      const uint64_t extStart=it->first;
+      const uint64_t extEnd=extStart+it->second.size;
+      if(extEnd<=cur){++it;continue;}
+      if(cur<extStart)gaps.push_back({cur,uint32_t(cur-address),uint32_t(extStart-cur)});
+      const uint64_t ovStart=std::max(cur,extStart);
+      const uint64_t ovEnd=std::min(end,extEnd);
+      const uint64_t ovSize=ovEnd-ovStart;
+      if(std::memcmp(bytes+(ovStart-address),m_bytes.data()+it->second.offset+(ovStart-extStart),size_t(ovSize))!=0)
+        m_conflict=true;
+      cur=ovEnd;
+      ++it;
+    }
+    if(cur<end)gaps.push_back({cur,uint32_t(cur-address),uint32_t(end-cur)});
+    for(const auto& gap:gaps){
+      if(gap.size>kLimit-m_bytes.size() || m_extents.size()>=kLimit/sizeof(Extent))return false;
+      const auto offset=uint32_t(m_bytes.size());
+      m_bytes.insert(m_bytes.end(),bytes+gap.srcOffset,bytes+gap.srcOffset+gap.size);
+      // Merge directly into an immediately preceding extent whose bytes are adjacent in m_bytes.
+      auto prev=m_extents.lower_bound(gap.address);
+      if(prev!=m_extents.begin()){
+        --prev;
+        if(prev->first+prev->second.size==gap.address && prev->second.offset+prev->second.size==offset){
+          prev->second.size+=gap.size;
+          continue;
+        }
+      }
+      m_extents.emplace(gap.address,Extent{offset,gap.size});
+    }
     return true;
   }
   bool Unchanged() const {
-    auto ordered=m_copies;
-    std::sort(ordered.begin(),ordered.end(),[](const auto& a,const auto& b){return a.address<b.address;});
+    if(m_extents.empty())return false;
     std::vector<uint8_t> after;
-    for(size_t first=0;first<ordered.size();){
-      const uint64_t address=ordered[first].address;
-      uint64_t end=address+ordered[first].size;
-      size_t next=first+1;
-      // Reread only contiguous observed bytes, then check every overlapping observation.
-      while(next<ordered.size() && ordered[next].address<=end){
-        end=std::max(end,ordered[next].address+ordered[next].size);
+    for(auto it=m_extents.begin();it!=m_extents.end();){
+      const uint64_t address=it->first;
+      uint64_t end=address+it->second.size;
+      auto next=std::next(it);
+      // Reread only contiguous observed bytes; never span across an unobserved gap.
+      while(next!=m_extents.end() && next->first<=end){
+        end=std::max(end,next->first+next->second.size);
         ++next;
       }
       after.resize(size_t(end-address));
       if(!m_reader(address,after.data(),after.size()))return false;
-      for(;first<next;++first){
-        const auto& copy=ordered[first];
-        if(std::memcmp(after.data()+(copy.address-address),m_bytes.data()+copy.offset,copy.size))return false;
+      for(;it!=next;++it){
+        if(std::memcmp(after.data()+(it->first-address),m_bytes.data()+it->second.offset,it->second.size))
+          return false;
       }
     }
-    return !ordered.empty();
+    return !m_conflict;
   }
+  size_t TrackedRangeCount() const {return m_owner?m_owner->TrackedRangeCount():m_extents.size();}
+  size_t TrackedByteCount() const {return m_owner?m_owner->TrackedByteCount():m_bytes.size();}
  private:
-  struct Copy {uint64_t address;uint32_t offset,size;};
+  struct Extent {uint32_t offset,size;};
   static constexpr size_t kLimit=64*1024*1024; // Separate bounds for observed bytes and range metadata.
   EconomyReadWindow* m_owner=nullptr;
   GoodsMemoryReader m_reader;
-  std::vector<Copy> m_copies;
+  std::map<uint64_t,Extent> m_extents;
   std::vector<uint8_t> m_bytes;
+  bool m_conflict=false;
 };
 // Exact typed lookup used by State.Get*. No native call or lifetime guarantee:
 // the address is local to the adapter's access window, never a worker input.

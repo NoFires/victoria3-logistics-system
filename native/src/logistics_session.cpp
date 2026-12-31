@@ -76,6 +76,19 @@ bool LogisticsSession::SetSnapshot(std::shared_ptr<const EconomySnapshot> snapsh
   return true;
 }
 
+void LogisticsSession::SetPrecomputedFacts(uint64_t world, uint64_t revision,
+                                           std::shared_ptr<const NativeTradeFacts> facts) {
+  LockGuard lock(m_mutex);
+  if (!facts || !world || !revision || m_worldRetired || !LaneAccessCurrentLocked() ||
+      !m_snapshot || !m_snapshot->nativeTrade ||
+      m_snapshot->world != world || m_snapshot->revision != revision ||
+      facts->world != world || facts->revision != revision ||
+      facts->source != m_snapshot->nativeTrade) {
+    return;
+  }
+  m_worker.SetPrecomputedFacts(world, revision, std::move(facts));
+}
+
 bool LogisticsSession::LaneAccessCurrentLocked() const {
   return m_laneGeneration ? m_laneEpoch && m_laneEpoch->load()==m_laneGeneration : !m_laneEpoch;
 }

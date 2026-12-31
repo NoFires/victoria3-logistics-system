@@ -8,8 +8,10 @@
 #include "native_domestic.h"
 #include "native_lane_access.h"
 #include "goods_snapshot.h"
+#include <chrono>
 #include <mutex>
 #include <atomic>
+#include <set>
 
 namespace v3 {
 // Only the exact command-runner call site, before its native scope destructor,
@@ -17,31 +19,83 @@ namespace v3 {
 inline bool IsNativeCapturePoint(uint64_t caller,const NativeAccessObservation& s) {
   return caller==kRvaCommandScopeReturn && s.phase==4 && s.access==2 && !s.hidden && s.owns==1 && s.context==1;
 }
+struct NativeSnapshotTiming {
+  uint64_t goodsUs = 0;
+  uint64_t statesUs = 0;
+  uint64_t worldTradeUs = 0;
+  uint64_t splinesUs = 0;
+  uint64_t domesticUs = 0;
+  uint64_t seaGeoUs = 0;
+  uint64_t capacitiesUs = 0;
+  uint64_t verifyUs = 0;
+  uint64_t totalUs = 0;
+};
 // Used only by the command owner. Freeze the last committed LA and shares for an entire
 // game week, including retries and configuration changes within that week.
 class NativeEconomyClock {
  public:
   bool Begin(uint64_t world,uint64_t request,uint32_t hour) {
-    const bool reset=!m_world || world!=m_world || hour<m_hour;
-    const bool newWeek=hour/168!=m_hour/168;
-    const bool due=reset || newWeek || request!=m_request || (!m_ready && hour!=m_hour);
-    m_hour=hour;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const int64_t h=int64_t(hour);
+    const bool reset=!m_world || world!=m_world || m_hour<0 || h<m_hour;
+    const bool newWeek=!reset && (h/168!=m_hour/168);
+    // Explicit Retry() clears m_retryNow on consumption and permits same-hour retries.
+    const bool due=reset || newWeek || request!=m_request || m_retryNow || (!m_ready && h!=m_hour);
+    m_hour=h;
     if(!due)return false;
     if(reset){m_previous={};m_latest.reset();}
     else if(newWeek && m_latest){m_previous=std::move(*m_latest);m_latest.reset();}
-    m_world=world;m_request=request;m_ready=false;
+    m_world=world;m_request=request;m_ready=false;m_retryNow=false;
     return true;
   }
-  const std::map<uint32_t,double>& Previous()const{return m_previous.la;}
-  const NativeBuyerShares& PreviousShares()const{return m_previous.shares;}
-  void Retry(){m_ready=false;}
+  std::map<uint32_t,double> Previous()const{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_previous.la;
+  }
+  NativeBuyerShares PreviousShares()const{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_previous.shares;
+  }
+  void Retry(){
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_ready=false;m_retryNow=true;
+  }
   void Commit(std::map<uint32_t,double> values,NativeBuyerShares shares={}){
-    m_latest=History{std::move(values),std::move(shares)};m_ready=true;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_latest=History{std::move(values),std::move(shares)};m_ready=true;m_retryNow=false;
+  }
+  void Reset(){
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_world=0;m_request=0;m_hour=-1;m_ready=false;m_retryNow=false;
+    m_previous={};m_latest.reset();
+  }
+  void Disable(){
+    // Clear history when leaving active writes so re-enabling weeks later never promotes stale state.
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_world=0;m_request=0;m_hour=-1;m_ready=false;m_retryNow=false;
+    m_previous={};m_latest.reset();
+  }
+  void RestoreState(uint64_t world,int64_t hour,const std::map<uint32_t,double>& previousLa,
+                    const NativeBuyerShares& previousShares){
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if(!world || hour<0)return;
+    m_world=world;m_request=0;m_hour=hour;m_ready=false;m_retryNow=true;
+    m_previous=History{previousLa,previousShares};
+    m_latest=History{previousLa,previousShares};
+  }
+  int64_t CurrentWeek()const{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_hour>=0?m_hour/168:-1;
+  }
+  bool Active()const{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_world!=0 && m_hour>=0;
   }
  private:
+  mutable std::mutex m_mutex;
   uint64_t m_world=0,m_request=0;
-  uint32_t m_hour=0;
-  bool m_ready=false;
+  int64_t m_hour=-1;
+  bool m_ready=false,m_retryNow=false;
   struct History {std::map<uint32_t,double> la;NativeBuyerShares shares;};
   History m_previous;
   std::optional<History> m_latest;
@@ -213,7 +267,21 @@ inline std::shared_ptr<const NativeCaptureResult> CopyNativeSnapshot(
     const NativeTradeSelector& select={},
     const std::function<std::optional<bool>(uint64_t,uint64_t)>& selectAccess={},
     const NativeLaneAccessInput* laneAccess=nullptr,
-    const std::function<std::optional<uint32_t>(uint64_t)>& selectHub={}) {
+    const std::function<std::optional<uint32_t>(uint64_t)>& selectHub={},
+    NativeSnapshotTiming* timing=nullptr) {
+  using Clock = std::chrono::steady_clock;
+  const auto totalStart = Clock::now();
+  if (timing) *timing = {};
+  struct TimingGuard {
+    NativeSnapshotTiming* out;
+    Clock::time_point start;
+    ~TimingGuard() {
+      if (out) out->totalUs = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count());
+    }
+  } timingGuard{timing, totalStart};
+  auto elapsedUs = [](Clock::time_point from) {
+    return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - from).count());
+  };
   auto fail=[&](const std::string& why)->std::shared_ptr<const NativeCaptureResult>{if(error)*error=why;return {};};
   if(!current || !current() || !request.world || !request.revision || revision<request.revision)
     return fail("missing current snapshot request");
@@ -226,39 +294,67 @@ inline std::shared_ptr<const NativeCaptureResult> CopyNativeSnapshot(
   // invoking a guessed ABI.
   EconomyReadWindow window(memory);
   const GoodsMemoryReader read=[&](uint64_t a,void* p,size_t n){return window.Read(a,p,n);};
+  auto stepStart = Clock::now();
   auto catalog=DecodeThreadGoodsCatalog(read,module,tlsArray);
+  if (timing) timing->goodsUs = elapsedUs(stepStart);
   if(!catalog.ok)return fail(catalog.error);
   std::string why;
+  stepStart = Clock::now();
   auto states=DecodeNativeTradeStates(read,module,current,&why);
-  if(!states)return fail(why);
+  if(!states){ if (timing) timing->statesUs = elapsedUs(stepStart); return fail(why); }
   auto snapshot=std::make_shared<EconomySnapshot>();snapshot->world=request.world;snapshot->revision=revision;
-  if(!PopulateSnapshotGoods(*snapshot,catalog,&why))return fail(why);
+  if(!PopulateSnapshotGoods(*snapshot,catalog,&why)){ if (timing) timing->statesUs = elapsedUs(stepStart); return fail(why); }
+  if (timing) timing->statesUs = elapsedUs(stepStart);
+  stepStart = Clock::now();
   auto trade=DecodeNativeWorldTrade(read,module,*states,uint32_t(catalog.goods.size()),current,select,&why,selectHub);
+  if (timing) timing->worldTradeUs = elapsedUs(stepStart);
   if(!trade)return fail(why);
   const EconomyReadWindow::Section section{window};
+  stepStart = Clock::now();
   auto geometry=DecodeNativeSplineNetwork(section,module,current,&why);
+  if (timing) timing->splinesUs = elapsedUs(stepStart);
   if(!geometry)return fail(why);
+  stepStart = Clock::now();
   auto domestic=DecodeNativeDomesticSources(section,module,*states,uint32_t(catalog.goods.size()),*geometry,current,&why);
-  if(!domestic)return fail(why);
+  if(!domestic){ if (timing) timing->domesticUs = elapsedUs(stepStart); return fail(why); }
   if(laneAccess){
-    if(!current() || !laneAccess->IsCurrent(request.world,revision))
+    if(!current() || !laneAccess->IsCurrent(request.world,revision)){
+      if (timing) timing->domesticUs = elapsedUs(stepStart);
       return fail("native lane access retired before binding");
+    }
     std::vector<uint32_t> straits;straits.reserve(trade->straits.size());
     for(const auto& strait:trade->straits)straits.push_back(strait.id);
     auto access=BindNativeLaneAccess(*laneAccess->batch,{request.world,revision,laneAccess->generation},
         domestic->shipping,straits,&why);
-    if(!access)return fail(why);
+    if(!access){ if (timing) timing->domesticUs = elapsedUs(stepStart); return fail(why); }
     domestic->laneStraitAccess=std::move(*access);
   }else if(selectAccess){
-    if(!window.Unchanged() || !current())return fail("domestic inputs changed before access selection");
+    if(!window.Unchanged() || !current()){
+      if (timing) timing->domesticUs = elapsedUs(stepStart);
+      return fail("domestic inputs changed before access selection");
+    }
     auto access=DecodeDomesticStraitAccess(read,module,*domestic,*trade,current,selectAccess,&why);
-    if(!access)return fail(why);
+    if(!access){ if (timing) timing->domesticUs = elapsedUs(stepStart); return fail(why); }
     domestic->straitAccess=std::move(*access);
   }
   trade->domestic=std::make_shared<const NativeDomesticSources>(std::move(*domestic));
+  if (timing) timing->domesticUs = elapsedUs(stepStart);
+  stepStart = Clock::now();
   auto sea=DecodeNativeSeaGeography(section,module,tlsArray,*states,*trade,current,&why);
+  if (timing) timing->seaGeoUs = elapsedUs(stepStart);
   if(!sea)return fail(why);
-  auto capacities=DecodeNativeStateCapacities(section,module,before->world,*states,catalog.goods,current,&why);
+  stepStart = Clock::now();
+  std::set<uint32_t> seaEligibleStates;
+  for(const auto& transfer:trade->domestic->portTransfers)seaEligibleStates.insert(transfer.state);
+  for(const auto& port:trade->domestic->portAccess)seaEligibleStates.insert(port.state);
+  for(const auto& lane:trade->domestic->shipping.lanes){
+    if(lane.kind==0 && !lane.provinces.empty()){
+      seaEligibleStates.insert(lane.fromState);
+      seaEligibleStates.insert(lane.toState);
+    }
+  }
+  auto capacities=DecodeNativeStateCapacities(section,module,before->world,*states,catalog.goods,current,&why,&seaEligibleStates);
+  if (timing) timing->capacitiesUs = elapsedUs(stepStart);
   if(!capacities)return fail(why);
   trade->stateCapacities=std::move(*capacities);
   trade->capacityParams=request.capacityParams;
@@ -271,10 +367,15 @@ inline std::shared_ptr<const NativeCaptureResult> CopyNativeSnapshot(
   trade->geometry=std::make_shared<const NativeSplineNetwork>(std::move(*geometry));
   snapshot->nativeTrade=std::make_shared<const NativeWorldTradeSnapshot>(std::move(*trade));
   auto result=std::make_shared<NativeCaptureResult>();
+  stepStart = Clock::now();
   result->anchorId=states->front().id;
   result->anchor=ReadNativeStateObject(read,module,result->anchorId);
-  if(!result->anchor || !window.Unchanged())return fail("combined snapshot changed during copy");
+  if(!result->anchor || !window.Unchanged()){
+    if (timing) timing->verifyUs = elapsedUs(stepStart);
+    return fail("combined snapshot changed during copy");
+  }
   const auto after=ObserveNativeAccess(memory,module,tlsArray);
+  if (timing) timing->verifyUs = elapsedUs(stepStart);
   if(!after || !IsNativeCapturePoint(caller,*after) || before->machine!=after->machine ||
      before->world!=after->world || before->stateDb!=after->stateDb || before->date!=after->date || !current())
     return fail("completed command identity changed during copy");

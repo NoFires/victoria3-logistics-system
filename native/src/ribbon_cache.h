@@ -114,7 +114,7 @@ class RibbonCache {
         if (index != npos) EraseIndex(index);
       }
       if (index == npos) {
-        ++m_dropped; RecordStep(std::max(0.0, clock() - started)); continue;
+        ++m_frameAttempts; ++m_dropped; RecordStep(std::max(0.0, clock() - started)); continue;
       }
       auto& entry = m_entries[index];
       entry.ribbon = std::move(ribbon); entry.epoch = m_epoch; entry.valid = false;

@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <unordered_set>
 
 namespace v3 {
 namespace {
@@ -12,21 +13,36 @@ constexpr uint32_t kEntryStride = 0x48;
 constexpr uint32_t kMaxBuckets = 100000;
 constexpr size_t kMaxString = 256;
 
-bool Readable(const void* pointer, size_t bytes) {
-  if (!pointer || !bytes) return false;
-  uintptr_t begin = reinterpret_cast<uintptr_t>(pointer);
-  uintptr_t end = begin + bytes;
-  if (end < begin) return false;
-  while (begin < end) {
-    MEMORY_BASIC_INFORMATION info{};
-    if (!VirtualQuery(reinterpret_cast<LPCVOID>(begin), &info, sizeof(info))) return false;
-    if (info.State != MEM_COMMIT) return false;
-    if (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
-    const uintptr_t next = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
-    if (next <= begin) return false;
-    begin = next;
+struct RegionCache {
+  uintptr_t begin = 0, end = 0;
+  bool Covers(uintptr_t start, size_t bytes) const {
+    return bytes && start <= UINTPTR_MAX - bytes && start >= begin && start + bytes <= end;
   }
-  return true;
+  bool Readable(const void* pointer, size_t bytes) {
+    if (!pointer || !bytes) return false;
+    uintptr_t cur = reinterpret_cast<uintptr_t>(pointer);
+    if (cur > UINTPTR_MAX - bytes) return false;
+    const uintptr_t stop = cur + bytes;
+    if (Covers(cur, bytes)) return true;
+    while (cur < stop) {
+      MEMORY_BASIC_INFORMATION info{};
+      if (!VirtualQuery(reinterpret_cast<LPCVOID>(cur), &info, sizeof(info))) return false;
+      if (info.State != MEM_COMMIT) return false;
+      if (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+      const uintptr_t regStart = reinterpret_cast<uintptr_t>(info.BaseAddress);
+      const uintptr_t regEnd = regStart + info.RegionSize;
+      if (regEnd <= cur) return false;
+      begin = regStart;
+      end = regEnd;
+      cur = regEnd;
+    }
+    return true;
+  }
+};
+
+bool Readable(const void* pointer, size_t bytes) {
+  RegionCache cache;
+  return cache.Readable(pointer, bytes);
 }
 
 // MSVC std::string layout: data/SSO at +0, size at +0x10, capacity at +0x18.
@@ -100,8 +116,20 @@ bool VerifyEntry(const uint8_t* base, uint32_t rva, std::string* error, uint8_t*
     if (sig.rva == rva) { signature = &sig; break; }
   if (!signature) { if (error) *error = "missing signature"; return false; }
   uint8_t* address = const_cast<uint8_t*>(base) + rva;
-  if (!Readable(address, sizeof(signature->bytes)) ||
-      std::memcmp(address, signature->bytes, sizeof(signature->bytes)) != 0) {
+  bool readable = false;
+  const uintptr_t start = reinterpret_cast<uintptr_t>(address);
+  // Cache committed-readable span only for the process main image (.text lives for
+  // process lifetime); bytes are still checked every call via memcmp.
+  static const uint8_t* const mainModule = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
+  thread_local RegionCache imageRegion;
+  if (base && base == mainModule && imageRegion.Covers(start, sizeof(signature->bytes))) {
+    readable = true;
+  } else {
+    RegionCache local;
+    readable = local.Readable(address, sizeof(signature->bytes));
+    if (readable && base && base == mainModule) imageRegion = local;
+  }
+  if (!readable || std::memcmp(address, signature->bytes, sizeof(signature->bytes)) != 0) {
     if (error) *error = std::string(signature->name) + " signature mismatch";
     return false;
   }
@@ -109,23 +137,207 @@ bool VerifyEntry(const uint8_t* base, uint32_t rva, std::string* error, uint8_t*
   return true;
 }
 
-MsvcStringStorage* FindEntry(void* map, uint32_t hash, const std::string& key);
-bool ReadMsvcString(uintptr_t address, std::string* out);
+bool ReadMsvcString(uintptr_t address, std::string* out, RegionCache& regions);
+
+struct RobinHoodLayout {
+  bool valid = false;
+  bool wrap = false;
+  size_t entryCount = 0;
+  uint32_t mask = 0;
+  uint8_t maxProbe = 0;
+};
+
+// Confirm real Paradox Robin-Hood tail slots beyond buckets using Murmur3(seed=0)
+// instead of trusting heap page readability alone.
+bool HasVerifiedTailSlot(const uint8_t* entries, size_t buckets, uint32_t mask,
+                         uint8_t maxProbe, RegionCache& regions) {
+  if (!entries || maxProbe == 0 || maxProbe == 255) return false;
+  const size_t tailBuckets = buckets + size_t(maxProbe);
+  if (tailBuckets > SIZE_MAX / kEntryStride || !regions.Readable(entries, tailBuckets * kEntryStride))
+    return false;
+  for (size_t slot = buckets; slot < tailBuckets; ++slot) {
+    const uint8_t* entry = entries + slot * kEntryStride;
+    const uint8_t dist = entry[4];
+    if (dist == 0) continue;
+    if (dist == 255 || dist > uint32_t(maxProbe) + 1) return false;
+    uint32_t hash = 0;
+    std::memcpy(&hash, entry, sizeof(hash));
+    const size_t home = size_t(hash & mask);
+    if (slot != home + size_t(dist - 1)) continue;
+    const uintptr_t keyAddr = reinterpret_cast<uintptr_t>(entry) + 0x08;
+    if (!regions.Readable(reinterpret_cast<const void*>(keyAddr), 0x20)) continue;
+    const uint64_t cap = *reinterpret_cast<const uint64_t*>(keyAddr + 0x18);
+    if (cap > kMaxString) continue;
+    std::string key;
+    if (!ReadMsvcString(keyAddr, &key, regions)) continue;
+    if (Murmur3(key.data(), key.size()) == hash) return true;
+  }
+  return false;
+}
+
+// Verify that an occupied map really follows Paradox's Robin-Hood layout and
+// Murmur3(seed=0) hashing before trusting a probe miss as absence.
+// Any mismatch, sparse sample, or unproven wrap-vs-tail mode falls back safely
+// to linear scanning within verified bounds.
+RobinHoodLayout InspectRobinHoodLayout(const uint8_t* entries, int32_t count, uint32_t mask,
+                                       uint8_t maxProbe, RegionCache& regions) {
+  RobinHoodLayout layout;
+  if (!entries || count <= 0 || maxProbe == 255 || mask > kMaxBuckets) return layout;
+  const size_t buckets = size_t(mask) + 1;
+  if ((buckets & size_t(mask)) != 0) return layout;
+  if (!regions.Readable(entries, buckets * kEntryStride)) return layout;
+
+  bool sawTail = false, sawWrap = false, verifiedSeed = false;
+  unsigned checked = 0;
+  auto checkSlot = [&](size_t slot, bool requireSeedOnTail) -> bool {
+    const uint8_t* entry = entries + slot * kEntryStride;
+    const uint8_t dist = entry[4];
+    if (dist == 0) return true;
+    if (dist == 255 || dist > uint32_t(maxProbe) + 1) return false;
+    uint32_t hash = 0;
+    std::memcpy(&hash, entry, sizeof(hash));
+    const size_t home = size_t(hash & mask);
+    bool slotMatchesTail = false;
+    if (slot == home + size_t(dist - 1)) {
+      if (slot >= buckets) slotMatchesTail = true;
+    } else if (((slot - home) & size_t(mask)) == size_t(dist - 1) && slot < home) {
+      sawWrap = true;
+    } else {
+      return false;
+    }
+    if (slotMatchesTail && !requireSeedOnTail) sawTail = true;
+    if (sawTail && sawWrap) return false;
+    if (!verifiedSeed || (slotMatchesTail && requireSeedOnTail)) {
+      const uintptr_t keyAddr = reinterpret_cast<uintptr_t>(entry) + 0x08;
+      if (regions.Readable(reinterpret_cast<const void*>(keyAddr), 0x20)) {
+        const uint64_t cap = *reinterpret_cast<const uint64_t*>(keyAddr + 0x18);
+        if (cap <= kMaxString) {
+          std::string key;
+          if (!ReadMsvcString(keyAddr, &key, regions)) {
+            if (slotMatchesTail && requireSeedOnTail) return true;
+            return false;
+          }
+          if (Murmur3(key.data(), key.size()) != hash) {
+            if (slotMatchesTail && requireSeedOnTail) return true;
+            return false;
+          }
+          verifiedSeed = true;
+          if (slotMatchesTail) sawTail = true;
+        }
+      }
+    }
+    if (sawTail && sawWrap) return false;
+    ++checked;
+    return true;
+  };
+
+  // For maxProbe > 0, explicitly inspect the wrap boundary [0, min(buckets, maxProbe)).
+  if (maxProbe > 0) {
+    const size_t wrapBoundary = std::min<size_t>(buckets, size_t(maxProbe));
+    for (size_t slot = 0; slot < wrapBoundary; ++slot) {
+      if (!checkSlot(slot, false)) return layout;
+    }
+  }
+  // Sample 8 evenly spaced positions, then a short bounded prefix for sparse maps.
+  const size_t stride = std::max<size_t>(1, buckets / 8);
+  for (size_t i = 0; i < 8 && checked < 4; ++i) {
+    const size_t slot = (i * stride) % buckets;
+    if (!checkSlot(slot, false)) return layout;
+  }
+  const size_t prefix = std::min<size_t>(buckets, 64);
+  for (size_t slot = 0; slot < prefix && checked < 4; ++slot) {
+    if (slot % stride == 0 && slot < 8 * stride) continue;
+    if (!checkSlot(slot, false)) return layout;
+  }
+  // Never assume tail slots merely because adjacent heap memory is page-readable.
+  const size_t tailBuckets = buckets + size_t(maxProbe);
+  const bool haveTail = (maxProbe > 0) && tailBuckets <= SIZE_MAX / kEntryStride &&
+                        regions.Readable(entries, tailBuckets * kEntryStride);
+  if (maxProbe > 0 && !sawWrap && haveTail) {
+    for (size_t slot = buckets; slot < tailBuckets; ++slot) {
+      const uint8_t* entry = entries + slot * kEntryStride;
+      const uint8_t dist = entry[4];
+      if (dist == 0) continue;
+      if (dist == 255 || dist > uint32_t(maxProbe) + 1) break;
+      uint32_t hash = 0;
+      std::memcpy(&hash, entry, sizeof(hash));
+      const size_t home = size_t(hash & mask);
+      if (slot != home + size_t(dist - 1)) continue;
+      const uintptr_t keyAddr = reinterpret_cast<uintptr_t>(entry) + 0x08;
+      if (!regions.Readable(reinterpret_cast<const void*>(keyAddr), 0x20)) continue;
+      const uint64_t cap = *reinterpret_cast<const uint64_t*>(keyAddr + 0x18);
+      if (cap > kMaxString) continue;
+      std::string key;
+      if (!ReadMsvcString(keyAddr, &key, regions)) continue;
+      if (Murmur3(key.data(), key.size()) == hash) {
+        sawTail = true;
+        verifiedSeed = true;
+        ++checked;
+        break;
+      }
+    }
+  }
+  if (checked == 0 || !verifiedSeed) return layout;
+  if (maxProbe > 0 && !sawWrap && !sawTail) return layout;
+  layout.valid = true;
+  layout.wrap = sawWrap;
+  layout.entryCount = (maxProbe > 0 && sawTail) ? tailBuckets : buckets;
+  layout.mask = mask;
+  layout.maxProbe = maxProbe;
+  return layout;
+}
+
+size_t ProbeRobinHoodSlot(const uint8_t* entries, const RobinHoodLayout& layout,
+                          uint32_t hash, const std::string& key, RegionCache& regions,
+                          bool rejectLongKey) {
+  const size_t home = size_t(hash & layout.mask);
+  const uint32_t maxDist = uint32_t(layout.maxProbe) + 1;
+  for (uint32_t dist = 1; dist <= maxDist; ++dist) {
+    const size_t slot = layout.wrap ? ((home + size_t(dist - 1)) & size_t(layout.mask))
+                                    : (home + size_t(dist - 1));
+    if (slot >= layout.entryCount) break;
+    const uint8_t* entry = entries + slot * kEntryStride;
+    const uint8_t psl = entry[4];
+    if (psl == 255 || psl < dist) break;
+    if (psl != dist) continue;
+    uint32_t storedHash = 0;
+    std::memcpy(&storedHash, entry, sizeof(storedHash));
+    if (storedHash != hash) continue;
+    if (rejectLongKey && *reinterpret_cast<const uint64_t*>(entry + 0x18) > kMaxString) continue;
+    std::string stored;
+    if (!ReadMsvcString(reinterpret_cast<uintptr_t>(entry) + 0x08, &stored, regions)) continue;
+    if (stored == key) return slot;
+  }
+  return SIZE_MAX;
+}
 
 MsvcStringStorage* FindEntry(void* map, uint32_t hash, const std::string& key) {
   const auto* bytes = static_cast<const uint8_t*>(map);
-  const void* entries = *reinterpret_cast<const void* const*>(bytes + 0x08);
+  const auto* entry = static_cast<const uint8_t*>(*reinterpret_cast<const void* const*>(bytes + 0x08));
   const auto count = *reinterpret_cast<const int32_t*>(bytes + 0x10);
   const auto mask = *reinterpret_cast<const uint32_t*>(bytes + 0x14);
+  const uint8_t maxProbe = bytes[0x18];
   if (count < 0 || count > int32_t(kMaxBuckets) || mask > kMaxBuckets) return nullptr;
+  if (count == 0) return nullptr;
   const size_t buckets = size_t(mask) + 1;
-  if (!Readable(entries, buckets * kEntryStride)) return nullptr;
-  const auto* entry = static_cast<const uint8_t*>(entries);
-  for (size_t i = 0; i < buckets; ++i, entry += kEntryStride) {
-    if (entry[4] == 0) continue;
+  RegionCache regions;
+  if (!regions.Readable(entry, buckets * kEntryStride)) return nullptr;
+  if (hash == Murmur3(key.data(), key.size())) {
+    const RobinHoodLayout layout = InspectRobinHoodLayout(entry, count, mask, maxProbe, regions);
+    if (layout.valid) {
+      const size_t slot = ProbeRobinHoodSlot(entry, layout, hash, key, regions, false);
+      if (slot == SIZE_MAX) return nullptr;
+      return reinterpret_cast<MsvcStringStorage*>(const_cast<uint8_t*>(entry + slot * kEntryStride) + 0x28);
+    }
+  }
+  const size_t scanBuckets = HasVerifiedTailSlot(entry, buckets, mask, maxProbe, regions)
+                                 ? (buckets + size_t(maxProbe))
+                                 : buckets;
+  for (size_t i = 0; i < scanBuckets; ++i, entry += kEntryStride) {
+    if (entry[4] == 0 || entry[4] == 255) continue;
     if (*reinterpret_cast<const uint32_t*>(entry) != hash) continue;
     std::string stored;
-    if (!ReadMsvcString(reinterpret_cast<uintptr_t>(entry) + 0x08, &stored)) continue;
+    if (!ReadMsvcString(reinterpret_cast<uintptr_t>(entry) + 0x08, &stored, regions)) continue;
     if (stored != key) continue;
     return reinterpret_cast<MsvcStringStorage*>(const_cast<uint8_t*>(entry) + 0x28);
   }
@@ -133,15 +345,15 @@ MsvcStringStorage* FindEntry(void* map, uint32_t hash, const std::string& key) {
 }
 
 // MSVC std::string layout: data/SSO at +0, size at +0x10, capacity at +0x18.
-bool ReadMsvcString(uintptr_t address, std::string* out) {
-  if (!Readable(reinterpret_cast<const void*>(address), 0x20)) return false;
+bool ReadMsvcString(uintptr_t address, std::string* out, RegionCache& regions) {
+  if (!regions.Readable(reinterpret_cast<const void*>(address), 0x20)) return false;
   const auto size = *reinterpret_cast<const uint64_t*>(address + 0x10);
   const auto capacity = *reinterpret_cast<const uint64_t*>(address + 0x18);
   if (capacity > 0x10000 || size > capacity) return false;
   const char* data = capacity >= 16
                          ? *reinterpret_cast<const char* const*>(address)
                          : reinterpret_cast<const char*>(address);
-  if (!Readable(data, size ? size : 1)) return false;
+  if (!regions.Readable(data, size ? size : 1)) return false;
   out->assign(data, static_cast<size_t>(std::min<uint64_t>(size, kMaxString)));
   return true;
 }
@@ -150,17 +362,24 @@ bool ReadMsvcString(uintptr_t address, std::string* out) {
 bool ReadMapObject(const void* object, GuiVariableProbe* probe,
                    const std::vector<std::string>* keys=nullptr) {
   std::vector<uint32_t> hashes;
+  std::vector<const std::string*> uniqueKeys;
+  std::unordered_set<std::string_view> keySet;
   if(keys){
     if(keys->size()>4096){probe->error="too many requested GUI variable keys";return false;}
     hashes.reserve(keys->size());
+    uniqueKeys.reserve(keys->size());
+    keySet.reserve(keys->size()*2+1);
     for(const auto& key:*keys){
       if(key.empty() || key.size()>kMaxString){probe->error="invalid requested GUI variable key";return false;}
+      if(!keySet.insert(key).second)continue;
+      uniqueKeys.push_back(&key);
       hashes.push_back(Murmur3(key.data(),key.size()));
     }
     std::sort(hashes.begin(),hashes.end());
   }
   probe->object = const_cast<void*>(object);
-  if (!Readable(object, 0x28)) {
+  RegionCache headerRegions;
+  if (!headerRegions.Readable(object, 0x28)) {
     probe->error = "string map header unreadable";
     return false;
   }
@@ -174,22 +393,62 @@ bool ReadMapObject(const void* object, GuiVariableProbe* probe,
     probe->error = "string map header out of range";
     return false;
   }
+  if (probe->count == 0) {
+    probe->ok = true;
+    return true;
+  }
   const size_t buckets = size_t(probe->mask) + 1;
-  if (!Readable(entries, buckets * kEntryStride)) {
+  RegionCache entryRegions;
+  if (!entryRegions.Readable(entries, buckets * kEntryStride)) {
     probe->error = "string map entry array unreadable";
     return false;
   }
-  const auto* entry = static_cast<const uint8_t*>(entries);
-  for (size_t i = 0; i < buckets; ++i, entry += kEntryStride) {
-    if (entry[4] == 0) continue;
+  const auto* baseEntry = static_cast<const uint8_t*>(entries);
+  if (keys) {
+    if (uniqueKeys.empty()) {
+      probe->ok = true;
+      return true;
+    }
+    const RobinHoodLayout layout = InspectRobinHoodLayout(
+        baseEntry, probe->count, probe->mask, uint8_t(probe->level), entryRegions);
+    if (layout.valid) {
+      std::vector<size_t> matched;
+      matched.reserve(uniqueKeys.size());
+      for (const std::string* key : uniqueKeys) {
+        const uint32_t hash = Murmur3(key->data(), key->size());
+        const size_t slot = ProbeRobinHoodSlot(baseEntry, layout, hash, *key, entryRegions, true);
+        if (slot != SIZE_MAX) matched.push_back(slot);
+      }
+      // Preserve ascending bucket order and deduplicate matched slots.
+      std::sort(matched.begin(), matched.end());
+      matched.erase(std::unique(matched.begin(), matched.end()), matched.end());
+      for (size_t slot : matched) {
+        const uint8_t* entry = baseEntry + slot * kEntryStride;
+        GuiVariableEntry value;
+        value.hash = *reinterpret_cast<const uint32_t*>(entry);
+        if (!ReadMsvcString(reinterpret_cast<uintptr_t>(entry) + 0x08, &value.key, entryRegions)) continue;
+        if (!ReadMsvcString(reinterpret_cast<uintptr_t>(entry) + 0x28, &value.value, entryRegions)) continue;
+        probe->entries.push_back(std::move(value));
+      }
+      probe->ok = true;
+      return true;
+    }
+  }
+  const size_t scanBuckets = HasVerifiedTailSlot(baseEntry, buckets, probe->mask,
+                                                 uint8_t(probe->level), entryRegions)
+                                 ? (buckets + size_t(probe->level))
+                                 : buckets;
+  const auto* entry = baseEntry;
+  for (size_t i = 0; i < scanBuckets; ++i, entry += kEntryStride) {
+    if (entry[4] == 0 || entry[4] == 255) continue;
     GuiVariableEntry value;
     value.hash = *reinterpret_cast<const uint32_t*>(entry);
     if(keys && !std::binary_search(hashes.begin(),hashes.end(),value.hash))continue;
     // A diagnostic truncated key must never become an exact-key match.
     if(keys && *reinterpret_cast<const uint64_t*>(entry+0x18)>kMaxString)continue;
-    if (!ReadMsvcString(reinterpret_cast<uintptr_t>(entry) + 0x08, &value.key)) continue;
-    if(keys && std::find(keys->begin(),keys->end(),value.key)==keys->end())continue;
-    if (!ReadMsvcString(reinterpret_cast<uintptr_t>(entry) + 0x28, &value.value)) continue;
+    if (!ReadMsvcString(reinterpret_cast<uintptr_t>(entry) + 0x08, &value.key, entryRegions)) continue;
+    if(keys && !keySet.count(value.key))continue;
+    if (!ReadMsvcString(reinterpret_cast<uintptr_t>(entry) + 0x28, &value.value, entryRegions)) continue;
     probe->entries.push_back(std::move(value));
   }
   probe->ok = true;

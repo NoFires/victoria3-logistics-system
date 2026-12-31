@@ -1,6 +1,8 @@
 #pragma once
 #include "freight_engine.h"
 #include "latest_worker.h"
+#include "native_trade_view.h"
+#include <optional>
 
 namespace v3 {
 // A request is either a new copied economy snapshot (adapter result) or a new
@@ -35,20 +37,42 @@ class FreightWorker {
   FreightWorker(GeographyHandle geography, FreightPolicy policy = {});
   uint64_t Request(FreightJob job) {
     LockGuard lock(m_requestMutex);
-    if(job.resetWorld)m_requestedSnapshot.reset();
-    else if(job.updateSnapshot) {
-      if(job.snapshot)m_requestedSnapshot=job.snapshot;
-    } else if(m_requestedSnapshot) {
-      job.snapshot=m_requestedSnapshot;job.updateSnapshot=true;
+    if (job.resetWorld) {
+      m_requestedSnapshot.reset();
+      m_pendingFacts.reset();
+    } else if (job.updateSnapshot) {
+      if (job.snapshot) {
+        m_requestedSnapshot = job.snapshot;
+        if (m_pendingFacts &&
+            (m_pendingFacts->world < job.snapshot->world ||
+             (m_pendingFacts->world == job.snapshot->world &&
+              m_pendingFacts->revision < job.snapshot->revision))) {
+          m_pendingFacts.reset();
+        }
+      }
+    } else if (m_requestedSnapshot) {
+      job.snapshot = m_requestedSnapshot;
+      job.updateSnapshot = true;
     }
     return m_worker.Submit(std::move(job));
+  }
+  void SetPrecomputedFacts(uint64_t world, uint64_t revision,
+                           std::shared_ptr<const NativeTradeFacts> facts) {
+    LockGuard lock(m_requestMutex);
+    if (!facts || !world || !revision || facts->world != world || facts->revision != revision) return;
+    if (!m_pendingFacts || world > m_pendingFacts->world ||
+        (world == m_pendingFacts->world && revision >= m_pendingFacts->revision)) {
+      m_pendingFacts = PendingFacts{world, revision, std::move(facts)};
+    }
   }
   uint64_t Cancel() { return m_worker.Cancel(); }
   // Latch invalidation independently of the coalescing mailbox. A newer
   // request/Cancel must not overwrite a reset before the worker consumes it.
+  // All mutations to m_engine run strictly on the worker thread inside Compute().
   uint64_t Reset() {
     LockGuard lock(m_requestMutex);
     m_requestedSnapshot.reset();
+    m_pendingFacts.reset();
     ++m_resetRequested;
     return m_worker.Cancel();
   }
@@ -64,6 +88,25 @@ class FreightWorker {
   FreightEngine m_engine;
   // Snapshot delivery must survive a newer filter replacing the mailbox job.
   Mutex m_requestMutex;
+  struct PendingFacts {
+    uint64_t world = 0, revision = 0;
+    std::shared_ptr<const NativeTradeFacts> facts;
+  };
+  std::optional<PendingFacts> TakePendingFacts(uint64_t world, uint64_t revision) {
+    LockGuard lock(m_requestMutex);
+    if (!m_pendingFacts) return std::nullopt;
+    if (m_pendingFacts->world == world && m_pendingFacts->revision == revision) {
+      auto out = std::move(m_pendingFacts);
+      m_pendingFacts.reset();
+      return out;
+    }
+    if (m_pendingFacts->world < world ||
+        (m_pendingFacts->world == world && m_pendingFacts->revision < revision)) {
+      m_pendingFacts.reset();
+    }
+    return std::nullopt;
+  }
+  std::optional<PendingFacts> m_pendingFacts;
   std::shared_ptr<const EconomySnapshot> m_requestedSnapshot;
   std::shared_ptr<const EconomySnapshot> m_appliedSnapshot; // worker thread only
   std::atomic<uint64_t> m_resetRequested{0};
