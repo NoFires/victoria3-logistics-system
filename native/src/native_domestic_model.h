@@ -1,11 +1,14 @@
 #pragma once
 #include "native_trade_geometry.h"
+#include "freight_quote.h"
 #include <type_traits>
 #include <tuple>
 
 namespace v3 {
 struct NativeDomesticModel {
   FreightResult allocation;
+  NativeBuyerShares buyerShares;
+  std::vector<int64_t> buyerShareFixed; // same order as shipments, -1 when unavailable
   std::vector<NativeTradeGeometry> edges; // model edge index -> current native strips
   std::vector<bool> seaEdges; // same indices; current port lane vs current land connection
   std::vector<std::array<uint32_t,2>> edgeStates; // model edge index -> owning {fromState, toState}
@@ -56,10 +59,14 @@ inline std::optional<NativeDomesticModel> BuildNativeDomesticModel(const Economy
   // outputs to the respective local balance BEFORE modeling remaining domestic
   // transfers. Aggregate at native precision, then quantize once to milli-orders.
   std::map<std::pair<uint32_t,uint32_t>,std::array<int64_t,2>> external;
+  std::map<uint32_t,std::set<uint32_t>> mixedGoods;
   for(const auto& pair:trade.statePairs){
     if(!markets.count(pair.source) || !markets.count(pair.destination))return fail("unknown native residual endpoint");
     for(const auto& amount:pair.goods){
       if(!goods.count(amount.good) || amount.valueFixed<0)return fail("invalid native residual good");
+      if(!amount.valueFixed)continue;
+      mixedGoods[markets.at(pair.source)].insert(amount.good);
+      mixedGoods[markets.at(pair.destination)].insert(amount.good);
       auto& outgoing=external[{pair.source,amount.good}][1];auto& incoming=external[{pair.destination,amount.good}][0];
       if(outgoing>INT64_MAX-amount.valueFixed || incoming>INT64_MAX-amount.valueFixed)return fail("native residual quantity overflow");
       outgoing+=amount.valueFixed;incoming+=amount.valueFixed;
@@ -359,8 +366,54 @@ inline std::optional<NativeDomesticModel> BuildNativeDomesticModel(const Economy
         area!=areaHubs.end() && area->second.size()==1){points={area->second.front()};continue;}
     std::sort(points.begin(),points.end());points.erase(std::unique(points.begin(),points.end()),points.end());
   }
-  result.allocation=AllocateFreight(model,graph,policy,cancelled,access);
+  std::vector<uint32_t> component;
+  result.allocation=AllocateFreight(model,graph,policy,cancelled,access,&component);
   if(!result.allocation.complete){if(error)*error=result.allocation.error;return {};}
+  struct Signal { int64_t demand=0,supply=0,share=-1; bool ambiguous=false; };
+  struct Region { std::vector<uint32_t> states;std::map<uint32_t,Signal> goods; };
+  std::map<uint32_t,Region> regions;
+  // Graph roots are transient. Keep stable membership even when a state has no orders.
+  for(const auto& [state,hubs]:access)for(auto n:hubs){
+    auto& states=regions[component[n]].states;
+    if(states.empty() || states.back()!=state)states.push_back(state);
+  }
+  for(const auto& b:result.allocation.balances){
+    if(!b.targetImport && !b.availableExport)continue;
+    const auto& hubs=access.at(b.state);
+    if(hubs.empty())continue;
+    const auto region=component[hubs.front()];
+    // A shared state order cannot be apportioned across disconnected terminals.
+    if(std::any_of(hubs.begin(),hubs.end(),[&](auto n){return component[n]!=region;})){
+      for(auto n:hubs)regions.at(component[n]).goods[b.good].ambiguous=true;
+      continue;
+    }
+    auto& signal=regions.at(region).goods[b.good];
+    signal.demand+=b.targetImport;
+    signal.supply+=b.availableExport;
+  }
+  for(auto& [root,region]:regions){
+    const auto market=markets.at(region.states.front());
+    auto key=std::pair{market,std::move(region.states)};
+    NativeBuyerShares::mapped_type shares;
+    if(auto old=trade.previousShares.find(key);old!=trade.previousShares.end())shares=old->second;
+    // A native trade leg cannot be priced or carried into the next domestic offer.
+    if(auto mixed=mixedGoods.find(market);mixed!=mixedGoods.end())
+      for(auto good:mixed->second){shares.erase(good);region.goods.erase(good);}
+    for(auto& [good,signal]:region.goods){
+      if(signal.ambiguous){shares.erase(good);continue;}
+      std::optional<int64_t> last;
+      if(auto it=shares.find(good);it!=shares.end())last=it->second;
+      const auto next=NextFreightBuyerShareFixed(signal.demand,signal.supply,last);
+      if(next)shares[good]=signal.share=*next;
+    }
+    if(!shares.empty())result.buyerShares.emplace(std::move(key),std::move(shares));
+  }
+  result.buyerShareFixed.reserve(result.allocation.shipments.size());
+  for(const auto& s:result.allocation.shipments){
+    const auto& signals=regions.at(component[access.at(s.source).front()]).goods;
+    const auto signal=signals.find(s.good);
+    result.buyerShareFixed.push_back(signal==signals.end()?-1:signal->second.share);
+  }
   if(error)error->clear();return result;
 }
 } // namespace v3

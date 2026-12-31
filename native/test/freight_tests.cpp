@@ -1,5 +1,6 @@
 #include "freight.h"
 #include "freight_ribbons.h"
+#include "native_domestic_model.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -23,6 +24,59 @@ EconomySnapshot Snapshot() {
   return s;
 }
 int main() {
+  {
+    auto input=Snapshot();input.goods.push_back({2,"coal","industrial",1,false});
+    auto trade=std::make_shared<NativeWorldTradeSnapshot>();input.nativeTrade=trade;
+    trade->states={{10,1,7},{20,2,7},{30,3,7},{40,4,7},{50,5,7}};
+    auto network=std::make_shared<NativeSplineNetwork>();trade->geometry=network;
+    network->width=8192;network->height=3616;
+    network->points={{100,{1,1}},{101,{2,1}},{200,{3,1}},{300,{4,1}},{400,{5,1}},{500,{6,1}}};
+    trade->seaGeography=std::make_shared<NativeSeaGeography>();
+    auto domestic=std::make_shared<NativeDomesticSources>();trade->domestic=domestic;
+    domestic->orders={{10,UINT32_MAX,7,1,120000,20000},{20,UINT32_MAX,7,1,0,150000},
+                      {30,UINT32_MAX,7,1,300000,0},{40,UINT32_MAX,7,1,0,100000},
+                      {30,UINT32_MAX,7,2,400000,0},{40,UINT32_MAX,7,2,0,200000},
+                      {50,UINT32_MAX,7,1,900000,0}};
+    domestic->landHubs={{10,{100,101}}};
+    auto road=[&](uint32_t id,uint32_t from,uint32_t to){
+      const uint64_t key=(uint64_t(to)<<35)|(uint64_t(from)<<6);
+      network->connections[key]={key};network->strips[key]={from,to};
+      return NativeLandConnection{id,from/10,to/10,2,key,true};
+    };
+    domestic->land={road(1,100,200),road(2,300,400)};
+    domestic->localLand={road(3,100,101)};
+    auto model=BuildNativeDomesticModel(input);
+    Require(model && model->buyerShareFixed==std::vector<int64_t>{60000,25000,33333},
+            "pre-match demand and supply count net orders once per connected component and good");
+    trade->previousShares=model->buyerShares;
+    trade->statePairs={{10,20,{{1,50000}}}};
+    auto mixed=BuildNativeDomesticModel(input);
+    Require(mixed && mixed->buyerShareFixed==std::vector<int64_t>{-1,-1,33333},
+            "original trade excludes the entire market-good from the independent price");
+    for(const auto& [region,shares]:mixed->buyerShares)
+      Require(!shares.contains(1),"mixed trade cannot train next week's domestic split");
+    trade->statePairs.clear();
+    std::swap(domestic->land[0].id,domestic->land[1].id);
+    domestic->orders[1].consumption=0;
+    model=BuildNativeDomesticModel(input);
+    Require(model && model->buyerShares==trade->previousShares,"no demand preserves shares despite renumbered nodes");
+    domestic->orders[1].consumption=300000;
+    model=BuildNativeDomesticModel(input);
+    Require(model && model->buyerShareFixed==std::vector<int64_t>{67500,25000,33333},
+            "smooth against the last committed share for the same physical membership");
+    domestic->land.push_back(road(5,200,500));
+    domestic->orders.back().production=20000;
+    model=BuildNativeDomesticModel(input);
+    Require(model && model->buyerShareFixed==std::vector<int64_t>{71429,25000,71429,33333},
+            "new membership drops history and shares one signal across all its shipments");
+    domestic->land.pop_back();
+    domestic->localLand.clear();
+    domestic->land.push_back(road(4,101,400));
+    model=BuildNativeDomesticModel(input);
+    Require(model && model->allocation.shipments.size()==3 &&
+            model->buyerShareFixed==std::vector<int64_t>{-1,-1,33333},
+            "a split supplier leaves both affected quotes unknown without blocking shipments or other goods");
+  }
   {
     SplineGraph g;g.nodes.resize(7);
     g.edges={{512,0,1,0,0,0,1},{256,0,1,0,0,0,1},{768,1,2,0,0,0,1},

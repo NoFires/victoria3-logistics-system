@@ -2,6 +2,7 @@
 #include "native_trade_routes.h"
 #include "native_trade_geometry.h"
 #include "freight.h"
+#include "freight_quote.h"
 #include "ribbon_cache.h"
 #include "native_domestic_model.h"
 #include <memory>
@@ -15,6 +16,7 @@ struct NativeDomesticCarriage {
   std::optional<size_t> flow; // capacity->flows index, absent if carriage is unknown
   double primaryFreight=0,detourFreight=0; // capacity units, together equal the flow's allocated amount
   std::vector<TravelEdge> detour; // source to destination; primary path stays in Shipment::route
+  std::optional<FreightQuote> estimate; // never a payment instruction
 };
 struct NativeTradeFacts {
   uint64_t world=0,revision=0;
@@ -51,6 +53,7 @@ struct NativeTradeView {
   // Per-good contribution to domesticDemand: same market/state scope and
   // freight-demand units, so goods rows can attribute the ledger totals.
   std::map<uint32_t,FreightDemand> domesticGoodDemand;
+  std::map<uint32_t,DomesticQuoteTotals> domesticQuotes; // verified domestic loads, before filters
   std::optional<double> builtRailMapLength; // current market, independent of goods/state/hover
   std::shared_ptr<const LogisticsCapacityReport> capacity; // shared by all filters of this snapshot
   std::vector<NativeGoodQuantity> goods;

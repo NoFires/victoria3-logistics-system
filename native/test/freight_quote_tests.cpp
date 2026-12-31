@@ -8,6 +8,14 @@ using namespace v3;
 
 int main() {
   constexpr int64_t pound = 100000, unit = kQuantityScale;
+  CHECK(DomesticPriceFixed(20*pound,100,100)==20*pound);
+  CHECK(DomesticPriceFixed(20*pound,150,100)==2750000);
+  CHECK(DomesticPriceFixed(20*pound,100,150)==1250000);
+  CHECK(DomesticPriceFixed(20*pound,0,100)==5*pound);
+  CHECK(DomesticPriceFixed(20*pound,1,0)==35*pound);
+  CHECK(!DomesticPriceFixed(0,1,1) && !DomesticPriceFixed(pound,-1,1));
+  CHECK(!DomesticPriceFixed(INT64_MAX,2,1));
+  CHECK(DomesticPriceFixed(20*pound,0,0)==20*pound);
   const auto share = NextFreightBuyerShareFixed(150 * unit, 100 * unit);
   CHECK(share == 60000);
   CHECK(NextFreightBuyerShareFixed(1, 3) == 25000);

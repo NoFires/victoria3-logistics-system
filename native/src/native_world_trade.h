@@ -97,6 +97,8 @@ struct NativeDomesticSources {
   // capture producer is not enabled yet; an engaged empty map is known empty.
   std::optional<std::map<uint32_t,std::vector<uint32_t>>> laneStraitAccess;
 };
+// (Market, sorted connected states) -> good -> buyer share in 1e5 units.
+using NativeBuyerShares=std::map<std::pair<uint32_t,std::vector<uint32_t>>,std::map<uint32_t,int64_t>>;
 struct NativeWorldTradeSnapshot {
   std::vector<NativeStateEconomy> states;
   // Current CMarketArea+48, exactly as01221F180/013C4E70 use it. UINT32_MAX
@@ -115,6 +117,7 @@ struct NativeWorldTradeSnapshot {
   std::vector<NativeStateCapacitySnapshot> stateCapacities;
   LogisticsCapacityParams capacityParams;
   std::map<uint32_t,double> previousLa;
+  NativeBuyerShares previousShares;
 };
 
 using NativeTradeSelector=std::function<uint64_t(uint64_t,uint32_t,uint32_t,uint64_t)>;

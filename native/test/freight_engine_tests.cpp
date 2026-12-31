@@ -83,6 +83,7 @@ int main() {
       trade.seaGeography=std::make_shared<const NativeSeaGeography>(std::move(geography));
       Check(set(trade)!=baseline,why);Check(set(original)==baseline,"original owned content restores its original identity");
     };
+    changed([](auto& t,auto&,auto&){t.previousShares[{7,{10,20}}][1]=60000;},"prior buyer shares invalidate cached plans");
     changed([](auto& t,auto&,auto&){t.stateCapacities[0].capacityUnreliable=true;},"capacity reliability invalidates cached plans");
     changed([](auto& t,auto&,auto&){++t.statePairs[0].goods[0].valueFixed;},"one native 1e-5 quantity change invalidates cached statistics");
     changed([](auto& t,auto&,auto&){++t.groupPairs[0].goods[0].valueFixed;},"independent grouped export evidence participates in identity");

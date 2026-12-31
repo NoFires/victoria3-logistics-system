@@ -2,7 +2,7 @@
 
 **简体中文** | [English](en/STATUS.md) · [首页](../README.md) · [总计划](MASTER_PLAN.md) · [实测结果](RESULTS.md) · [验收规程](BENCHMARKING.md) · [更新记录](CHANGELOG.md)
 
-**2026-12-31 · R310 · [v0.1.1](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1.1) · Victoria 3 1.15.3**
+**2026-12-31 · R311 · [v0.1.1](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1.1) · Victoria 3 1.15.3**
 
 v0.1 归档玩家包已在原版 1.15.3 完成市场、筛选、州面板、地图、同档重载与短程模拟实测（当时 `v0.1` 默认双关），进程正常退出。主干自 R303 起默认开启单机物流经济（`economy_beta=1`、`economy_settle=1`，联机拒写）。第一版尚未完成全部验收，第二版冻结。
 
@@ -20,8 +20,8 @@ v0.1 归档玩家包已在原版 1.15.3 完成市场、筛选、州面板、地�
 
 ## 最近交接
 
-**R310** 每周采集与计划的同档耗时中位数下降 34.4%。四组速度前 14 天结果相符，3、5 速延长至 70 天的计划摘要和抽查州数据一致。见[实测范围](RESULTS.md#r310-采集耗时与绕行分摊)。[Q7 动态分摊](ECONOMY_PROPOSAL.md#部分到货如何核账)已能离线核算部分到货。游戏仍用第一版州级 MAPI 修正和运输买单。[工坊样本](ECONOMY_PROPOSAL.md#工坊-mod-如何共存)尚未实机联验。
+**R311** [独立报价](ECONOMY_PROPOSAL.md#在游戏里查看独立报价)已接入游戏周计划和市场、州商品提示。首批实测覆盖率较低，详见[实测范围](RESULTS.md#r311-国内独立报价)。下一步分清原版贸易明细与国内实物来源，逐项核对实际扣款、承运方收入和投资估价。三者对齐前不切换成交价。游戏仍沿用第一版价格和运输买单。工坊组合尚未实机联验。
 
-按[总计划 §2.4](MASTER_PLAN.md#24-按主题重读)复核原文 00–03 的快照、路线、调度与交接约束。优化须保留发布前复核和按游戏周调度。逐批结算仍缺可核实的产地报价、购销双方、承运方入账和存档恢复，须与 [V3 Performance #26](https://github.com/NoFires/victoria3-performance-improvement/issues/26) 联验投资估价。
+按[总计划 §2.4](MASTER_PLAN.md#24-按主题重读)复核原文 00–03 的快照、路线、调度与交接约束。优化须保留发布前复核和按游戏周调度。[州商品价和估价上下文](ENGINE_RE_NOTES.md#1153-国内报价与原生价格)已有静态定位。仍须补齐跨档和在途记录，与 [V3 Performance #26](https://github.com/NoFires/victoria3-performance-improvement/issues/26) 联验投资估价。
 
 **R305** 已在 Steam 原目录配合 V3 Performance 0.5.4 完成默认单机双开、热切只读、全程只读对照及回滚。16 组测试通过。默认链的图形初始化推迟 9 秒，启动时序只在本机验证。新构建留在本地 `dist/`。已发布版本仍为 v0.1.1，见[实测结果](RESULTS.md#r305-经济修复与联合验证)与[更新记录](CHANGELOG.md)。

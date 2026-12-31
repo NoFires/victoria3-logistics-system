@@ -191,6 +191,13 @@ uint64_t HashNativeTrade(uint64_t hash, const NativeWorldTradeSnapshot& trade) {
   value(trade.capacityParams.maxLaStep);
   value(trade.previousLa.size());
   for (const auto& [state, la] : trade.previousLa) { value(state); value(la); }
+  value(trade.previousShares.size());
+  for (const auto& [region, shares] : trade.previousShares) {
+    value(region.first); value(region.second.size());
+    for (auto state : region.second) value(state);
+    value(shares.size());
+    for (const auto& [good, share] : shares) { value(good); value(share); }
+  }
   return hash;
 }
 // Content identity for the caches. Order-independent and independent of the
@@ -213,6 +220,8 @@ uint64_t Fingerprint(const EconomySnapshot& snapshot) {
     hash = HashValue(hash, good->tradeable);
     hash = HashValue(hash, good->freightPerOrder);
     hash = HashValue(hash, good->freightIntermediary);
+    hash = HashValue(hash, good->basePriceFixed);
+    hash = HashValue(hash, good->fixedPrice);
   }
   hash = HashValue(hash, bool(snapshot.nativeTrade));
   if(snapshot.nativeTrade)return HashNativeTrade(hash,*snapshot.nativeTrade);

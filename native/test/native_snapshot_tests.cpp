@@ -9,25 +9,28 @@ int main(){
   {
     NativeEconomyClock clock;
     Check(clock.Begin(1,1,168),"first observation builds a plan");
-    clock.Commit({{7,.2}});
+    NativeBuyerShares first,next;
+    first[{7,{10,20}}][1]=50000;next[{7,{10,20}}][1]=62500;
+    clock.Commit({{7,.2}},first);
     Check(clock.Begin(1,1,336),"next game week advances the baseline");
     for(uint64_t request=1;request<=3;++request){
       if(request>1)Check(clock.Begin(1,request,336),"a settings change can rebuild this week");
       const double la=clock.Previous().at(7)+.1;
       Check(la<.301 && la>.299,"rebuilding three times in one week advances LA just once");
-      clock.Commit({{7,la}});
+      Check(clock.PreviousShares()==first,"same-week retries retain the same buyer share baseline");
+      clock.Commit({{7,la}},next);
       Check(!clock.Begin(1,request,336),"a paused command never recollects the same plan");
     }
     Check(!clock.Begin(1,3,498) && clock.Begin(1,3,504),"use game hours and not elapsed seconds");
     Check(!clock.Begin(1,3,504) && clock.Begin(1,3,510),"retry a failed copy only after time advances");
-    Check(clock.Previous().at(7)<.301,"retry keeps the previous committed week");
+    Check(clock.Previous().at(7)<.301 && clock.PreviousShares()==next,"retry keeps the previous committed week");
     clock.Commit({{7,.4}});
     clock.Retry();
     Check(!clock.Begin(1,3,510) && clock.Begin(1,3,516) && clock.Previous().at(7)<.301,
           "an interrupted plan retries without consuming another LA step");
-    Check(clock.Begin(1,3,504) && clock.Previous().empty(),"date rollback retires old state");
-    clock.Commit({{7,.9}});
-    Check(clock.Begin(2,3,672) && clock.Previous().empty(),"changed world has no price history");
+    Check(clock.Begin(1,3,504) && clock.Previous().empty() && clock.PreviousShares().empty(),"date rollback retires old state");
+    clock.Commit({{7,.9}},next);
+    Check(clock.Begin(2,3,672) && clock.Previous().empty() && clock.PreviousShares().empty(),"changed world has no price history");
     auto replay=[](int commands){
       NativeEconomyClock c;
       std::vector<uint32_t> dates;
@@ -63,6 +66,7 @@ int main(){
   s.phase=3;Check(!IsNativeCapturePoint(kRvaCommandScopeReturn,s),"loading phase rejected");
   NativeSnapshotMailbox box;
   auto a=std::make_shared<NativeCaptureRequest>();a->world=1;a->revision=2;
+  a->previousLa[7]=.3;a->previousShares[{7,{10,20}}][1]=62500;
   auto result=std::make_shared<NativeCaptureResult>();auto snapshot=std::make_shared<EconomySnapshot>();
   snapshot->world=1;snapshot->revision=2;result->snapshot=snapshot;
   result->identity=good;result->identity.machine=10;result->identity.world=11;result->identity.stateDb=12;
@@ -134,7 +138,8 @@ int main(){
     bool lateAccepted=true;std::thread lateSource([&]{lateAccepted=lifetime.Publish(a,result);});lateSource.join();
     Check(!lateAccepted,"late completed old-world result cannot reappear after the destructor event");
     const auto pending=lifetime.Pending();
-    Check(pending && pending!=a && pending->world==2 && pending->revision==a->revision,
+    Check(pending && pending!=a && pending->world==2 && pending->revision==a->revision &&
+          pending->previousLa.empty() && pending->previousShares.empty(),
         "destruction keeps a new-generation resident request for the first paused replacement command");
     Check(lifetime.BindSource(same,generation)==2,"exactly reused machine/world/database addresses still belong to the new epoch");
     auto fresh=std::make_shared<NativeCaptureResult>(*result);auto freshSnapshot=std::make_shared<EconomySnapshot>(*snapshot);

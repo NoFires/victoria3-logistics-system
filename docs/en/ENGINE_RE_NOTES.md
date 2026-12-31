@@ -37,6 +37,10 @@ The legacy `-Profile 1.15.1` build targets the `100,221,048`-byte EXE with SHA-2
 | Land/sea continuity | Unkeyed land segments require current reference witnesses. Distinguish built railways, port access, and non-port roles; sea-zone membership alone cannot orient a shore end. When a state's `portTransfers` is missing, keep verifiable segments and quantities without fabricating coastlines. |
 | Economy writes | [Write guards](../../native/src/native_economy_write.h) verify scene phase, native world, machine state, and state handles; `1.15.3` also checks the full multiplayer flag. Unknown fields refuse writes. Setting changes invalidate prior plans, and real recovery requires tracking vanilla recalculation. |
 
+### Domestic price evidence in 1.15.3
+
+The state loop at RVA `0xDAECF0` builds a pricing context, obtains the final price and passes it to the counter at state offset `0x9E8`. The base price is a signed 16-bit value at goods offset `0x44` with a minimum of 1. Flag `0x04` at offset `0x40` selects fixed prices. The investment fast path may build its own context. These static observations identify neither actual payers nor carriers. R311 uses copied data only and leaves these entry points untouched.
+
 ### GUI Variable Bridge (D17/D18)
 
 The [variable probe](../../native/src/variable_probe.h) verifies getter, entry layout, key, and thread ownership first. Debug probes require explicit opt-in. Production lookups query only needed keys and compare full strings after hash match. Before writing UI text, verify the setter, string allocator, and object lifetime separately. Writing GUI variables from the Present thread during map load caused early process exits; keep UI-thread ownership and disable bindings on failure. UI actions must never fabricate values or feed back into the flow allocator.

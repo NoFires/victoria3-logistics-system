@@ -2,9 +2,9 @@
 
 [简体中文](../STATUS.md) | **English** · [Home](../../README.en.md) · [Master plan](MASTER_PLAN.md) · [Results](RESULTS.md) · [Acceptance protocol](BENCHMARKING.md) · [Changelog](CHANGELOG.md)
 
-**2026-12-31 · R310 · [v0.1.1](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1.1) · Victoria 3 1.15.3**
+**2026-12-31 · R311 · [v0.1.1](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1.1) · Victoria 3 1.15.3**
 
-[R310](RESULTS.md#r310-weekly-cost-and-detours) reduces median capture and planning time by 34.4% in matched samples and fixes how goods share detours. Four speed settings agreed over 14 days. Speeds 3 and 5 agreed over 70 days on plan summaries and sampled state fields. In-game prices still use the state MAPI adjustment. Independent quotes for partial loads and freight payments remain offline experiments.
+[R311](RESULTS.md#r311-independent-domestic-quotes) brings independent estimates into weekly plans and market and state freight tooltips. It prices verified domestic loads without MAPI. Actual transactions still use the Version 1 price and transport order paths. The next priority is to distinguish domestic lots from native trade and verify investment valuation, payments and carrier receipts together.
 
 The archived `v0.1` player package completed live verification on vanilla `1.15.3` covering the Market tab, filters, State panel, map arrows, same-save reload, and a short simulation run with a clean process exit (`v0.1` defaulted to both economy switches OFF). On `main` from R303 onward, single-player logistics economy writes are enabled by default (`economy_beta=1`, `economy_settle=1`; multiplayer blocks writes). v1 acceptance is not yet complete; v2 stays frozen. Licensed under [MIT + No Capture License (MITNC-1.1)](../../LICENSE).
 
@@ -22,4 +22,4 @@ The [v0.1 build](ENGINE_RE_NOTES.md) fixed stranded transit capacity and mislead
 
 ## Latest handoff
 
-Preserve final snapshot validation and scheduling by game week. Before settlement, verify origin quotes, trading parties, carrier receipts, save recovery and investment valuation with [V3 Performance #26](https://github.com/NoFires/victoria3-performance-improvement/issues/26). R310 remains local. The public release is v0.1.1.
+Preserve final snapshot validation and scheduling by game week. Before settlement, verify origin quotes, trading parties, carrier receipts, save recovery and investment valuation with [V3 Performance #26](https://github.com/NoFires/victoria3-performance-improvement/issues/26). R311 remains local. The public release is v0.1.1.

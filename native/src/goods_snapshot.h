@@ -63,6 +63,7 @@ inline bool PopulateSnapshotGoods(EconomySnapshot& snapshot, const GoodsCatalog&
     const auto& m=*metadata; FreightGood g;
     g.id=id; g.key=m.key; g.name=m.key; g.category=categories[m.category];
     g.localOnly=m.localOnly; g.tradeable=m.tradeable;
+    g.basePriceFixed=m.basePriceFixed; g.fixedPrice=m.fixedPrice;
     goods.push_back(std::move(g));
   }
   snapshot.goods=std::move(goods);return true;

@@ -17,7 +17,7 @@ namespace v3 {
 inline bool IsNativeCapturePoint(uint64_t caller,const NativeAccessObservation& s) {
   return caller==kRvaCommandScopeReturn && s.phase==4 && s.access==2 && !s.hidden && s.owns==1 && s.context==1;
 }
-// Used only by the command owner. Freeze the last committed LA for an entire
+// Used only by the command owner. Freeze the last committed LA and shares for an entire
 // game week, including retries and configuration changes within that week.
 class NativeEconomyClock {
  public:
@@ -27,19 +27,24 @@ class NativeEconomyClock {
     const bool due=reset || newWeek || request!=m_request || (!m_ready && hour!=m_hour);
     m_hour=hour;
     if(!due)return false;
-    if(reset){m_previous.clear();m_latest.clear();}
-    else if(newWeek && !m_latest.empty()){m_previous=std::move(m_latest);m_latest.clear();}
+    if(reset){m_previous={};m_latest.reset();}
+    else if(newWeek && m_latest){m_previous=std::move(*m_latest);m_latest.reset();}
     m_world=world;m_request=request;m_ready=false;
     return true;
   }
-  const std::map<uint32_t,double>& Previous()const{return m_previous;}
+  const std::map<uint32_t,double>& Previous()const{return m_previous.la;}
+  const NativeBuyerShares& PreviousShares()const{return m_previous.shares;}
   void Retry(){m_ready=false;}
-  void Commit(std::map<uint32_t,double> values){m_latest=std::move(values);m_ready=true;}
+  void Commit(std::map<uint32_t,double> values,NativeBuyerShares shares={}){
+    m_latest=History{std::move(values),std::move(shares)};m_ready=true;
+  }
  private:
   uint64_t m_world=0,m_request=0;
   uint32_t m_hour=0;
   bool m_ready=false;
-  std::map<uint32_t,double> m_previous,m_latest;
+  struct History {std::map<uint32_t,double> la;NativeBuyerShares shares;};
+  History m_previous;
+  std::optional<History> m_latest;
 };
 // Read-only inspection captures when that command enters pause, when the world
 // or request changed, or 30 s after the last copy. Commands while already
@@ -59,6 +64,7 @@ struct NativeCaptureRequest {
   uint32_t marketOverride=0;
   LogisticsCapacityParams capacityParams;
   std::map<uint32_t,double> previousLa;
+  NativeBuyerShares previousShares;
 };
 // Adapter-only owned batch and independent collection witness. The witness
 // reads only our collection epoch, never engine objects or native permissions.
@@ -110,7 +116,8 @@ class NativeSnapshotMailbox {
     // Replace the resident request, so late old-source publications are
     // rejected while the first paused command can still capture the new world.
     if(m_request && m_request->world<epoch) {
-      auto next=std::make_shared<NativeCaptureRequest>(*m_request);next->world=epoch;m_request=std::move(next);
+      auto next=std::make_shared<NativeCaptureRequest>(*m_request);next->world=epoch;
+      next->previousLa.clear();next->previousShares.clear();m_request=std::move(next);
     }
     m_result.reset();m_error.clear();m_revision=0;m_source={};m_sourceWorld=0;
     return epoch;
@@ -256,6 +263,7 @@ inline std::shared_ptr<const NativeCaptureResult> CopyNativeSnapshot(
   trade->stateCapacities=std::move(*capacities);
   trade->capacityParams=request.capacityParams;
   trade->previousLa=std::move(request.previousLa);
+  trade->previousShares=std::move(request.previousShares);
   // This capture marks only current own-state port transfers. The 1.15 regional
   // graphics-hub predicate still exists, but is not copied or used as landing permission here.
   for(const auto& transfer:trade->domestic->portTransfers)sea->stateHubs[transfer.state]=true;

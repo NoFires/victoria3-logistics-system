@@ -5,6 +5,12 @@
 > [!NOTE]
 > This document records live checks, offline regressions, and performance benchmarks across builds targeting Victoria 3 `1.15.3` (Windows x64). Inline archive identifiers such as `v3-analysis/checkpoints/...` and `perf2-*.json` refer to the author's local, non-public verification archives, not missing files in this repository.
 
+## R311 independent domestic quotes
+
+Using the same Steam 1.15.3 installation, V3 Performance 0.5.4, empty playset and 1837 save as R310, the three estimates covered 249/3,784, 249/3,785 and 269/3,812 domestic lots. At load, 3,032 lots lacked a domestic cost split, 110 lacked route evidence, 155 carried no goods and 238 failed other pricing checks. The difference between buyer and seller totals matched estimated freight at each sample. No carrier received these amounts. The low coverage precludes conclusions about economic welfare.
+
+The final build matched on all three quote digests, amounts and exclusion counts over 14 game days at speeds 1, 3, 5 and a paused 3 → 5 → 3 sequence. Existing write plan digests and 13 fields per state at both endpoints matched R310. The original binaries, settings and saves matched their previous hashes after cleanup. Bilingual templates passed offline tests. The account linking dialog was left untouched, so tooltip layout, Workshop combinations and long-term effects remain unverified.
+
 ## R310 weekly cost and detours
 
 On the same Steam installation, 1837 save, empty playset and V3 Performance 0.5.4 as R309, all four runs matched the earlier three plan summaries and 13 fields per state at load and day 14. Speeds 3 and 5 continued to day 70. Both R310 runs agreed on all 11 plan summaries and on 1,154 states at day 70. The last plan recorded two detours. All four runs used the 17-export chain. The original binaries, settings and saves matched their pre-test hashes after cleanup.

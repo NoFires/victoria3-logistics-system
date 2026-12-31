@@ -126,7 +126,7 @@ Out of all runtime and debug keys in `binaries\freight\freight.ini`, the economy
 
 ## 8. Version 2 Roadmap
 
-Evaluated sequentially only after Version 1 Stages 1–4 pass acceptance and ship. None of the items below are implemented.
+R311 shows independent domestic estimates in the market and state goods tooltips. These use the runtime base price, local orders, confirmed shipments, and local transport rates. The estimates use the default price range of ±75% and reach the limit at a 2:1 imbalance. They use no MAPI weight. Version 1 still sets actual prices and transport orders. Changing settlement requires agreement between AI valuation, payments and carrier receipts. Further features await Version 1 acceptance.
 
 | Priority | Direction | Problems to solve |
 |---:|---|---|

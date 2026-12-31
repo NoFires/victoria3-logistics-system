@@ -29,6 +29,8 @@ struct FreightGood {
   double freightPerOrder = 1;
   bool freightIntermediary = false; // excluded from recursive logistics demand
   bool tradeable = true; // independent of localOnly (e.g. non-local monetary goods)
+  int64_t basePriceFixed = 0; // copied definition, 1e5 currency units, zero if unavailable
+  bool fixedPrice = false;
   bool operator==(const FreightGood&) const = default;
 };
 struct StateOrders {
@@ -91,7 +93,8 @@ struct FreightResult {
 FreightResult AllocateFreight(const EconomySnapshot& snapshot, const SplineGraph& graph,
                              const FreightPolicy& policy,
                              const std::function<bool()>& cancelled = {},
-                             const std::map<uint32_t,std::vector<uint32_t>>& stateAccess = {});
+                             const std::map<uint32_t,std::vector<uint32_t>>& stateAccess = {},
+                             std::vector<uint32_t>* physicalComponents = nullptr);
 
 enum class FreightViewKind { Market, State };
 enum class FreightTransport { All, Land, Sea };

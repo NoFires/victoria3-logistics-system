@@ -152,6 +152,72 @@ bool RerouteTransit(const NativeDomesticModel& dom,const std::vector<DomesticTri
   for(const auto& s:states)detail::FinalizeLogisticsState(params,s,report.states.at(s.state));
   return true;
 }
+// Shadow prices only. A single origin quote covers all of its confirmed buyers.
+// Never feed a vanilla blended local goods price or an estimated payment back into orders.
+void EstimateDomesticQuotes(const EconomySnapshot& snapshot,NativeTradeFacts& facts){
+  const auto& trade=*snapshot.nativeTrade;
+  const auto& dom=*facts.domestic;
+  const auto& lots=dom.allocation.shipments;
+  std::map<uint32_t,const FreightGood*> goods;
+  bool localService=false;
+  for(const auto& g:snapshot.goods){
+    goods.emplace(g.id,&g);
+    if(g.key=="transportation" && g.localOnly)localService=true;
+  }
+  if(!localService || lots.empty())return;
+  using Key=std::pair<uint32_t,uint32_t>;
+  struct Origin {int64_t sales=0,price=0;bool known=true;};
+  std::map<Key,Origin> origins;
+  std::vector<int64_t> carried(lots.size());
+  for(size_t i=0;i<lots.size();++i){
+    const auto& s=lots[i];const auto& row=facts.domesticCarriage[i];
+    if(dom.buyerShareFixed[i]<0)continue;
+    auto& origin=origins[{s.source,s.good}];
+    if(!row.flow){origin.known=false;continue;}
+    const auto& flow=facts.capacity->flows[*row.flow];
+    if(!flow.allocated)continue;
+    auto quantity=CarriedQuantityMilli(s.quantity,flow.requested,flow.allocated);
+    if(!quantity || !Add(origin.sales,*quantity)){origin.known=false;continue;}
+    carried[i]=*quantity;
+  }
+  for(const auto& o:trade.domestic->orders){
+    const auto it=origins.find({o.state,o.good});
+    if(it==origins.end())continue;
+    auto& origin=it->second;
+    const auto& g=*goods.at(o.good);
+    if(!origin.known || !origin.sales || g.fixedPrice || g.localOnly || !g.tradeable ||
+       origin.sales>o.production-o.consumption)continue;
+    origin.price=DomesticPriceFixed(g.basePriceFixed,o.consumption+origin.sales,o.production).value_or(0);
+  }
+  std::map<uint32_t,int64_t> rates;
+  for(const auto& s:trade.stateCapacities)rates.emplace(s.state,s.localTransPriceFixed);
+  for(size_t i=0;i<lots.size();++i){
+    if(!carried[i])continue;
+    const auto& s=lots[i];auto& row=facts.domesticCarriage[i];
+    const auto price=origins.at({s.source,s.good}).price;
+    if(!price)continue;
+    // Trial rate: transportPerFreight services per 100 weighted map units.
+    // Price each leg at its two endpoints and round once for the whole shipment.
+    double fee=0;
+    auto charge=[&](const auto& path,double freight){
+      if(!freight)return true;
+      if(path.empty())return false;
+      for(const auto& edge:path){
+        const auto [a,b]=dom.edgeStates[edge.id];
+        const auto cost=dom.graphEdges[edge.id].cost;
+        if(!cost)continue;
+        const auto x=rates.find(a),y=rates.find(b);
+        if(x==rates.end() || y==rates.end() || x->second<=0 || y->second<=0)return false;
+        fee+=freight*cost*(double(x->second)+double(y->second))*trade.capacityParams.transportPerFreight/200;
+      }
+      return true;
+    };
+    if(!charge(s.route,row.primaryFreight) || !charge(row.detour,row.detourFreight) ||
+       !std::isfinite(fee) || fee<0 || fee>=double(INT64_MAX))continue;
+    // Unknown budgets cannot justify shifting the quoted split or settling cash.
+    row.estimate=QuoteFreight({carried[i],price,std::llround(fee),INT64_MAX,0,dom.buyerShareFixed[i],false});
+  }
+}
 } // namespace
 
 std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& snapshot,
@@ -408,6 +474,7 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
     // Keep the existing capacity estimate, but a missing or unreliable gate cannot attest carriage.
     for(auto i:unverifiedTrips)result.domesticCarriage[i]={};
     result.capacity=std::make_shared<const LogisticsCapacityReport>(std::move(*capReport));
+    if(result.domestic)EstimateDomesticQuotes(snapshot,result);
   }
   if(error)error->clear();return result;
 }
@@ -508,7 +575,8 @@ std::optional<NativeTradeView> BuildNativeTradeView(const EconomySnapshot& snaps
       goodDemand.fulfilled+=balance.freightDemand.fulfilled;
       goodDemand.unmet+=balance.freightDemand.unmet;
     }
-    for(const auto& shipment:facts.domestic->allocation.shipments){
+    for(size_t i=0;i<facts.domestic->allocation.shipments.size();++i){
+      const auto& shipment=facts.domestic->allocation.shipments[i];
       if(cancelled && cancelled())return fail("cancelled");
       if(shipment.market!=filter.market)continue;
       auto good=goods.find(shipment.good);
@@ -518,6 +586,15 @@ std::optional<NativeTradeView> BuildNativeTradeView(const EconomySnapshot& snaps
       if(!Add(result.marketQuantity,quantity) || !Add(result.domesticMarketQuantity,quantity))
         return fail("domestic market quantity overflow");
       const bool scoped=filter.kind!=FreightViewKind::State || shipment.source==filter.state || shipment.destination==filter.state;
+      if(scoped && i<facts.domesticCarriage.size()){
+        auto& total=result.domesticQuotes[shipment.good];
+        const auto& q=facts.domesticCarriage[i].estimate;
+        auto next=total;
+        if(q && Add(next.quantityMilli,q->quantityMilli) && Add(next.goodsFixed,q->goodsFixed) &&
+           Add(next.buyerPaidFixed,q->buyerPaidFixed) && Add(next.sellerReceivedFixed,q->sellerReceivedFixed)){
+          ++next.quoted;total=next;
+        }else ++total.skipped;
+      }
       const int direction=filter.kind==FreightViewKind::State?(shipment.destination==filter.state?1:-1):0;
       const bool selected=scoped && good->second.selected;
       const bool hovered=selected && (filter.hoverGood<0 || uint64_t(filter.hoverGood)==shipment.good) &&

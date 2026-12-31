@@ -4,6 +4,11 @@
 
 Records player-facing and developer-facing changes by milestone. `R` numbers denote project rounds. See [Engine notes](ENGINE_RE_NOTES.md) for supported game versions and [Measured results](RESULTS.md) for current limitations. Licensed under [MIT + No Capture License (MITNC-1.1)](../../LICENSE).
 
+## Unreleased · R311 · 2026-12-31
+
+- Market and state freight tooltips now show estimated delivered prices, net seller prices, unit freight and the number of quoted lots. These estimates use the quantities carried on each route and split freight by supply and demand in the connected area.
+- Fixed-price and local goods, groups with native trade and ambiguous regions are excluded. In-game payments, transaction prices and AI valuation are unchanged.
+
 ## Unreleased · R310 · 2026-12-31
 
 - Fixed how goods share detours. Spare capacity is split by outstanding demand. The final allocation determines which bottlenecks explain undelivered orders.

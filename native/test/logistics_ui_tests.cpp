@@ -105,6 +105,33 @@ int main() {
         variable(stateRows,"ironroad_state_work_10_tools")=="20",
         "native state rows publish final input/output work under state and good identity");
   {
+    auto input=snapshot;
+    auto trade=std::make_shared<NativeWorldTradeSnapshot>();trade->states={{10,1,7}};input.nativeTrade=trade;
+    NativeTradeView view;view.world=input.world;view.revision=input.revision;
+    view.domesticDemand=view.domesticGoodDemand[1]={9,5,4};
+    view.domesticQuotes[1]={100000,275000000,301400000,257400000,2,1};
+    const auto market=BuildLogisticsDocument(input,view,filter);
+    const auto rows=FormatFreightGoods(&market);
+    Check(variable(rows,"ironroad_good_quote_grain")=="£30.14 / £25.74 / £4.40 · 2/3" &&
+          variable(rows,"ironroad_good_quote_tools")=="--" &&
+          variable(rows,"ironroad_good_demand_grain")=="9.00 / 5.00 / 4.00" && !market.goods.front().price,
+          "quoted units weight landed, net and freight prices without replacing demand or market price");
+    view.domesticQuotes[1]={2500,7500000,7500000,7500000,1,0};
+    view.domesticQuotes[2].skipped=2;
+    const auto local=BuildLogisticsDocument(input,view,stateFilter);
+    const auto localRows=FormatStateFreightGoods(&local,10);
+    Check(variable(localRows,"ironroad_state_quote_10_grain")=="£30.00 / £30.00 / £0.00 · 1/1" &&
+          variable(localRows,"ironroad_state_quote_10_tools")=="-- · 0/2" &&
+          FormatStateFreightGoods(&local,20).empty(),"state quotes distinguish free freight from skipped lots");
+    view.domesticQuotes[1].quantityMilli=0;
+    view.domesticQuotes[2]={1000,3000000,3000001,3000000,1,0};
+    const auto invalid=BuildLogisticsDocument(input,view,filter);
+    const auto refreshed=FormatFreightGoods(&invalid);
+    Check(variable(refreshed,"ironroad_good_quote_grain")=="--" &&
+          variable(refreshed,"ironroad_good_quote_tools")=="£30.00 / £30.00 / <£0.01 · 1/1",
+          "missing quantities clear stale estimates and small fees stay distinct from zero");
+  }
+  {
     LogisticsCapacityParams params;params.beta=1;
     // Proportional allocation of a pure shortage can leave the state one ULP short.
     const double shortage=16435.0*(15949.0/16435.0);

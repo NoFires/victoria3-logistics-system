@@ -92,6 +92,34 @@ int main(){
     // R308: the prices per unit of freight are fixture inputs,
     // never monetary interpretations of the router's relative edge costs.
     dom->orders[1].consumption=150000;
+    input.goods[0].key="transportation";input.goods[0].localOnly=true;
+    input.goods[1].basePriceFixed=2000000;
+    for(auto& state:trade->stateCapacities)state.localTransPriceFixed=100000;
+    auto estimate=[&](FreightFilter scope){
+      auto data=BuildNativeTradeFacts(input);
+      Check(bool(data),"domestic estimates must not prevent physical allocation");
+      auto v=BuildNativeTradeView(input,*data,scope);
+      Check(bool(v),"domestic estimate view");
+      return v->domesticQuotes[1];
+    };
+    const auto full=estimate(filter);
+    Check(full.quoted==1 && !full.skipped && full.quantityMilli==100000 &&
+          full.goodsFixed==200000000 && full.buyerPaidFixed>full.goodsFixed &&
+          full.sellerReceivedFixed<full.goodsFixed,"independent prices and transport on the actual two branches");
+    const auto feeTotal=full.buyerPaidFixed-full.sellerReceivedFixed;
+    Check(full.buyerPaidFixed-full.goodsFixed==(feeTotal*6+5)/10,"effective demand sets buyer share");
+    auto hidden=filter;hidden.restrictGoods=true;hidden.allowedGoods={2};
+    Check(estimate(hidden).buyerPaidFixed==full.buyerPaidFixed,"UI filtering never changes quotes");
+    auto stateFilter=filter;stateFilter.kind=FreightViewKind::State;stateFilter.state=200;
+    Check(estimate(stateFilter).buyerPaidFixed==full.buyerPaidFixed,"destination sees the same lot");
+    stateFilter.state=300;
+    Check(!estimate(stateFilter).quoted,"transit state cannot sell the lot again");
+    input.goods[1].fixedPrice=true;
+    Check(estimate(filter).skipped==1,"fixed-price goods stay native");
+    input.goods[1].fixedPrice=false;
+    trade->stateCapacities[2].localTransPriceFixed=0;
+    Check(estimate(filter).skipped==1,"a missing transit rate is not free carriage");
+    trade->stateCapacities[2].localTransPriceFixed=100000;
     dom->orders.push_back({100,UINT32_MAX,7,2,100000,0});
     dom->orders.push_back({400,UINT32_MAX,7,1,100000,0}); // disconnected
     const auto quote=[&]{
@@ -114,23 +142,41 @@ int main(){
       return QuoteCarriedFreight({shipment.quantity,2750000,fee,320000000,0,*share},flow.requested,flow.allocated);
     };
     const auto oldBase=source.basePriceImpactFixed;
+    const auto oldAccess=source.vanillaMarketAccessFixed;
     for(int mapi=0;mapi<=100000;mapi+=5000){
       source.basePriceImpactFixed=mapi;
+      source.vanillaMarketAccessFixed=100000-mapi;
       const auto bill=quote();
       Check(bill && bill->buyerPaidFixed==301400000 && bill->sellerReceivedFixed==257400000,
             "MAPI does not enter the domestic quote or charge a second time");
+      const auto projected=estimate(filter);
+      Check(projected.buyerPaidFixed==full.buyerPaidFixed && projected.sellerReceivedFixed==full.sellerReceivedFixed,
+            "production quote ignores MAPI, the other good and the disconnected market participant");
     }
     source.basePriceImpactFixed=oldBase;
+    source.vanillaMarketAccessFixed=oldAccess;
+    source.priceImpactUnreliable=true;
+    Check(estimate(filter).buyerPaidFixed==full.buyerPaidFixed,"missing vanilla price weights do not prevent independent quotes");
+    source.priceImpactUnreliable=false;
+    input.goods[0].localOnly=false;
+    Check(!estimate(filter).quoted,"a blended transport price cannot become the independent service rate");
+    input.goods[0].localOnly=true;
     // 200 units of freight are needed for 100 heavy goods. Only 100 can arrive.
     trade->stateCapacities[1].grossInfrastructureFixed=500000;
     input.goods[1].freightPerOrder=2;
     const auto heavy=quote();
+    const auto partial=estimate(filter);
+    Check(partial.quantityMilli==50000 && partial.goodsFixed==25000000 &&
+          partial.buyerPaidFixed-partial.sellerReceivedFixed==feeTotal,"half a load bills half the quantity at the surplus origin price");
     Check(heavy && heavy->goodsFixed==137500000 && heavy->buyerPaidFixed==163900000 &&
           heavy->sellerReceivedFixed==119900000,"only 50 delivered goods are billed, with 20 rail and 80 road freight");
     input.goods[1].freightPerOrder=1;
     trade->stateCapacities[1].grossInfrastructureFixed=1000000;
     trade->stateCapacities[2].grossInfrastructureFixed=300000;
     const auto expanded=quote();
+    const auto moreRail=estimate(filter);
+    Check(moreRail.goodsFixed==full.goodsFixed && moreRail.buyerPaidFixed<full.buyerPaidFixed &&
+          moreRail.sellerReceivedFixed>full.sellerReceivedFixed,"lower detour costs benefit both trading parties");
     Check(expanded && expanded->buyerPaidFixed==294200000 && expanded->sellerReceivedFixed==262200000,
           "an actual capacity change affects both sides of the quote");
     trade->stateCapacities[2].grossInfrastructureFixed=100000;

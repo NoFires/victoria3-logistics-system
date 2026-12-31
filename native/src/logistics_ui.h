@@ -30,6 +30,7 @@ struct LogisticsGood {
   std::vector<LogisticsOrders> sellers,buyers;
   std::optional<FreightDemand> intermediaryDemand;
   std::optional<int64_t> tradeQuantity; // original1e5 units, distinct from model work
+  std::string domesticQuote="--";
 };
 struct LogisticsMarket { uint32_t id=0; std::string name; };
 struct LogisticsState { uint32_t id=0,market=0; std::string name; };

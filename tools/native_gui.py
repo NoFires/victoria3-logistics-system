@@ -248,8 +248,13 @@ def localization_files():
                   '\\n该商品贡献的国内模型需求，默认系数为1。这是需求账，不是商品贸易量、运输船占用或距离工作量。')
         translations += (['Local price', 'Market price', 'Difference'] if language == 'english'
                          else ['本地价', '市场价', '价差'])
-        translations += ["$IRONROAD_WORK_TOOLTIP$\\n\\n" + demand[0] + "[GetVariableSystem.Get(Concatenate('ironroad_good_demand_', Goods.GetKey))]" + demand[1],
-                         "$IRONROAD_STATE_GOOD_TOOLTIP$\\n\\n" + demand[0] + "[GetVariableSystem.Get(Concatenate('ironroad_state_demand_', Concatenate(State.GetIDString, Concatenate('_', Goods.GetKey))))]" + demand[1]]
+        quote = ('\\nDomestic estimate (no payment)   Delivered / seller net / unit freight · quoted lots / total\\n'
+                 if language == 'english' else '\\n国内估算（未扣款）  买方到手价 / 卖方净价 / 单位运费 · 已报价笔数 / 总笔数\\n')
+        for tooltip, scope, good in [('WORK', 'good', 'Goods.GetKey'),
+                                     ('STATE_GOOD', 'state', "Concatenate(State.GetIDString, Concatenate('_', Goods.GetKey))")]:
+            translations.append(f"$IRONROAD_{tooltip}_TOOLTIP$\\n\\n" + demand[0] +
+                                f"[GetVariableSystem.Get(Concatenate('ironroad_{scope}_demand_', {good}))]" + demand[1] +
+                                quote + f"[GetVariableSystem.Get(Concatenate('ironroad_{scope}_quote_', {good}))]")
         keys += ['ORDERS_LEDGER', 'FREIGHT_LEDGER', 'MODEL_ALLOCATION', 'MAP_RETIRED']
         translations += (['Goods quantity: total / original trade / domestic model allocation',
                           'Domestic Freight demand: target / fulfilled / unmet', 'Original trade + domestic model allocation',

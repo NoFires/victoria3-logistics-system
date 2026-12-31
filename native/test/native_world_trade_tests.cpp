@@ -121,6 +121,9 @@ int main(){
     changed=withCapacity;
     changed.previousLa[3]=0.4;
     Check(!v3::NativeTradeEquivalent(withCapacity,changed),"smoothing history invalidates the view");
+    changed=withCapacity;
+    changed.previousShares[{7,{10,20}}][1]=60000;
+    Check(!v3::NativeTradeEquivalent(withCapacity,changed),"buyer share history invalidates the view");
   }
   Check(result->straits[0].id==Fixture::straitId && result->straits[0].definition==0,
       "runtime strait generation handle is separate from its native definition ID");

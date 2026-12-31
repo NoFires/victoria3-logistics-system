@@ -2807,7 +2807,7 @@ void Overlay::RefreshEconomyWritePlan(const std::shared_ptr<const EconomySnapsho
   // Only owned data is used here. Finish at the command boundary so WM_TIMER,
   // frame rate and worker completion order never decide which plan takes effect.
   std::string why;
-  const auto facts = BuildNativeTradeFacts(*snapshot, stale, &why);
+  auto facts = BuildNativeTradeFacts(*snapshot, stale, &why);
   if (!facts || !facts->capacity || stale()) {
     if (!why.empty()) V3_WARN("economy plan unavailable: %s", why.c_str());
     return;
@@ -2823,7 +2823,7 @@ void Overlay::RefreshEconomyWritePlan(const std::shared_ptr<const EconomySnapsho
   std::map<uint32_t,double> la;
   for (const auto& [id, st] : facts->capacity->states) la.emplace(id, st.dampedLa);
   if (stale() || !m_economyWrites.SetPlan(plan, generation)) return;
-  m_economyClock.Commit(std::move(la));
+  m_economyClock.Commit(std::move(la),facts->domestic ? std::move(facts->domestic->buyerShares) : NativeBuyerShares{});
   uint32_t plannedStates = 0, limited = 0, unknownPrice = 0;
   // Compare ordered, applied plan fields across speeds, never pointer values or padding.
   uint64_t digest = 14695981039346656037ull;
@@ -2848,6 +2848,32 @@ void Overlay::RefreshEconomyWritePlan(const std::shared_ptr<const EconomySnapsho
           int(plan->settleWriteEnabled), plan->states.size(),
           plannedStates, double(totalPlannedFixed) / 100000.0, limited, unknownPrice,
           verified, facts->domesticCarriage.size(), detours, (unsigned long long)digest);
+  // Keep the shadow ledger out of the applied-plan digest and both write hooks.
+  if(facts->domestic){
+    digest=14695981039346656037ull;
+    size_t quoted=0,noShare=0,unknownRoute=0,empty=0;
+    __int128 paid=0,received=0,buyerFees=0,sellerFees=0;
+    for(size_t i=0;i<facts->domesticCarriage.size();++i){
+      const auto& s=facts->domestic->allocation.shipments[i];
+      const auto& row=facts->domesticCarriage[i];
+      const auto& q=row.estimate;
+      mix(s.market);mix(s.good);mix(s.source);mix(s.destination);mix(bool(q));
+      if(!q){
+        if(facts->domestic->buyerShareFixed[i]<0)++noShare;
+        else if(!row.flow)++unknownRoute;
+        else if(!row.primaryFreight && !row.detourFreight)++empty;
+        continue;
+      }
+      ++quoted;
+      mix(q->quantityMilli);mix(q->goodsFixed);mix(q->buyerFeeFixed);mix(q->sellerFeeFixed);
+      paid+=q->buyerPaidFixed;received+=q->sellerReceivedFixed;
+      buyerFees+=q->buyerFeeFixed;sellerFees+=q->sellerFeeFixed;
+    }
+    V3_INFO("domestic estimate: quoted=%zu/%zu paid=%.5f received=%.5f buyer_fee=%.5f seller_fee=%.5f balanced=%d digest=%016llx no_share=%zu unknown_route=%zu empty=%zu unpriced=%zu",
+        quoted,facts->domesticCarriage.size(),double(paid)/100000,double(received)/100000,
+        double(buyerFees)/100000,double(sellerFees)/100000,int(paid-received==buyerFees+sellerFees),(unsigned long long)digest,
+        noShare,unknownRoute,empty,facts->domesticCarriage.size()-quoted-noShare-unknownRoute-empty);
+  }
 }
 
 void __fastcall Overlay::DestroyNativeWorldThunk(void* nativeWorld) {
@@ -2936,7 +2962,10 @@ void Overlay::CopyAtNativeScopeEnd(uint64_t caller) {
   // Attach owned inputs before freezing the trade snapshot. Never clone its route tables on the UI thread.
   NativeCaptureRequest inputs=*request;
   inputs.capacityParams=config.CapacityParams();
-  if(active)inputs.previousLa=m_economyClock.Previous();
+  if(active){
+    inputs.previousLa=m_economyClock.Previous();
+    inputs.previousShares=m_economyClock.PreviousShares();
+  }
   auto copy=CopyNativeSnapshot(memory,base,tls,caller,std::move(inputs),revision,[&]{
     return m_snapshotMailbox.Current(request) && request->world==m_economyWorld.load();
   },&why,[](uint64_t worldMarket,uint32_t source,uint32_t destination,uint64_t country){

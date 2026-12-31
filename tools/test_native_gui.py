@@ -76,6 +76,13 @@ for content in localization_files().values():
     assert re.search(r'IRONROAD_STATE_DEMAND_TOOLTIP:0 "[^\n]*ironroad_state_demand_[^\n]*State.GetIDString', text)
     assert text.count('IRONROAD_GOOD_DEMAND_TOOLTIP:0') == 1
     assert text.count('IRONROAD_STATE_DEMAND_TOOLTIP:0') == 1
+    for scope in ('GOOD', 'STATE'):
+        tip = next(line for line in text.splitlines() if line.startswith(f' IRONROAD_{scope}_DEMAND_TOOLTIP:'))
+        good = "Goods.GetKey" if scope == 'GOOD' else "Concatenate(State.GetIDString, Concatenate('_', Goods.GetKey))"
+        assert f"[GetVariableSystem.Get(Concatenate('ironroad_{scope.lower()}_quote_', {good}))]" in tip
+        labels = (('Domestic estimate', 'no payment', 'Delivered', 'seller net', 'unit freight', 'quoted lots')
+                  if text.startswith('l_english:') else ('国内估算', '未扣款', '到手价', '卖方净价', '单位运费', '报价笔数'))
+        assert all(label in tip for label in labels)
 assert "Market.Sort('ironroad_work')" in fragment and "Market.Sort('ironroad_share')" in fragment
 assert fragment.count('__IRONROAD_NATIVE_MARKET_PRICE__') == 1
 # Live 1.13.11 rejects `margin_right` on icon widgets:

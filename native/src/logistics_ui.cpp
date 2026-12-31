@@ -105,6 +105,22 @@ std::string FormatLaidTrack(const LogisticsDocument* document) {
   char buffer[64];std::snprintf(buffer,sizeof(buffer),"%.2f %s",*value,document->railKilometres?"km":"MU");
   return buffer;
 }
+static std::string FormatDomesticQuote(const DomesticQuoteTotals& q) {
+  const auto coverage=" · "+std::to_string(q.quoted)+"/"+std::to_string(uint64_t(q.quoted)+q.skipped);
+  if(!q.quoted)return q.skipped?"--"+coverage:"--";
+  if(q.quantityMilli<=0 || q.goodsFixed<=0 || q.sellerReceivedFixed<0 ||
+     q.sellerReceivedFixed>q.goodsFixed || q.buyerPaidFixed<q.goodsFixed)return "--";
+  // Amounts in 1e-5 pounds divided by milli-units give pence per quoted unit.
+  const auto price=[&](int64_t amount){
+    const auto pence=int64_t((__int128(amount)+q.quantityMilli/2)/q.quantityMilli);
+    if(amount && !pence)return std::string("<£0.01");
+    char text[32];
+    std::snprintf(text,sizeof(text),"£%lld.%02d",(long long)(pence/100),int(pence%100));
+    return std::string(text);
+  };
+  return price(q.buyerPaidFixed)+" / "+price(q.sellerReceivedFixed)+" / "+
+      price(q.buyerPaidFixed-q.sellerReceivedFixed)+coverage;
+}
 static std::vector<std::pair<std::string,std::string>> FreightGoodsVariables(const LogisticsDocument* document,bool compact) {
   if (!document || !document->world || document->synthetic || document->goods.size()>128 ||
       !std::isfinite(document->allFreight) || document->allFreight<0) return {};
@@ -116,6 +132,7 @@ static std::vector<std::pair<std::string,std::string>> FreightGoodsVariables(con
         FormatDemand(document->freightDemandRevision==kFreightDemandRevision && document->intermediaryDemand
                      ?good.intermediaryDemand:std::nullopt));
     if(document->nativeTrade){
+      values.emplace("ironroad_good_quote_"+good.key,good.domesticQuote);
       const int64_t total=document->nativeTrade->marketQuantity;
       const bool valid=total>=0 && good.tradeQuantity && *good.tradeQuantity>=0 && *good.tradeQuantity<=total;
       const auto quantity=valid?FormatNativeTradeQuantity(*good.tradeQuantity,compact):"--";
@@ -167,6 +184,8 @@ LogisticsDocument BuildLogisticsDocument(const EconomySnapshot& snapshot,const N
     LogisticsGood row;row.id=good.id;row.key=good.key;row.name=good.name.empty()?good.key:good.name;row.category=good.category;
     const auto quantity=quantities.find(good.id);
     if(quantity!=quantities.end())row.tradeQuantity=quantity->second;
+    if(const auto quote=view.domesticQuotes.find(good.id);quote!=view.domesticQuotes.end())
+      row.domesticQuote=FormatDomesticQuote(quote->second);
     if(row.tradeQuantity && view.marketQuantity>0)row.share=double(*row.tradeQuantity)/double(view.marketQuantity);
     if(document.intermediaryDemand){
       row.intermediaryDemand=FreightDemand{};
@@ -322,7 +341,7 @@ std::vector<std::pair<std::string,std::string>> FormatStateFreightGoods(const Lo
       std::none_of(document->states.begin(),document->states.end(),[&](const auto& s){return s.id==state && s.market==document->market;})) return {};
   std::vector<std::pair<std::string,std::string>> values;
   for (auto& [key,value]:FreightGoodsVariables(document,true))
-    for (const std::string field:{"work_","demand_"}) {
+    for (const std::string field:{"work_","demand_","quote_"}) {
       const std::string prefix="ironroad_good_"+field;
       if (key.starts_with(prefix)) values.emplace_back("ironroad_state_"+field+std::to_string(int32_t(state))+"_"+key.substr(prefix.size()),std::move(value));
     }

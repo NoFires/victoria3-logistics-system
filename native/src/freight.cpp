@@ -55,8 +55,10 @@ uint8_t HeatBand(double throughput, double reference) {
 
 FreightResult AllocateFreight(const EconomySnapshot& snapshot, const SplineGraph& graph,
                              const FreightPolicy& policy, const std::function<bool()>& cancelled,
-                             const std::map<uint32_t,std::vector<uint32_t>>& stateAccess) {
+                             const std::map<uint32_t,std::vector<uint32_t>>& stateAccess,
+                             std::vector<uint32_t>* physicalComponents) {
   FreightResult result;
+  if (physicalComponents) physicalComponents->clear();
   result.world = snapshot.world; result.snapshotRevision = snapshot.revision;
   result.graphRevision = policy.graphRevision;
   try {
@@ -371,6 +373,7 @@ FreightResult AllocateFreight(const EconomySnapshot& snapshot, const SplineGraph
     V3_INFO("freight allocation flow=%.2f decomp=%.2f shipments=%zu threads=%u", flowMs, decompMs,
             result.shipments.size(), threadCount);
     result.freightDemandRevision = kFreightDemandRevision;
+    if (physicalComponents) *physicalComponents=std::move(component);
     result.complete=true;
   } catch (const std::exception& e) {
     result.cancelled=std::string(e.what())=="cancelled";

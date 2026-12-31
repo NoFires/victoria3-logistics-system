@@ -18,6 +18,8 @@ struct GoodsMetadata {
   std::string key;
   uint8_t category = 0; // native enum value; display mapping not established
   bool localOnly = false, tradeable = false;
+  int64_t basePriceFixed = 0;
+  bool fixedPrice = false;
   bool operator==(const GoodsMetadata&) const = default;
 };
 struct GoodsCatalog {
@@ -78,6 +80,12 @@ inline GoodsCatalog DecodeGoodsCatalog(const GoodsMemoryReader& reader, uint64_t
     if (!keys.insert(key).second) return fail("duplicate good key");
     const uint8_t flags=bytes[0x40];
     result.goods.push_back({id,std::move(key),bytes[0x41],bool(flags&1),bool((flags&2)&&!(flags&1))});
+#if defined(FREIGHT_PROFILE_1153)
+    int16_t price=0;
+    field(bytes,0x44,&price);
+    result.goods.back().basePriceFixed=(price>0?price:1)*100000LL;
+    result.goods.back().fixedPrice=bool(flags&4);
+#endif
   }
   // Detect observed changes; equal rereads are NOT proof of atomicity/lifetime.
   if (!read(database,headerAfter.data(),headerAfter.size()) || header!=headerAfter ||

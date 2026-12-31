@@ -12,12 +12,14 @@ struct Fixture {
   Fixture() {
     Put(db,layout.databaseVtable);Put(db+0x80,vector);Put(db+0x8c,uint32_t(4));
     const char* keys[]={"grain","services","gold","long_example_goods_key"};
+    const int16_t prices[]={20,0,INT16_MIN,INT16_MAX};
     for(uint32_t id=0;id<4;++id){
       uint64_t good=base+0x300+0x70*id;Put(vector+8*id,good);Put(good,layout.goodVtable);Put(good+0x10,id);
       const uint64_t size=std::strlen(keys[id]);Put(good+0x28,size);Put(good+0x30,uint64_t(size<16?15:31));
       if(size<16)std::memcpy(memory.data()+good-base+0x18,keys[id],size+1);
       else{Put(good+0x18,base+0x800);std::memcpy(memory.data()+0x800,keys[id],size+1);}
-      Put(good+0x40,uint8_t(id==1?3:id==2?0:2));Put(good+0x41,uint8_t(2));
+      Put(good+0x40,uint8_t(id==1?3:id==2?4:2));Put(good+0x41,uint8_t(2));
+      Put(good+0x44,prices[id]);
     }
   }
   bool Read(uint64_t address,void* out,size_t bytes)const {
@@ -58,6 +60,14 @@ int main(){
   Check(catalog.goods[1].localOnly && !catalog.goods[1].tradeable,"local flag takes priority over trade flag");
   Check(!catalog.goods[2].localOnly && !catalog.goods[2].tradeable,"non-local nontradeable metadata stays distinct");
   Check(catalog.goods[3].key=="long_example_goods_key","heap key copied");
+#if defined(FREIGHT_PROFILE_1153)
+  Check(catalog.goods[0].basePriceFixed==2000000 && !catalog.goods[0].fixedPrice,"ordinary base price in 1e5 units");
+  Check(catalog.goods[1].basePriceFixed==100000 && !catalog.goods[1].fixedPrice,"zero price uses one");
+  Check(catalog.goods[2].basePriceFixed==100000 && catalog.goods[2].fixedPrice,"negative price uses one and fixed price is independent");
+  Check(catalog.goods[3].basePriceFixed==3276700000LL,"maximum signed price scales without overflow");
+#else
+  for(const auto& good:catalog.goods)Check(!good.basePriceFixed && !good.fixedPrice,"legacy catalog leaves prices unknown");
+#endif
   f.memory.fill(0);Check(catalog.goods[3].key=="long_example_goods_key","returned data has no native string dependency");
   auto bad=[](Fixture f,const char* why){auto result=f.Decode();Check(!result.ok && result.goods.empty() && !result.error.empty(),why);};
   f=Fixture();f.Put(Fixture::db+0x8c,uint32_t(129));bad(f,"bounded catalog count");
@@ -91,6 +101,9 @@ int main(){
   EconomySnapshot snapshot;snapshot.world=9;snapshot.revision=7;
   snapshot.orders={{10,1,2,2,0,5000},{11,2,2,1,0,7000},{12,3,2,0,9000,0}};
   std::string error;Check(PopulateSnapshotGoods(snapshot,current,&error),"native IDs resolve the full goods catalog regardless of order");
+  for(const auto& g:current.goods)
+    Check(snapshot.goods[g.id].basePriceFixed==g.basePriceFixed && snapshot.goods[g.id].fixedPrice==g.fixedPrice,
+          "production snapshots retain native price inputs");
   Check(snapshot.goods.size()==4 && snapshot.goods[0].id==0 && snapshot.goods[0].key=="grain" && snapshot.goods[0].category=="industrial","copied key/category replace goodN");
   Check(snapshot.goods[3].id==3 && snapshot.goods[3].key=="long_example_goods_key",
       "a native trade good without production or consumption remains available for filtering");
