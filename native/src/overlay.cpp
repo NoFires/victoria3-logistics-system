@@ -1,8 +1,7 @@
 #include "overlay.h"
 #include "native_trade_view.h"
-#include "shadow_state_store.h"
+#include "shadow_session.h"
 #include "state_market.h"
-#include "arrow_lease.h"
 #include "native_rail.h"
 #include "native_economy.h"
 #include "native_access.h"
@@ -1933,7 +1932,7 @@ bool Overlay::UploadRibbon(size_t index, const RibbonGeometry& geometry) {
     m_nativePoolDevice=activeDevice;
   }
   if (m_nativePoolDevice!=activeDevice) return false;
-  if (index >= 8192) return false;
+  if (!m_retiredSlots.CanUse(index)) return false;
   if (index >= m_slots.size()) m_slots.resize(index + 1);
   if (!m_slots[index]) m_slots[index] = std::make_unique<NativeSlot>();
   auto& slot = *m_slots[index];
@@ -2387,7 +2386,7 @@ void Overlay::ShutdownImGuiState() {
 
 void Overlay::ResetNativePoolForNewDevice() {
   // Never invoke unverified native destructors or reuse dead-device VB/CB handles.
-  m_ribbons.Clear();
+  ReportRibbonBatch("device-reset");
   m_freightKey.store(0);
   m_routeActive = false;
   m_arrow = nullptr;
@@ -2396,7 +2395,7 @@ void Overlay::ResetNativePoolForNewDevice() {
   m_renderStyle.clear();
   m_submitGuard = {};
   Game::Instance().ForgetArrowTypes();
-  m_slots.clear();
+  m_retiredSlots.Retire(m_slots,m_ribbons);
   m_nativePoolDevice = nullptr;
   m_nativePoolGraphics = 0;
   m_nativePoolWorld.store(0);
@@ -2885,7 +2884,8 @@ void Overlay::PublishLogisticsDocument(std::shared_ptr<const LogisticsDocument> 
 }
 
 void Overlay::PublishRealEconomy(std::shared_ptr<const EconomySnapshot> snapshot,
-    std::shared_ptr<const std::atomic<uint64_t>> laneEpoch, uint64_t laneGeneration) {
+    std::shared_ptr<const std::atomic<uint64_t>> laneEpoch, uint64_t laneGeneration,
+    std::shared_ptr<const NativeTradeFacts> facts) {
   if (!snapshot || !m_logisticsSession) return;
   if (m_logisticsSession->SnapshotIsCurrent(m_nativeStateRoster.snapshot) &&
       m_logisticsSession->HasEquivalentSnapshot(*snapshot,laneEpoch,laneGeneration)) {
@@ -2893,24 +2893,9 @@ void Overlay::PublishRealEconomy(std::shared_ptr<const EconomySnapshot> snapshot
     return;
   }
   std::string reason;
-  if (!m_logisticsSession->SetSnapshot(snapshot, &reason, false,std::move(laneEpoch),laneGeneration)) {
+  if (!m_logisticsSession->SetSnapshot(snapshot, &reason, false,std::move(laneEpoch),laneGeneration,std::move(facts))) {
     V3_WARN("real economy snapshot rejected: %s", reason.c_str());
   } else {
-    {
-      std::shared_ptr<const NativeTradeFacts> precomputed;
-      {
-        LockGuard lock(m_precomputedMutex);
-        if (m_precomputedFacts && m_precomputedFacts->world == snapshot->world &&
-            m_precomputedFacts->revision == snapshot->revision &&
-            m_precomputedFacts->source == snapshot->nativeTrade) {
-          precomputed = m_precomputedFacts;
-        }
-        m_precomputedFacts.reset();
-      }
-      if (precomputed) {
-        m_logisticsSession->SetPrecomputedFacts(snapshot->world, snapshot->revision, std::move(precomputed));
-      }
-    }
     m_nativeStateRoster=CopyNativeStateRoster(snapshot);
     // Snapshot availability does not activate a panel. Only the observed open
     // native market/state panel may own the formal view (PollNativeMarketPanel).
@@ -3021,15 +3006,16 @@ static bool ReadEconomyField(uint64_t address, void* out, size_t size) {
 void __fastcall Overlay::StateUpdateAccessAndImpactThunk(void* stateMarketData) {
   using FnUpdateAccess = void(__fastcall*)(void*);
   auto& self = Instance();
-  auto* orig = reinterpret_cast<FnUpdateAccess>(self.m_origStateUpdateAccessAndImpact);
+  auto* orig = reinterpret_cast<FnUpdateAccess>(self.m_origStateUpdateAccessAndImpact.load());
   if (orig) orig(stateMarketData);
+  if (!self.m_economyHooksInstalled.load()) return;
   const auto plan = self.m_economyWrites.CurrentPlan(self.m_economyWorld, self.m_snapshotMailbox);
   if (!plan || !plan->priceWriteEnabled || !Game::Instance().Ready() || !stateMarketData) return;
   const uint64_t module = reinterpret_cast<uint64_t>(Game::Instance().Base());
   const uint64_t smd = reinterpret_cast<uint64_t>(stateMarketData);
   const GoodsMemoryReader directRead = ReadEconomyField;
   uint32_t stateId = UINT32_MAX;
-  if (!ValidateLiveStateMarketWriteTarget(directRead, module, plan->nativeWorld, smd, &stateId)) return;
+  if (!self.m_economyWrites.ValidateWriteTarget(plan, self.m_economyClock, directRead, module, smd, &stateId)) return;
   const auto raw = ReadLivePriceImpact(directRead, smd - 0x18, plan->priceImpactModId);
   if (!raw) return;
   try {
@@ -3046,8 +3032,9 @@ void __fastcall Overlay::StateRebuildOrdersThunk(void* stateMarketData, uint8_t 
   using FnRebuildOrders = void(__fastcall*)(void*, uint8_t);
   using FnGoodsCounterAdd = void(__fastcall*)(void*, const void*, int64_t);
   auto& self = Instance();
-  auto* orig = reinterpret_cast<FnRebuildOrders>(self.m_origStateRebuildOrders);
+  auto* orig = reinterpret_cast<FnRebuildOrders>(self.m_origStateRebuildOrders.load());
   if (orig) orig(stateMarketData, flag);
+  if (!self.m_economyHooksInstalled.load()) return;
   const auto plan = self.m_economyWrites.CurrentPlan(self.m_economyWorld, self.m_snapshotMailbox);
   if (!plan || !plan->settleWriteEnabled || plan->transportationGoodId == UINT32_MAX ||
       !Game::Instance().Ready() || !stateMarketData) return;
@@ -3055,7 +3042,7 @@ void __fastcall Overlay::StateRebuildOrdersThunk(void* stateMarketData, uint8_t 
   const uint64_t smd = reinterpret_cast<uint64_t>(stateMarketData);
   const GoodsMemoryReader directRead = ReadEconomyField;
   uint32_t stateId = UINT32_MAX;
-  if (!ValidateLiveStateMarketWriteTarget(directRead, module, plan->nativeWorld, smd, &stateId)) return;
+  if (!self.m_economyWrites.ValidateWriteTarget(plan, self.m_economyClock, directRead, module, smd, &stateId)) return;
   const auto it = plan->states.find(stateId);
   if (it == plan->states.end() || it->second.settledTransportFixed <= 0) return;
   const auto injectFixed = LiveTransportOrderFixed(directRead, smd - 0x18, plan->goodCount,
@@ -3075,40 +3062,34 @@ void __fastcall Overlay::StateRebuildOrdersThunk(void* stateMarketData, uint8_t 
 }
 
 void Overlay::EnsureEconomyWriteHooks() {
+  static std::mutex installMutex;
+  std::lock_guard<std::mutex> lock(installMutex);
   if (m_economyHooksInstalled || !Game::Instance().Ready() || !Game::Instance().Base()) return;
   uint8_t* base = Game::Instance().Base();
   auto* targetAccess = base + kRvaStateUpdateAccessAndImpact;
   auto* targetOrders = base + kRvaStateRebuildOrders;
-  if (MH_CreateHook(targetAccess, reinterpret_cast<LPVOID>(&Overlay::StateUpdateAccessAndImpactThunk),
-                    &m_origStateUpdateAccessAndImpact) != MH_OK) {
-    m_origStateUpdateAccessAndImpact = nullptr;
-    V3_WARN("failed to create StateUpdateAccessAndImpact hook");
+  // A concurrent callback can still hold its trampoline after disable. Keep it for retries.
+  auto prepare = [](void* target, void* thunk, std::atomic<void*>& original) {
+    if (original.load()) return true;
+    void* trampoline = nullptr;
+    if (MH_CreateHook(target, thunk, &trampoline) != MH_OK) return false;
+    original.store(trampoline);
+    return true;
+  };
+  if (!prepare(targetAccess, reinterpret_cast<void*>(&Overlay::StateUpdateAccessAndImpactThunk),
+               m_origStateUpdateAccessAndImpact) ||
+      !prepare(targetOrders, reinterpret_cast<void*>(&Overlay::StateRebuildOrdersThunk),
+               m_origStateRebuildOrders)) {
+    V3_WARN("failed to prepare controlled economy hooks");
     return;
   }
-  if (MH_EnableHook(targetAccess) != MH_OK) {
-    MH_DisableHook(targetAccess);
-    MH_RemoveHook(targetAccess);
-    m_origStateUpdateAccessAndImpact = nullptr;
-    V3_WARN("failed to enable StateUpdateAccessAndImpact hook");
-    return;
-  }
-  if (MH_CreateHook(targetOrders, reinterpret_cast<LPVOID>(&Overlay::StateRebuildOrdersThunk),
-                    &m_origStateRebuildOrders) != MH_OK) {
-    MH_DisableHook(targetAccess);
-    MH_RemoveHook(targetAccess);
-    m_origStateUpdateAccessAndImpact = nullptr;
-    m_origStateRebuildOrders = nullptr;
-    V3_WARN("failed to create StateRebuildOrders hook");
-    return;
-  }
-  if (MH_EnableHook(targetOrders) != MH_OK) {
-    MH_DisableHook(targetOrders);
-    MH_RemoveHook(targetOrders);
-    MH_DisableHook(targetAccess);
-    MH_RemoveHook(targetAccess);
-    m_origStateRebuildOrders = nullptr;
-    m_origStateUpdateAccessAndImpact = nullptr;
-    V3_WARN("failed to enable StateRebuildOrders hook");
+  auto enable = [](void* target) {
+    const auto status = MH_EnableHook(target);
+    return status == MH_OK || status == MH_ERROR_ENABLED;
+  };
+  if (!enable(targetAccess) || !enable(targetOrders)) {
+    const auto rollback = MH_DisableHook(targetAccess);
+    V3_WARN("failed to enable controlled economy hooks; price rollback status=%d", int(rollback));
     return;
   }
   m_economyHooksInstalled = true;
@@ -3116,83 +3097,59 @@ void Overlay::EnsureEconomyWriteHooks() {
 }
 
 void Overlay::ResetCaptureSidecarState() {
+  ResetShadowWeeks();
   LockGuard lock(m_precomputedMutex);
-  m_precomputedFacts.reset();
   m_lastNativeCaptureError.clear();
-  m_shadowState = {};
-  m_sidecarWorldKey.clear();
+}
+
+void Overlay::ResetShadowWeeks() {
+  std::lock_guard<std::mutex> lock(m_sidecarQueueMutex);
+  if (!m_sidecarWorld) return;
+  ++m_sidecarEpoch;
   m_sidecarWorld = 0;
-  m_sidecarSavedWeek = 0;
-  m_sidecarLastHour = 0;
-  m_sidecarBound = false;
-  m_sidecarSaved = false;
+  m_sidecarQueue.clear();
+  m_sidecarQueueCv.notify_all();
 }
 
-std::string Overlay::EnsureSidecarWorldKey(const NativeCaptureResult& copy, uint64_t firstWeek) {
-  std::vector<std::string> goodKeys;
-  goodKeys.reserve(copy.catalog.goods.size());
-  for (const auto& g : copy.catalog.goods) goodKeys.push_back(g.key);
-  std::sort(goodKeys.begin(), goodKeys.end());
-  std::string modInput;
-  for (const auto& k : goodKeys) {
-    modInput += k;
-    modInput.push_back('\n');
-  }
-  const std::string modDigest = shadow_store_detail::Sha256Hex(modInput);
-
-  // Include sorted (state, market) topology and unique market IDs so distinct
-  // 1.15.3 campaigns/countries do not collapse onto the same sidecar worldKey.
-  std::vector<std::pair<uint32_t, uint32_t>> stateMarkets;
-  stateMarkets.reserve(copy.states.size());
-  std::vector<uint32_t> markets;
-  markets.reserve(copy.states.size());
-  for (const auto& st : copy.states) {
-    stateMarkets.emplace_back(st.id, st.market);
-    markets.push_back(st.market);
-  }
-  std::sort(stateMarkets.begin(), stateMarkets.end());
-  std::sort(markets.begin(), markets.end());
-  markets.erase(std::unique(markets.begin(), markets.end()), markets.end());
-  std::string campaignInput;
-  campaignInput.reserve(stateMarkets.size() * 16 + markets.size() * 8 + 32);
-  campaignInput += "m:";
-  for (uint32_t m : markets) {
-    campaignInput += std::to_string(m);
-    campaignInput.push_back(',');
-  }
-  campaignInput += ";sm:";
-  for (const auto& [sid, mid] : stateMarkets) {
-    campaignInput += std::to_string(sid);
-    campaignInput.push_back('=');
-    campaignInput += std::to_string(mid);
-    campaignInput.push_back(',');
-  }
-  const std::string campaignDigest = shadow_store_detail::Sha256Hex(campaignInput);
-
-  ShadowWorldFingerprint fp;
-  fp.campaignTag = std::string("v3-") + kGameVersion + "-" + campaignDigest.substr(0, 16);
-  fp.startDateHour = uint32_t(std::min<uint64_t>(firstWeek * 168, UINT32_MAX));
-  fp.stateCount = uint32_t(copy.states.size());
-  fp.goodsCount = uint32_t(copy.catalog.goods.size());
-  fp.modSetDigest = modDigest;
-  return ComputeShadowWorldKey(fp);
-}
-
-void Overlay::EnqueueSidecarCheckpoint(std::string worldKey, uint64_t world, uint64_t weekIndex,
-                                       ShadowEconomyState state) {
-  if (!m_shadowStore || worldKey.empty()) return;
-  {
-    std::lock_guard<std::mutex> lock(m_sidecarQueueMutex);
-    if (m_sidecarStopping) return;
-    if (!m_sidecarThreadStarted) {
-      m_sidecarThreadStarted = true;
-      m_sidecarThread = std::thread([this] { SidecarWriterLoop(); });
+void Overlay::EnqueueShadowWeek(const std::shared_ptr<const EconomySnapshot>& snapshot, uint32_t hour,
+                                uint64_t generation, std::map<uint32_t, double> la) noexcept {
+  try {
+    std::unique_lock<std::mutex> lock(m_sidecarQueueMutex);
+    uint64_t current = 0;
+    m_economyWrites.Configuration(current);
+    if (m_sidecarStopping || snapshot->world != m_economyWorld.load() || current != generation) return;
+    if (m_sidecarWorld != snapshot->world || hour < m_sidecarLastHour) {
+      ++m_sidecarEpoch;
+      m_sidecarQueue.clear();
+    } else if (hour / 168 == m_sidecarLastHour / 168) {
+      m_sidecarLastHour = hour;
+      return;
     }
-    constexpr size_t kMaxQueuedCheckpoints = 8;
-    while (m_sidecarQueue.size() >= kMaxQueuedCheckpoints) m_sidecarQueue.pop_front();
-    m_sidecarQueue.push_back(SidecarSaveJob{std::move(worldKey), world, weekIndex, std::move(state)});
+    if (!m_sidecarThread.joinable())
+      m_sidecarThread = std::thread([this] { SidecarWriterLoop(); });
+    // Non-blocking bounded queue: never stall the command thread on shadow I/O.
+    // On overload, reset the read-only shadow epoch instead of silently skipping weeks.
+    constexpr size_t kMaxQueuedShadowWeeks = 8;
+    if (m_sidecarQueue.size() >= kMaxQueuedShadowWeeks) {
+      static uint64_t lastDropWarnAt = 0;
+      const uint64_t nowMs = GetTickCount64();
+      if (!lastDropWarnAt || nowMs - lastDropWarnAt >= 5000) {
+        lastDropWarnAt = nowMs;
+        V3_WARN("shadow queue full (%zu/%zu); resetting read-only shadow epoch (native economy unaffected)",
+                m_sidecarQueue.size(), kMaxQueuedShadowWeeks);
+      }
+      ++m_sidecarEpoch;
+      m_sidecarQueue.clear();
+    }
+    if (!m_sidecarFirstWorld) m_sidecarFirstWorld = snapshot->world;
+    m_sidecarQueue.push_back({snapshot, hour, m_sidecarEpoch.load(),
+                              snapshot->world == m_sidecarFirstWorld, std::move(la)});
+    m_sidecarWorld = snapshot->world;
+    m_sidecarLastHour = hour;
+    m_sidecarQueueCv.notify_one();
+  } catch (...) {
+    V3_WARN("shadow week unavailable, committed native plan retained");
   }
-  m_sidecarQueueCv.notify_one();
 }
 
 void Overlay::StopSidecarWriter() {
@@ -3208,23 +3165,50 @@ void Overlay::StopSidecarWriter() {
 }
 
 void Overlay::SidecarWriterLoop() {
+  // Optional process-local binding for a single, explicitly identified campaign.
+  // A second world in the same process must never inherit the first one's key.
+  char campaign[129]{};
+  const DWORD size = GetEnvironmentVariableA("V3_FREIGHT_SHADOW_CAMPAIGN", campaign, sizeof(campaign));
+  if (size >= sizeof(campaign)) campaign[0] = 0;
+  ShadowSession session;
+  uint64_t epoch = 0;
   for (;;) {
-    SidecarSaveJob job;
+    ShadowWeekJob job;
     {
       std::unique_lock<std::mutex> lock(m_sidecarQueueMutex);
-      m_sidecarQueueCv.wait(lock, [this] { return m_sidecarStopping || !m_sidecarQueue.empty(); });
-      if (m_sidecarStopping && m_sidecarQueue.empty()) return;
+      m_sidecarQueueCv.wait(lock, [&] {
+        return m_sidecarStopping || epoch != m_sidecarEpoch.load() || !m_sidecarQueue.empty();
+      });
+      if (m_sidecarStopping) return;
+      if (epoch != m_sidecarEpoch.load()) {
+        epoch = m_sidecarEpoch.load();
+        lock.unlock();
+        session = {};
+        continue;
+      }
       job = std::move(m_sidecarQueue.front());
       m_sidecarQueue.pop_front();
     }
-    if (!m_shadowStore) continue;
-    std::string scErr;
-    if (m_shadowStore->SaveCheckpoint(job.worldKey, job.state, &scErr)) {
-      V3_INFO("sidecar checkpoint saved (async): world=%llu week=%llu key=%.12s plan=%016llx",
-              (unsigned long long)job.world, (unsigned long long)job.weekIndex,
-              job.worldKey.c_str(), (unsigned long long)job.state.lastPlanDigest);
-    } else if (!scErr.empty()) {
-      V3_WARN("sidecar checkpoint save failed: %s", scErr.c_str());
+    try {
+      const auto& snapshot = *job.snapshot;
+      const auto key = job.firstWorld ? ShadowCampaignKey(snapshot, campaign) : std::string{};
+      std::string error;
+      const auto started = NowQpcUs();
+      if (!session.Advance(snapshot, job.hour, m_shadowStore.get(), key, error)) {
+        if (!error.empty()) V3_WARN("shadow week skipped: %s", error.c_str());
+        continue;
+      }
+      if (job.epoch != m_sidecarEpoch.load() || snapshot.world != m_economyWorld.load()) continue;
+      auto& state = session.state;
+      state.previousLa = std::move(job.la);
+      V3_INFO("shadow week (read-only): world=%llu week=%llu inventory=%zu transit=%zu contracts=%zu plan=%016llx model=%.2f ms",
+              (unsigned long long)snapshot.world, (unsigned long long)state.weekIndex,
+              state.inventory.size(), state.inTransit.size(), state.lockedContracts.size(),
+              (unsigned long long)state.lastPlanDigest, double(NowQpcUs() - started) / 1000.0);
+      if (m_shadowStore && !key.empty() && !m_shadowStore->SaveCheckpoint(key, state, &error))
+        V3_WARN("shadow checkpoint unavailable: %s", error.c_str());
+    } catch (...) {
+      V3_WARN("shadow week failed, native economy unaffected");
     }
   }
 }
@@ -3261,11 +3245,6 @@ void Overlay::RefreshEconomyWritePlan(const std::shared_ptr<const EconomySnapsho
     return;
   }
   auto facts = std::make_shared<NativeTradeFacts>(std::move(*factsOpt));
-  {
-    // Hand owned facts to the UI->worker path so FreightEngine skips recomputing them.
-    LockGuard lock(m_precomputedMutex);
-    m_precomputedFacts = facts;
-  }
   if (outFacts) *outFacts = facts;
   uint32_t transGoodId = UINT32_MAX;
   for (const auto& g : snapshot->goods) {
@@ -3306,38 +3285,9 @@ void Overlay::RefreshEconomyWritePlan(const std::shared_ptr<const EconomySnapsho
           int(plan->settleWriteEnabled), plan->states.size(),
           plannedStates, double(totalPlannedFixed) / 100000.0, limited, unknownPrice,
           verified, facts->domesticCarriage.size(), detours, (unsigned long long)digest);
-  // Enqueue read-only R308 sidecar checkpoint asynchronously (never blocks command
-  // thread on fsync and never feeds back into v1 m_economyClock or write hooks).
-  const uint64_t weekIndex = uint64_t(gameHour / 168);
-  std::string sidecarKey;
-  bool shouldSave = false;
-  {
-    LockGuard lock(m_precomputedMutex);
-    if (m_shadowStore && m_sidecarBound && m_sidecarWorld == snapshot->world &&
-        !m_sidecarWorldKey.empty() && (!m_sidecarSaved || m_sidecarSavedWeek != weekIndex)) {
-      sidecarKey = m_sidecarWorldKey;
-      m_sidecarSaved = true;
-      m_sidecarSavedWeek = weekIndex;
-      shouldSave = true;
-    }
-  }
-  if (shouldSave) {
-    const uint64_t scStartUs = NowQpcUs();
-    ShadowEconomyState chk;
-    chk.schemaVersion = kShadowStateSchemaVersion;
-    chk.weekIndex = weekIndex;
-    chk.initialized = true;
-    chk.lastPlanDigest = digest;
-    chk.previousLa = std::move(la);
-    chk.previousShares = std::move(committedShares);
-    {
-      LockGuard lock(m_precomputedMutex);
-      m_shadowState = chk;
-    }
-    EnqueueSidecarCheckpoint(std::move(sidecarKey), snapshot->world, weekIndex, std::move(chk));
-    const uint64_t scDoneUs = NowQpcUs();
-    if (outSidecarUs && scDoneUs >= scStartUs) *outSidecarUs = scDoneUs - scStartUs;
-  }
+  const uint64_t scStartUs = NowQpcUs();
+  EnqueueShadowWeek(snapshot, gameHour, generation, std::move(la));
+  if (outSidecarUs) *outSidecarUs = NowQpcUs() - scStartUs;
   // Keep the shadow ledger out of the applied-plan digest and both write hooks.
   if(facts->domestic){
     digest=14695981039346656037ull;
@@ -3424,7 +3374,12 @@ void Overlay::CopyAtNativeScopeEnd(uint64_t caller) {
   };
   const uint64_t tls=__readgsqword(0x58);
   const auto access=ObserveNativeAccess(memory,base,tls);
-  if(!access || !IsNativeCapturePoint(caller,*access))return;
+  if(!access || access->phase!=4){
+    m_economyWrites.RevokeSession(m_economyClock);
+    ResetShadowWeeks();
+    return;
+  }
+  if(!IsNativeCapturePoint(caller,*access))return;
   const uint64_t world=m_snapshotMailbox.BindSource(*access,m_economyWorld);
   if(!world)return;
   if(request->world!=world) {
@@ -3439,6 +3394,10 @@ void Overlay::CopyAtNativeScopeEnd(uint64_t caller) {
   const auto config=m_economyWrites.Configuration(generation);
   const bool active=m_economyHooksInstalled.load() && (config.economyBeta>0 || config.economySettle) &&
       ValidateEconomySession(memory,base,access->world);
+  if(!active){
+    m_economyWrites.RevokeSession(m_economyClock);
+    ResetShadowWeeks();
+  }
   const bool due=active ? m_economyClock.Begin(world,request->revision,access->date) :
       NativeCaptureDue(access->paused,m_lastNativeCommandPaused.load(),
                                   request->world,m_lastNativeAttemptWorld.load(),
@@ -3446,13 +3405,6 @@ void Overlay::CopyAtNativeScopeEnd(uint64_t caller) {
                                   start,m_lastNativeAttemptAt.load(),m_lastNativeAttemptPublished.load());
   m_lastNativeCommandPaused.store(access->paused);
   if(!due)return;
-  if(!active){
-    m_economyClock.Disable();
-    LockGuard lock(m_precomputedMutex);
-    m_sidecarBound=false;
-    m_sidecarSaved=false;
-    m_shadowState={};
-  }
   // Count from completion even if decoding throws or publication is rejected.
   m_lastNativeAttemptAt.store(start);
   m_lastNativeAttemptPublished.store(false);
@@ -3490,68 +3442,31 @@ void Overlay::CopyAtNativeScopeEnd(uint64_t caller) {
     return;
   }
   const uint64_t copyDoneUs=NowQpcUs();
-  // Bind and load read-only R308 sidecar state (previous week input only).
-  // Strictly isolated: never injected into v1 m_economyClock or write hooks.
-  if(active && m_shadowStore){
-    std::string restoreKey;
-    bool needLoad=false;
-    bool rewound=false;
-    const uint64_t targetWeek=uint64_t(copy->identity.date/168);
-    {
-      LockGuard lock(m_precomputedMutex);
-      rewound=m_sidecarBound && m_sidecarWorld==request->world && copy->identity.date<m_sidecarLastHour;
-      if(!m_sidecarBound || m_sidecarWorld!=request->world || rewound){
-        m_shadowState={};
-        m_sidecarWorldKey=EnsureSidecarWorldKey(*copy,targetWeek);
-        m_sidecarWorld=request->world;
-        m_sidecarBound=true;
-        m_sidecarSaved=false;
-        restoreKey=m_sidecarWorldKey;
-        needLoad=targetWeek>0;
-      }
-      m_sidecarLastHour=copy->identity.date;
-    }
-    if(needLoad && !restoreKey.empty()){
-      const uint64_t priorWeek=targetWeek-1;
-      bool exactMatch=false;
-      std::string loadErr;
-      if(auto loaded=m_shadowStore->LoadForWeek(restoreKey,priorWeek,&exactMatch,&loadErr)){
-        {
-          LockGuard lock(m_precomputedMutex);
-          m_shadowState=*loaded;
-        }
-        V3_INFO("sidecar shadow loaded (read-only): world=%llu key=%.12s prior_week=%llu loaded_week=%llu exact=%d rewound=%d",
-                (unsigned long long)request->world,restoreKey.c_str(),
-                (unsigned long long)priorWeek,(unsigned long long)loaded->weekIndex,
-                int(exactMatch),int(rewound));
-      }
-    }
-  }
-  if(m_snapshotMailbox.Publish(request,copy)) {
-    m_lastNativeAttemptPublished.store(true);
-    const uint64_t restoreStartUs=NowQpcUs();
+  uint64_t factsUs=0, writePlanUs=0, sidecarUs=0, restoreStartUs=0, restoreDoneUs=0;
+  if(m_snapshotMailbox.Publish(request,copy,[&]{
+    restoreStartUs=NowQpcUs();
     PriceRestoreStats restoreStats{};
     const auto restored = m_economyWrites.RestorePrices(memory, base, m_economyWorld, access->world,
                                                            copy->snapshot->nativeTrade->stateCapacities,
                                                            &restoreStats);
-    const uint64_t restoreDoneUs=NowQpcUs();
+    restoreDoneUs=NowQpcUs();
     if (restored || restoreStats.skippedUnreliable || restoreStats.missingState ||
         restoreStats.casFailed || restoreStats.refusedSession) {
       V3_INFO("controlled price restore: restored=%zu skipped_unreliable=%zu missing=%zu cas_failed=%zu refused_session=%zu",
               restored, restoreStats.skippedUnreliable, restoreStats.missingState,
               restoreStats.casFailed, restoreStats.refusedSession);
     }
-    uint64_t factsUs=0, writePlanUs=0, sidecarUs=0;
-    std::shared_ptr<const NativeTradeFacts> facts;
     if(active && NativeCaptureMatches(*copy,*access,world,m_snapshotMailbox.LatestRevision(),
                                      ReadNativeStateObject(memory,base,copy->anchorId)))
       RefreshEconomyWritePlan(copy->snapshot,config,generation,copy->identity.date,
-                              &factsUs,&writePlanUs,&sidecarUs,&facts);
+                              &factsUs,&writePlanUs,&sidecarUs,&copy->facts);
+  })) {
+    m_lastNativeAttemptPublished.store(true);
     const uint64_t totalDoneUs=NowQpcUs();
     const double totalMs=totalDoneUs>=totalStartUs?double(totalDoneUs-totalStartUs)/1000.0:0.0;
     const double captureMs=copyDoneUs>=totalStartUs?double(copyDoneUs-totalStartUs)/1000.0:0.0;
     const double restoreMs=restoreDoneUs>=restoreStartUs?double(restoreDoneUs-restoreStartUs)/1000.0:0.0;
-    const NativeTradeTiming ft=facts?facts->timing:NativeTradeTiming{};
+    const NativeTradeTiming ft=copy->facts?copy->facts->timing:NativeTradeTiming{};
     V3_INFO("native snapshot copied: thread=%lu world=%llu revision=%llu date=%u states=%zu goods=%zu total=%.2f ms capture=%.2f ms (goods=%.2f states=%.2f world=%.2f splines=%.2f domestic=%.2f sea=%.2f cap=%.2f verify=%.2f) restore=%.2f ms plan=%.2f ms (model=%.2f alloc=%.2f cap=%.2f reroute=%.2f quote=%.2f shadow=%.2f) writeplan=%.2f ms sidecar=%.2f ms",
         GetCurrentThreadId(),(unsigned long long)request->world,(unsigned long long)revision,
         copy->identity.date,copy->states.size(),copy->catalog.goods.size(),totalMs,captureMs,
@@ -3777,7 +3692,7 @@ void Overlay::CollectRealEconomy() {
       }
     }
   }
-  PublishRealEconomy(snapshot,capture->laneAccessEpoch,capture->laneAccessGeneration);
+  PublishRealEconomy(snapshot,capture->laneAccessEpoch,capture->laneAccessGeneration,capture->facts);
 }
 
 void Overlay::CheckWorldLifecycle(bool force) {
@@ -3826,7 +3741,6 @@ void Overlay::ApplyEconomyWorld(uint64_t world,const char* why) {
   }
   {
     LockGuard lock(m_precomputedMutex);
-    m_precomputedFacts.reset();
     m_lastNativeCaptureError.clear();
   }
   m_freightKey.store(0);
@@ -4256,10 +4170,7 @@ void Overlay::DrawDiagnostics() {
         if (m_settings.economyBeta > 0 || m_settings.economySettle) EnsureEconomyWriteHooks();
         else {
           m_economyClock.Disable();
-          LockGuard lock(m_precomputedMutex);
-          m_sidecarBound = false;
-          m_sidecarSaved = false;
-          m_shadowState = {};
+          ResetShadowWeeks();
         }
         RequestNativeSnapshot(true);
         SaveSettings();

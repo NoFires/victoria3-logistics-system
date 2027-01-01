@@ -135,8 +135,10 @@ struct NativeLaneAccessInput {
         batch->scope==NativeLaneAccessScope{world,revision,generation} && epoch && epoch->load()==generation;
   }
 };
+struct NativeTradeFacts;
 struct NativeCaptureResult {
   std::shared_ptr<const EconomySnapshot> snapshot;
+  std::shared_ptr<const NativeTradeFacts> facts;
   std::vector<NativeStateEconomy> states;
   GoodsCatalog catalog;
   // Adapter-only identity witnesses; never dereferenced or passed to workers.
@@ -217,15 +219,26 @@ class NativeSnapshotMailbox {
     std::lock_guard<std::mutex> lock(m_mutex);return request && request==m_request;
   }
   bool Publish(const std::shared_ptr<const NativeCaptureRequest>& request,
-               std::shared_ptr<const NativeCaptureResult> result) {
-    std::lock_guard<std::mutex> lock(m_mutex);
+               std::shared_ptr<const NativeCaptureResult> result,
+               const std::function<void()>& prepare={}) {
+    std::unique_lock<std::mutex> lock(m_mutex);
     if(!request || request!=m_request || !result || !result->snapshot ||
        result->snapshot->world!=request->world || result->snapshot->revision<request->revision ||
        result->snapshot->revision<=m_revision)return false;
     if(!result->LaneAccessCurrent()){
       m_revision=result->snapshot->revision;m_result.reset();m_error="native lane access retired before publication";return false;
     }
-    m_revision=result->snapshot->revision;m_result=std::move(result);m_error.clear();return true;
+    // Invalidate old writes now, but expose the new capture only with its facts.
+    const auto revision=result->snapshot->revision;
+    m_revision=revision;m_result.reset();m_error.clear();
+    if(prepare){
+      lock.unlock();
+      prepare();
+      lock.lock();
+      if(request!=m_request || revision!=m_revision)return false;
+      if(!result->LaneAccessCurrent()){m_error="native lane access retired before publication";return false;}
+    }
+    m_result=std::move(result);return true;
   }
   void Fail(const std::shared_ptr<const NativeCaptureRequest>& request,uint64_t revision,std::string why) {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -261,7 +274,7 @@ class NativeSnapshotMailbox {
 // calls are separately injected adapters, after validating their live inputs.
 // The optional strait adapter is unbound in production until its ABI and
 // access window are validated. No GUI access or allocation solver runs here.
-inline std::shared_ptr<const NativeCaptureResult> CopyNativeSnapshot(
+inline std::shared_ptr<NativeCaptureResult> CopyNativeSnapshot(
     const GoodsMemoryReader& memory,uint64_t module,uint64_t tlsArray,uint64_t caller,
     NativeCaptureRequest request,uint64_t revision,const std::function<bool()>& current,std::string* error=nullptr,
     const NativeTradeSelector& select={},
@@ -282,7 +295,7 @@ inline std::shared_ptr<const NativeCaptureResult> CopyNativeSnapshot(
   auto elapsedUs = [](Clock::time_point from) {
     return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - from).count());
   };
-  auto fail=[&](const std::string& why)->std::shared_ptr<const NativeCaptureResult>{if(error)*error=why;return {};};
+  auto fail=[&](const std::string& why)->std::shared_ptr<NativeCaptureResult>{if(error)*error=why;return {};};
   if(!current || !current() || !request.world || !request.revision || revision<request.revision)
     return fail("missing current snapshot request");
   if(laneAccess && (selectAccess || !laneAccess->IsCurrent(request.world,revision)))

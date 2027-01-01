@@ -9,6 +9,10 @@ using namespace v3;
 int main() {
   constexpr int64_t pound = 100000, unit = kQuantityScale;
   CHECK(DomesticPriceFixed(20*pound,100,100)==20*pound);
+  const __int128 full = __int128(INT64_MAX) * 100;
+  CHECK(DomesticPriceFixed(20*pound,full+75,full+75)==20*pound);
+  CHECK(DomesticPriceFixed(20*pound,full/2,full)==5*pound);
+  CHECK(!DomesticPriceFixed(20*pound,full+100,full));
   CHECK(DomesticPriceFixed(20*pound,150,100)==2750000);
   CHECK(DomesticPriceFixed(20*pound,100,150)==1250000);
   CHECK(DomesticPriceFixed(20*pound,0,100)==5*pound);

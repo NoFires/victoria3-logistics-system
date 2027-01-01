@@ -1,7 +1,9 @@
 #include "arrow_lease.h"
+#include "ribbon_cache.h"
 #include "profile.h"
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 
 void require(bool value,const char* message){if(!value){std::printf("FAIL: %s\n",message);std::exit(1);}}
 constexpr auto graphicsRva=v3::ProfileValue(0x05c3f428,0x05c71210);
@@ -20,6 +22,28 @@ struct Memory {
 };
 int main(){
   using namespace v3;
+  {
+    struct Slot { bool arrow=true; std::shared_ptr<int> path=std::make_shared<int>(1); };
+    RetiredArrowSlots<Slot> retired;
+    RibbonCache cache;
+    const auto ribbon=MakeRibbon("ironroad",{{0,0,0},{0,0,0},{1,0,0},{1,0,0}});
+    cache.Request({ribbon});
+    cache.Pump(1,[](size_t,const auto&){return true;},[]{return 0.0;});
+    require(cache.Active().size()==1,"old device uploaded a visible ribbon");
+    std::vector<std::unique_ptr<Slot>> active(2);
+    active[1]=std::make_unique<Slot>();
+    std::weak_ptr<int> retained=active[1]->path;
+    auto* stable=&active[1]->path;
+    retired.Retire(active,cache);
+    cache.Request({ribbon});
+    require(cache.Active().empty() && cache.Pending()==1,"same ribbon on a new device must upload again");
+    require(active.empty() && !retained.expired() && retained.lock()==*stable,
+        "device reset preserves the registered path address without an active slot");
+    active.push_back(std::make_unique<Slot>());
+    retired.Retire(active,cache);
+    require(!retained.expired() && retired.CanUse(8189) && !retired.CanUse(8190),
+        "retired registrations count against the lifetime pool cap across resets");
+  }
   const uint64_t base=0x10000000,type=0x10000,arrow=0x20000,path=0x30000;
   const auto map=base+ProfileValue(0x0541f648,0x0544e658),allocator=base+ProfileValue(0x0540adc0,0x05439dc0);
   NativeArrowLease lease{"ironroadBuildingInputW0",arrow,type,path,0x40000,0x50000,0x60000};

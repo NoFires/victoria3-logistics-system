@@ -244,6 +244,11 @@ if ($LASTEXITCODE -ne 0) { throw "shadow state store tests build failed" }
 & (Join-Path $testBuild 'shadow_state_store_tests.exe')
 if ($LASTEXITCODE -ne 0) { throw "shadow state store tests failed" }
 & (Join-Path $tools 'g++.exe') @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX "-I$here\src" `
+  -o (Join-Path $testBuild 'shadow_session_tests.exe') (Join-Path $here 'test\shadow_session_tests.cpp')
+if ($LASTEXITCODE -ne 0) { throw "shadow session tests build failed" }
+& (Join-Path $testBuild 'shadow_session_tests.exe')
+if ($LASTEXITCODE -ne 0) { throw "shadow session tests failed" }
+& (Join-Path $tools 'g++.exe') @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX "-I$here\src" `
   -o (Join-Path $testBuild 'native_economy_write_tests.exe') (Join-Path $here 'test\native_economy_write_tests.cpp')
 if ($LASTEXITCODE -ne 0) { throw "native economy write tests build failed" }
 & (Join-Path $testBuild 'native_economy_write_tests.exe')

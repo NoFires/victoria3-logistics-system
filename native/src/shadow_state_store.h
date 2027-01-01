@@ -1,14 +1,15 @@
 #pragma once
 #include "domestic_shadow_economy.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
-#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -99,9 +100,8 @@ inline bool IsSafeWorldKey(std::string_view key) {
 }
 
 inline bool EndsWithV3Save(const std::filesystem::path& p) {
-  std::string ext = p.extension().string();
-  for (char& c : ext) c = char(std::tolower(static_cast<unsigned char>(c)));
-  return ext == ".v3";
+  const auto ext = p.extension();
+  return ext == ".v3" || ext == ".V3";
 }
 
 inline std::string DoubleToHex(double d) {
@@ -132,14 +132,15 @@ inline std::string CheckpointFileName(uint64_t weekIndex) {
   return oss.str();
 }
 
-inline bool ParseCheckpointWeek(const std::string& name, uint64_t& outWeek) {
-  if (name.size() != 29 || name.compare(0, 5, "week_") != 0 ||
-      name.compare(25, 4, ".chk") != 0) {
+inline bool ParseCheckpointWeek(const std::filesystem::path& filename, uint64_t& outWeek) {
+  const auto& name = filename.native();
+  if (name.size() != 29 || !std::equal(name.begin(), name.begin() + 5, "week_") ||
+      !std::equal(name.begin() + 25, name.end(), ".chk")) {
     return false;
   }
   uint64_t w = 0;
   for (size_t i = 5; i < 25; ++i) {
-    const char c = name[i];
+    const auto c = name[i];
     if (c < '0' || c > '9') return false;
     const uint64_t d = uint64_t(c - '0');
     if (w > (UINT64_MAX - d) / 10) return false;
@@ -167,10 +168,9 @@ inline bool AtomicWriteFile(const std::filesystem::path& target,
 #else
   const uint64_t pid = 0;
 #endif
-  const std::filesystem::path tmp =
-      target.parent_path() /
-      (target.filename().string() + ".tmp." + std::to_string(pid) + "." +
-       std::to_string(counter.fetch_add(1, std::memory_order_relaxed) + 1));
+  auto tmp = target;
+  tmp += ".tmp." + std::to_string(pid) + "." +
+         std::to_string(counter.fetch_add(1, std::memory_order_relaxed) + 1);
 
 #ifdef _WIN32
   FILE* fp = _wfopen(tmp.c_str(), L"wb");
@@ -205,8 +205,8 @@ inline bool AtomicWriteFile(const std::filesystem::path& target,
 #else
   std::filesystem::rename(tmp, target, ec);
   if (ec) {
-    std::filesystem::remove(tmp, ec);
     if (error) *error = "rename failed: " + ec.message();
+    std::filesystem::remove(tmp, ec);
     return false;
   }
 #endif
@@ -336,7 +336,8 @@ inline std::string SerializePayload(const std::string& worldKey, const ShadowEco
 }
 
 inline std::optional<ShadowEconomyState> DeserializeEnvelope(
-    std::string_view text, const std::string& expectedWorldKey, std::string* error) {
+    std::string_view text, const std::string& expectedWorldKey, std::string* error,
+    std::string* payloadHash = nullptr) {
   auto fail = [&](const char* msg) -> std::optional<ShadowEconomyState> {
     if (error) *error = msg;
     return std::nullopt;
@@ -502,6 +503,7 @@ inline std::optional<ShadowEconomyState> DeserializeEnvelope(
       return fail("unknown checkpoint record tag");
     }
   }
+  if (payloadHash) payloadHash->assign(expectedHash);
   if (error) error->clear();
   return state;
 }
@@ -548,12 +550,24 @@ class ShadowStateStore {
 
   bool SaveCheckpoint(const std::string& worldKey, const ShadowEconomyState& state,
                       std::string* error = nullptr) const {
-    if (!shadow_store_detail::IsSafeWorldKey(worldKey)) {
-      if (error) *error = "invalid world_key";
-      return false;
-    }
     if (state.schemaVersion != kShadowStateSchemaVersion) {
       if (error) *error = "unsupported schema version";
+      return false;
+    }
+    std::lock_guard<std::mutex> lock(m_writerMutex);
+    std::vector<uint64_t> weeks;
+    if (!CollectWeeks(worldKey, weeks, error)) return false;
+    // A late job cannot confirm a reload branch. Never replace older history
+    // or point latest.ptr at a file about to be removed by retention.
+    if (!weeks.empty() && state.weekIndex < weeks.back()) {
+      if (error) *error = "out-of-order checkpoint; newer weeks exist";
+      return false;
+    }
+    std::error_code ec;
+    const auto pointer = std::filesystem::symlink_status(LatestPointerPath(worldKey), ec);
+    if (pointer.type() != std::filesystem::file_type::not_found &&
+        !std::filesystem::is_regular_file(pointer)) {
+      if (error) *error = "cannot replace checkpoint pointer";
       return false;
     }
     const std::string payload = shadow_store_detail::SerializePayload(worldKey, state);
@@ -566,15 +580,30 @@ class ShadowStateStore {
     envelope += '\n';
 
     const auto chkPath = CheckpointPath(worldKey, state.weekIndex);
+    std::optional<std::string> previous;
+    if (!weeks.empty() && weeks.back() == state.weekIndex) {
+      previous = shadow_store_detail::ReadAllText(chkPath);
+      if (!previous) {
+        if (error) *error = "cannot preserve previous checkpoint";
+        return false;
+      }
+    }
     if (!shadow_store_detail::AtomicWriteFile(chkPath, envelope, error)) return false;
-
-    std::ostringstream ptr;
-    ptr << "V3SHADOWPTR " << kShadowStateSchemaVersion << ' ' << worldKey << ' '
-        << state.weekIndex << ' ' << hash << '\n';
-    if (!shadow_store_detail::AtomicWriteFile(LatestPointerPath(worldKey), ptr.str(), error)) {
+    if (!WritePointer(worldKey, state.weekIndex, hash, error)) {
+      // A sharing violation can occur between the two atomic replacements.
+      const bool restored = previous ? shadow_store_detail::AtomicWriteFile(chkPath, *previous, nullptr)
+                                     : std::filesystem::remove(chkPath, ec);
+      if (!restored && error) *error += "; checkpoint rollback failed";
       return false;
     }
-    PruneExcess(worldKey);
+    if (!previous) weeks.push_back(state.weekIndex);
+    for (size_t i = 0; weeks.size() - i > m_maxCheckpoints; ++i) {
+      std::filesystem::remove(CheckpointPath(worldKey, weeks[i]), ec);
+      if (ec) {
+        if (error) *error = "checkpoint retention failed: " + ec.message();
+        return false;
+      }
+    }
     if (error) error->clear();
     return true;
   }
@@ -600,15 +629,15 @@ class ShadowStateStore {
         }
       }
     }
-    auto weeks = ListCheckpointWeeks(worldKey);
+    std::vector<uint64_t> weeks;
+    if (!CollectWeeks(worldKey, weeks, error)) return std::nullopt;
     std::string lastErr = "no valid checkpoint at or before target week";
     for (auto it = weeks.rbegin(); it != weeks.rend(); ++it) {
-      if (*it > targetWeek) continue;
+      if (*it >= targetWeek) continue;
       if (auto text = shadow_store_detail::ReadAllText(CheckpointPath(worldKey, *it))) {
         std::string parseErr;
         if (auto loaded = shadow_store_detail::DeserializeEnvelope(*text, worldKey, &parseErr)) {
-          if (loaded->weekIndex <= targetWeek) {
-            if (exactMatch) *exactMatch = (loaded->weekIndex == targetWeek);
+          if (loaded->weekIndex == *it) {
             if (error) error->clear();
             return loaded;
           }
@@ -623,75 +652,94 @@ class ShadowStateStore {
 
   // Removes checkpoints strictly newer than targetWeek after confirming a reload branch,
   // and updates latest.ptr to point at the newest remaining valid checkpoint (or removes it).
-  size_t PruneAfterWeek(const std::string& worldKey, uint64_t targetWeek) const {
-    if (!shadow_store_detail::IsSafeWorldKey(worldKey)) return 0;
+  size_t PruneAfterWeek(const std::string& worldKey, uint64_t targetWeek,
+                        std::string* error = nullptr) const {
+    std::lock_guard<std::mutex> lock(m_writerMutex);
+    std::vector<uint64_t> weeks;
+    if (!CollectWeeks(worldKey, weeks, error)) return 0;
+    // Publish a valid retained head before any destructive work. A pointer
+    // write failure must leave the entire original branch intact.
+    if (!PointToRetainedWeek(worldKey, weeks, targetWeek, error)) return 0;
     size_t removed = 0;
     std::error_code ec;
-    for (uint64_t w : ListCheckpointWeeks(worldKey)) {
-      if (w > targetWeek && std::filesystem::remove(CheckpointPath(worldKey, w), ec)) {
-        ++removed;
+    while (!weeks.empty() && weeks.back() > targetWeek) {
+      if (std::filesystem::remove(CheckpointPath(worldKey, weeks.back()), ec)) ++removed;
+      if (ec) {
+        PointToRetainedWeek(worldKey, weeks, weeks.back(), nullptr);
+        if (error) *error = "checkpoint prune failed: " + ec.message();
+        return removed;
       }
+      weeks.pop_back();
     }
-    const auto remaining = ListCheckpointWeeks(worldKey);
-    std::string ptrHash;
-    uint64_t ptrWeek = 0;
-    bool haveValid = false;
-    for (auto it = remaining.rbegin(); it != remaining.rend(); ++it) {
-      if (auto text = shadow_store_detail::ReadAllText(CheckpointPath(worldKey, *it))) {
-        std::string parseErr;
-        if (auto loaded = shadow_store_detail::DeserializeEnvelope(*text, worldKey, &parseErr)) {
-          constexpr std::string_view kMarker = "\nSHA256 ";
-          const size_t pos = text->rfind(kMarker);
-          if (pos != std::string::npos) {
-            const std::string payload = text->substr(0, pos + 1);
-            ptrHash = shadow_store_detail::Sha256Hex(payload);
-            ptrWeek = loaded->weekIndex;
-            haveValid = true;
-            break;
-          }
-        }
-      }
-    }
-    if (haveValid) {
-      std::ostringstream ptr;
-      ptr << "V3SHADOWPTR " << kShadowStateSchemaVersion << ' ' << worldKey << ' '
-          << ptrWeek << ' ' << ptrHash << '\n';
-      std::string err;
-      shadow_store_detail::AtomicWriteFile(LatestPointerPath(worldKey), ptr.str(), &err);
-    } else {
-      std::filesystem::remove(LatestPointerPath(worldKey), ec);
-    }
+    if (error) error->clear();
     return removed;
   }
 
   std::vector<uint64_t> ListCheckpointWeeks(const std::string& worldKey) const {
     std::vector<uint64_t> weeks;
-    if (!shadow_store_detail::IsSafeWorldKey(worldKey)) return weeks;
-    std::error_code ec;
-    const auto dir = WorldDir(worldKey);
-    if (!std::filesystem::is_directory(dir, ec)) return weeks;
-    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-      if (!entry.is_regular_file(ec)) continue;
-      uint64_t w = 0;
-      if (shadow_store_detail::ParseCheckpointWeek(entry.path().filename().string(), w)) {
-        weeks.push_back(w);
-      }
-    }
-    std::sort(weeks.begin(), weeks.end());
+    if (!CollectWeeks(worldKey, weeks, nullptr)) weeks.clear();
     return weeks;
   }
 
  private:
-  void PruneExcess(const std::string& worldKey) const {
-    const auto weeks = ListCheckpointWeeks(worldKey);
-    if (weeks.size() <= m_maxCheckpoints) return;
-    const size_t drop = weeks.size() - m_maxCheckpoints;
-    std::error_code ec;
-    for (size_t i = 0; i < drop; ++i) {
-      std::filesystem::remove(CheckpointPath(worldKey, weeks[i]), ec);
+  bool CollectWeeks(const std::string& worldKey, std::vector<uint64_t>& weeks,
+                    std::string* error) const {
+    if (!shadow_store_detail::IsSafeWorldKey(worldKey)) {
+      if (error) *error = "invalid world_key";
+      return false;
     }
+    std::error_code ec;
+    std::filesystem::directory_iterator it(WorldDir(worldKey), ec), end;
+    if (ec == std::errc::no_such_file_or_directory) return true;
+    for (; !ec && it != end; it.increment(ec)) {
+      uint64_t w = 0;
+      if (!shadow_store_detail::ParseCheckpointWeek(it->path().filename(), w)) continue;
+      if (!std::filesystem::is_regular_file(it->symlink_status(ec))) {
+        if (error) *error = "checkpoint is not a regular file";
+        return false;
+      }
+      weeks.push_back(w);
+    }
+    if (ec) {
+      if (error) *error = "checkpoint scan failed: " + ec.message();
+      return false;
+    }
+    std::sort(weeks.begin(), weeks.end());
+    return true;
   }
 
+  bool WritePointer(const std::string& worldKey, uint64_t week, const std::string& hash,
+                    std::string* error) const {
+    std::ostringstream ptr;
+    ptr << "V3SHADOWPTR " << kShadowStateSchemaVersion << ' ' << worldKey << ' '
+        << week << ' ' << hash << '\n';
+    return shadow_store_detail::AtomicWriteFile(LatestPointerPath(worldKey), ptr.str(), error);
+  }
+
+  bool PointToRetainedWeek(const std::string& worldKey, const std::vector<uint64_t>& weeks,
+                           uint64_t targetWeek, std::string* error) const {
+    for (auto it = weeks.rbegin(); it != weeks.rend(); ++it) {
+      if (*it > targetWeek) continue;
+      const auto text = shadow_store_detail::ReadAllText(CheckpointPath(worldKey, *it));
+      if (!text) {
+        if (error) *error = "cannot read retained checkpoint";
+        return false;
+      }
+      std::string hash;
+      const auto state = shadow_store_detail::DeserializeEnvelope(*text, worldKey, nullptr, &hash);
+      if (!state || state->weekIndex != *it) continue;
+      return WritePointer(worldKey, *it, hash, error);
+    }
+    std::error_code ec;
+    const auto ptr = LatestPointerPath(worldKey);
+    const auto status = std::filesystem::symlink_status(ptr, ec);
+    if (status.type() == std::filesystem::file_type::not_found) return true;
+    if (std::filesystem::is_regular_file(status) && std::filesystem::remove(ptr, ec)) return true;
+    if (error) *error = "cannot remove stale checkpoint pointer";
+    return false;
+  }
+
+  mutable std::mutex m_writerMutex;
   std::filesystem::path m_baseDir;
   size_t m_maxCheckpoints = 16;
 };

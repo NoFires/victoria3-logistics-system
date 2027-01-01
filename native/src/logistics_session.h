@@ -46,7 +46,8 @@ class LogisticsSession {
   // presented as a live game reading.
   bool SetSnapshot(std::shared_ptr<const EconomySnapshot> snapshot,
                    std::string* reason = nullptr, bool synthetic = false,
-                   std::shared_ptr<const std::atomic<uint64_t>> laneEpoch = {}, uint64_t laneGeneration = 0);
+                   std::shared_ptr<const std::atomic<uint64_t>> laneEpoch = {}, uint64_t laneGeneration = 0,
+                   std::shared_ptr<const NativeTradeFacts> facts = {});
   // Seed precomputed native trade facts for the exact current snapshot to avoid
   // recomputing BuildNativeTradeFacts on the worker thread.
   void SetPrecomputedFacts(uint64_t world, uint64_t revision,
@@ -86,6 +87,8 @@ class LogisticsSession {
   static uint32_t FirstMarket(const EconomySnapshot& snapshot);
   uint32_t EffectiveOwnerLocked() const;
   bool LaneAccessCurrentLocked() const;
+  void SetPrecomputedFactsLocked(uint64_t world, uint64_t revision,
+                                 std::shared_ptr<const NativeTradeFacts> facts);
   GeographyHandle m_geography;
   FreightPolicy m_policy;
   FreightWorker m_worker;

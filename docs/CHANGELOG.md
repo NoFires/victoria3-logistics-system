@@ -4,6 +4,13 @@
 
 按里程碑记录影响玩家和开发者的变化。R 编号代表项目轮次。适配版本见[引擎说明](ENGINE_RE_NOTES.md)，当前限制见[实测结果](RESULTS.md)。
 
+## 未发布 · R314 · 2026-12-31
+
+- 修正环网扩容跳变、双州海运漏绕行和同州海侧重复归因。国内报价使用撮合后的国际收支和小数余量，铁路凭据保留运输方式。
+- 接入后台只读周模型，按实收量估值，修正损耗限价、预算内部分成交、安全库存互运和残余路线选择。队列改为上限 8 周的有界非阻塞队列，队满时限频告警并重置影子 epoch（绝不阻塞模拟命令线程）。默认内存运行，显式战役绑定和读档限制见[经济方案](ECONOMY_PROPOSAL.md)。修正旧周误删和最新指针写入失败后的回滚。
+- 失去单机证明时撤销写入计划。安装经济钩子失败时保留原函数。快照与预计算结果一并交接。设备恢复后退休已注册的箭头槽并重建缓存，退休槽和可用槽共用 8,192 个名额。
+- 安装失败时逆序恢复引导和主体。恢复受阻时保留已核验的备份并报告路径。未改动 V3 Performance 的引导。
+
 ## 未发布 · R312 · 2026-12-31
 
 - **经济与写安全**：新增 `kRvaGameIsMultiplayer`（`1.15.3` 为 `0x05C9D6D0`，`1.15.1` 置 `0` fail-closed）；`CommitPrice` 改用 `std::atomic_ref<int64_t>`；`RestorePrices` 复验会话并返回 `PriceRestoreStats`；挂钩部分失败时执行 `MH_DisableHook + MH_RemoveHook` 回滚；`EconomySettings::Read` 与 `LoadSettings` 剥离首行 UTF-8 BOM、裁剪键值空白、`economy_settle` 支持布尔词，遇非法开关 fail-closed。修复 `grossInfraFallback` 纯模型归零、`hasSeaAccess` 内陆 `std::nullopt`、等容量覆盖与环网唯一最紧门 `P1 > P2`、绕行单调性与单端缺容五因守恒（容量单测增至 `1,120` 项通过）。

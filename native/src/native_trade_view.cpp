@@ -110,29 +110,22 @@ bool RerouteTransit(const NativeDomesticModel& dom,const std::vector<DomesticTri
   // Track endpoint (P1) and total (P1+P2) sea usage separately so unrelated P2 transit
   // detours never alter another flow's P1 endpoint seaAccess/transit loss attribution.
   constexpr uint8_t origin=1,destination=2;
-  std::map<uint32_t,double> seaP1Used,seaUsed;
-  auto seaGates=[&](const auto& f,const auto& endpointVisits,const auto& transitVisits,double amount){
+  std::map<uint32_t,double> seaP1Used;
+  auto seaGates=[&](const auto& f,const auto& visits,double amount){
     uint8_t gates=0;
-    for(const auto& v:endpointVisits)if(v.usesSeaGate){
+    for(const auto& v:visits)if(v.usesSeaGate){
       if(v.state==f.source)gates|=origin;
       else if(v.state==f.destination)gates|=destination;
-      seaP1Used[v.state]+=amount;
-      seaUsed[v.state]+=amount;
     }
-    for(const auto& v:transitVisits)if(v.usesSeaGate){
-      seaUsed[v.state]+=amount;
-    }
+    // Physical routes may leave and re-enter a state. Each endpoint pays once per branch.
+    if(gates&origin)seaP1Used[f.source]+=amount;
+    if(gates&destination)seaP1Used[f.destination]+=amount;
     return gates;
   };
   std::vector<std::pair<uint8_t,uint8_t>> ports(flows.size());
   std::vector<std::vector<uint32_t>> detourTransitSea(flows.size());
   for(size_t i=0;i<flows.size();++i){
-    std::vector<LogisticsStateVisit> ep,tr;
-    for(const auto& v:flows[i].visits){
-      if(v.state==flows[i].source || v.state==flows[i].destination)ep.push_back(v);
-      else tr.push_back(v);
-    }
-    const auto gates=seaGates(flows[i],ep,tr,report.flows[i].allocated);
+    const auto gates=seaGates(flows[i],flows[i].visits,report.flows[i].allocated);
     ports[i]={gates,gates};
   }
   for(size_t i=0;i<alternatives.size();++i){
@@ -147,7 +140,7 @@ bool RerouteTransit(const NativeDomesticModel& dom,const std::vector<DomesticTri
       continue;
     }
     row.detourFreight=q;
-    ports[*row.flow].second=seaGates(f,path.endpointVisits,path.transitVisits,q);
+    ports[*row.flow].second=seaGates(f,path.endpointVisits,q);
     for(const auto& v:path.transitVisits)if(v.usesSeaGate)detourTransitSea[*row.flow].push_back(v.state);
     f.allocated=std::min(f.requested,f.allocated+q);
     detail::RecordCarried(report,path,q);
@@ -157,9 +150,7 @@ bool RerouteTransit(const NativeDomesticModel& dom,const std::vector<DomesticTri
   auto seaRoom=[&](uint32_t id,bool endpointOnly){
     const auto& s=report.states.at(id);
     if(!s.seaCapacity)return std::numeric_limits<double>::infinity();
-    const auto& table=endpointOnly?seaP1Used:seaUsed;
-    const auto it=table.find(id);
-    const double used=it==table.end()?0.0:it->second;
+    const double used=endpointOnly?seaP1Used.at(id):s.seaCarried;
     return *s.seaCapacity<s.totalCapacity-eps?std::max(0.0,*s.seaCapacity-used):
                                              std::numeric_limits<double>::infinity();
   };
@@ -183,7 +174,8 @@ bool RerouteTransit(const NativeDomesticModel& dom,const std::vector<DomesticTri
 // Shadow prices only. Uses deterministic milli-order truncation with remainder tracking
 // so a single fractional lot never wipes out confirmed sibling buyers at the same origin.
 // Never feeds vanilla blended local goods prices or estimated payments back into orders.
-void EstimateDomesticQuotes(const EconomySnapshot& snapshot,NativeTradeFacts& facts){
+void EstimateDomesticQuotes(const EconomySnapshot& snapshot,const std::vector<StateOrders>& adjustedOrders,
+    NativeTradeFacts& facts){
   const auto quoteStart=std::chrono::steady_clock::now();
   const auto& trade=*snapshot.nativeTrade;
   const auto& dom=*facts.domestic;
@@ -229,7 +221,9 @@ void EstimateDomesticQuotes(const EconomySnapshot& snapshot,NativeTradeFacts& fa
     if(!Add(origin.sales,det->quantityMilli)){origin.known=false;continue;}
     carried[i]=det->quantityMilli;
   }
-  for(const auto& o:trade.domestic->orders){
+  // Use the allocator's supply (including imports) and demand (including exports).
+  // Only verified domestic carriage is billed below.
+  for(const auto& o:adjustedOrders){
     const auto it=origins.find({o.state,o.good});
     if(it==origins.end())continue;
     const auto gIt=goods.find(o.good);
@@ -238,7 +232,10 @@ void EstimateDomesticQuotes(const EconomySnapshot& snapshot,NativeTradeFacts& fa
     const auto& g=*gIt->second;
     if(!origin.known || !origin.sales || g.fixedPrice || g.localOnly || !g.tradeable ||
        g.basePriceFixed<=0 || o.production<o.consumption || origin.sales>o.production-o.consumption)continue;
-    origin.price=DomesticPriceFixed(g.basePriceFixed,o.consumption+origin.sales,o.production).value_or(0);
+    const auto rem=dom.externalRemainders.find({o.state,o.good});
+    const auto [imports,exports]=rem==dom.externalRemainders.end()?std::array<int64_t,2>{}:rem->second;
+    origin.price=DomesticPriceFixed(g.basePriceFixed,__int128(o.consumption+origin.sales)*100+exports,
+                                   __int128(o.production)*100+imports).value_or(0);
   }
   std::map<uint32_t,int64_t> rates;
   for(const auto& s:trade.stateCapacities)rates.emplace(s.state,s.localTransPriceFixed);
@@ -281,7 +278,8 @@ void EstimateDomesticQuotes(const EconomySnapshot& snapshot,NativeTradeFacts& fa
         rec.edgeId=edge.id;
         rec.fromState=edge.forward?a:b;
         rec.toState=edge.forward?b:a;
-        rec.mode=dom.seaEdges[edge.id]?ShadowTransportMode::Coastal:ShadowTransportMode::Road;
+        rec.mode=dom.seaEdges[edge.id]?ShadowTransportMode::Coastal:
+                 dom.graphEdges[edge.id].rail?ShadowTransportMode::Rail:ShadowTransportMode::Road;
         rec.distance=cost;
         rec.capacityUsed=freight;
         rec.feeFixed=std::isfinite(legFee) && legFee>0 && legFee<double(INT64_MAX)?std::llround(legFee):0;
@@ -439,9 +437,10 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
     }
     result.shapeForBinding.push_back(shape);
   }
+  std::vector<StateOrders> adjustedOrders;
   if(result.source->domestic){
     const auto domesticStart=std::chrono::steady_clock::now();
-    result.domestic=BuildNativeDomesticModel(snapshot,cancelled,error);
+    result.domestic=BuildNativeDomesticModel(snapshot,cancelled,error,&adjustedOrders);
     result.timing.domesticModelUs=ElapsedUs(domesticStart,std::chrono::steady_clock::now());
     if(!result.domestic)return {};
     result.domesticCarriage.resize(result.domestic->allocation.shipments.size());
@@ -617,7 +616,8 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
         if(!s.route.empty()){
           result.domesticCarriage[index].flow=capFlows.size();
           if(!verified)unverifiedTrips.push_back(index);
-          else if(cf.visits.size()>2){
+          // A direct coastal route can still have a parallel overland path.
+          else if(cf.visits.size()>2 || cf.visits.front().usesSeaGate || cf.visits.back().usesSeaGate){
             const auto& a=dom.graphEdges.at(s.route.front().id);
             const auto& b=dom.graphEdges.at(s.route.back().id);
             domesticTrips.push_back({index,s.route.front().forward?a.from:a.to,s.route.back().forward?b.to:b.from});
@@ -670,7 +670,7 @@ std::optional<NativeTradeFacts> BuildNativeTradeFacts(const EconomySnapshot& sna
       if(!ok)return fail("cancelled");
     }
     result.capacity=std::make_shared<const LogisticsCapacityReport>(std::move(*capReport));
-    if(result.domestic)EstimateDomesticQuotes(snapshot,result);
+    if(result.domestic)EstimateDomesticQuotes(snapshot,adjustedOrders,result);
   }
   result.timing.totalUs=ElapsedUs(totalStart,std::chrono::steady_clock::now());
   if(error)error->clear();return result;

@@ -13,6 +13,7 @@
 #include <array>
 
 #include "game.h"
+#include "arrow_lease.h"
 #include "arrow_scope.h"
 #include "publish_key.h"
 #include "route_data.h"
@@ -93,7 +94,8 @@ class Overlay {
   // Debug/economy probe: feed a real engine-read snapshot into the logistics
   // session (synthetic=false). The formal UI labels it "model allocation".
   void PublishRealEconomy(std::shared_ptr<const EconomySnapshot> snapshot,
-      std::shared_ptr<const std::atomic<uint64_t>> laneEpoch = {}, uint64_t laneGeneration = 0);
+      std::shared_ptr<const std::atomic<uint64_t>> laneEpoch = {}, uint64_t laneGeneration = 0,
+      std::shared_ptr<const NativeTradeFacts> facts = {});
   std::optional<LogisticsSelection> TakeLogisticsRequest();
 
  private:
@@ -152,9 +154,9 @@ class Overlay {
                                uint64_t* outSidecarUs = nullptr,
                                std::shared_ptr<const NativeTradeFacts>* outFacts = nullptr);
   void ResetCaptureSidecarState();
-  std::string EnsureSidecarWorldKey(const NativeCaptureResult& copy, uint64_t firstWeek);
-  void EnqueueSidecarCheckpoint(std::string worldKey, uint64_t world, uint64_t weekIndex,
-                                ShadowEconomyState state);
+  void ResetShadowWeeks();
+  void EnqueueShadowWeek(const std::shared_ptr<const EconomySnapshot>& snapshot, uint32_t hour,
+                         uint64_t generation, std::map<uint32_t, double> la) noexcept;
   void StopSidecarWriter();
   void SidecarWriterLoop();
   static LRESULT CALLBACK WndProcThunk(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
@@ -199,8 +201,8 @@ class Overlay {
   void* m_origAppend = nullptr;
   void* m_origAccessScopeEnd = nullptr;
   void* m_origDestroyNativeWorld = nullptr;
-  void* m_origStateUpdateAccessAndImpact = nullptr;
-  void* m_origStateRebuildOrders = nullptr;
+  std::atomic<void*> m_origStateUpdateAccessAndImpact{nullptr};
+  std::atomic<void*> m_origStateRebuildOrders{nullptr};
   std::atomic<bool> m_economyHooksInstalled{false};
   EconomyWriteRegistry m_economyWrites;
   NativeEconomyClock m_economyClock;
@@ -231,6 +233,7 @@ class Overlay {
   // Pool slots stay at stable addresses. The scheduler reuses a slot only for
   // its constructor-time style and never calls an unverified destructor.
   std::vector<std::unique_ptr<NativeSlot>> m_slots;
+  RetiredArrowSlots<NativeSlot> m_retiredSlots;
   ID3D11Device* m_nativePoolDevice = nullptr; // identity only; m_device owns its reference
   std::atomic<bool> m_nativePoolDeviceChanged{false}; // true until render thread resets pool on a new healthy device
   std::atomic<bool> m_nativePoolResetPending{false};
@@ -359,27 +362,22 @@ class Overlay {
       m_lastNativeAttemptWorld{0};
   std::atomic<bool> m_lastNativeCommandPaused{false},m_lastNativeAttemptPublished{false};
   Mutex m_precomputedMutex;
-  std::shared_ptr<const NativeTradeFacts> m_precomputedFacts;
   std::string m_lastNativeCaptureError;
   std::unique_ptr<ShadowStateStore> m_shadowStore;
-  ShadowEconomyState m_shadowState; // strictly read-only R308 checkpoint state; never fed into v1 m_economyClock
-  std::string m_sidecarWorldKey;
-  uint64_t m_sidecarWorld = 0;
-  uint64_t m_sidecarSavedWeek = 0;
+  uint64_t m_sidecarWorld = 0, m_sidecarFirstWorld = 0;
+  std::atomic<uint64_t> m_sidecarEpoch{1};
   uint32_t m_sidecarLastHour = 0;
-  bool m_sidecarBound = false;
-  bool m_sidecarSaved = false;
-  struct SidecarSaveJob {
-    std::string worldKey;
-    uint64_t world = 0;
-    uint64_t weekIndex = 0;
-    ShadowEconomyState state;
+  struct ShadowWeekJob {
+    std::shared_ptr<const EconomySnapshot> snapshot;
+    uint32_t hour;
+    uint64_t epoch;
+    bool firstWorld;
+    std::map<uint32_t, double> la;
   };
   std::mutex m_sidecarQueueMutex;
   std::condition_variable m_sidecarQueueCv;
-  std::deque<SidecarSaveJob> m_sidecarQueue;
+  std::deque<ShadowWeekJob> m_sidecarQueue;
   std::thread m_sidecarThread;
-  bool m_sidecarThreadStarted = false;
   bool m_sidecarStopping = false;
   void RequestNativeSnapshot(bool refresh = false);
   void CopyAtNativeScopeEnd(uint64_t caller);

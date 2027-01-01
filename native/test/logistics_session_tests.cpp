@@ -610,15 +610,16 @@ int main() {
     snap2->nativeTrade=std::make_shared<const NativeWorldTradeSnapshot>(w2Trade);
     auto facts2=std::make_shared<NativeTradeFacts>();
     facts2->world=2;facts2->revision=1;facts2->source=snap2->nativeTrade;
+    const auto buildsBeforeReset=precomputed.Status().allocationBuilds;
     precomputed.ResetWorld();
-    Check(precomputed.SetSnapshot(snap2),"world 2 snapshot accepted after ResetWorld");
-    precomputed.SetPrecomputedFacts(2,1,facts2);
+    Check(precomputed.SetSnapshot(snap2,nullptr,false,{},0,facts2),"world 2 snapshot and facts accepted together after ResetWorld");
     LogisticsSelection sel2;sel2.market=7;
     precomputed.SetSelection(kOwnerNativePanel,kOwnerNativePanel,sel2);
     auto w2Doc=Await(precomputed,[](const auto& d){return d.world==2;});
     Check(w2Doc && precomputed.Frame() && precomputed.Frame()->world==2 &&
           precomputed.Frame()->nativeFacts==facts2 &&
-          precomputed.Status().allocationReused && precomputed.Status().error.empty(),
+          precomputed.Status().allocationReused && precomputed.Status().allocationBuilds==buildsBeforeReset &&
+          precomputed.Status().error.empty(),
           "world 2 after ResetWorld succeeds and hits SetPrecomputedFacts without stale world lockout");
   }
   std::puts("PASS: logistics session gating, multi-owner arbitration, native market bridge and state roster/scope/publication lifecycle (offline)");

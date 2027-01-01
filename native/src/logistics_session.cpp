@@ -35,7 +35,8 @@ uint32_t LogisticsSession::EffectiveOwnerLocked() const {
 
 bool LogisticsSession::SetSnapshot(std::shared_ptr<const EconomySnapshot> snapshot,
                                    std::string* reason, bool synthetic,
-                                   std::shared_ptr<const std::atomic<uint64_t>> laneEpoch, uint64_t laneGeneration) {
+                                   std::shared_ptr<const std::atomic<uint64_t>> laneEpoch, uint64_t laneGeneration,
+                                   std::shared_ptr<const NativeTradeFacts> facts) {
   if (!snapshot) {
     if (reason) *reason = "missing economy snapshot";
     return false;
@@ -73,12 +74,19 @@ bool LogisticsSession::SetSnapshot(std::shared_ptr<const EconomySnapshot> snapsh
   m_status.synthetic = synthetic;
   m_status.world = m_snapshot->world;
   m_status.revision = m_snapshot->revision;
+  // Neither the UI timer nor the debug preview may submit before the seed.
+  if (facts) SetPrecomputedFactsLocked(m_lastWorld, m_lastRevision, std::move(facts));
   return true;
 }
 
 void LogisticsSession::SetPrecomputedFacts(uint64_t world, uint64_t revision,
                                            std::shared_ptr<const NativeTradeFacts> facts) {
   LockGuard lock(m_mutex);
+  SetPrecomputedFactsLocked(world, revision, std::move(facts));
+}
+
+void LogisticsSession::SetPrecomputedFactsLocked(uint64_t world, uint64_t revision,
+                                                 std::shared_ptr<const NativeTradeFacts> facts) {
   if (!facts || !world || !revision || m_worldRetired || !LaneAccessCurrentLocked() ||
       !m_snapshot || !m_snapshot->nativeTrade ||
       m_snapshot->world != world || m_snapshot->revision != revision ||

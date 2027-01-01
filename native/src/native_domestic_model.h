@@ -17,7 +17,7 @@ struct NativeDomesticModel {
   std::vector<NativeTradeGeometry> edges; // model edge index -> current native strips
   std::vector<bool> seaEdges; // same indices; current port lane vs current land connection
   std::vector<std::array<uint32_t,2>> edgeStates; // model edge index -> owning {fromState, toState}
-  struct GraphEdge { uint32_t from,to; double cost; };
+  struct GraphEdge { uint32_t from,to; double cost; bool rail; };
   std::vector<GraphEdge> graphEdges; // exact physical nodes and the allocation cost per order
   // Bit63 distinguishes copied original keyless paths from native spline IDs.
   std::map<uint64_t,std::vector<NativeSplinePoint>> portPaths;
@@ -30,7 +30,8 @@ struct NativeDomesticModel {
 // original land connections and original domestic port lanes. Sea lane shapes
 // are composed from their original membership, never recomputed over a sea map.
 inline std::optional<NativeDomesticModel> BuildNativeDomesticModel(const EconomySnapshot& snapshot,
-    const std::function<bool()>& cancelled={},std::string* error=nullptr) {
+    const std::function<bool()>& cancelled={},std::string* error=nullptr,
+    std::vector<StateOrders>* adjustedOrders=nullptr) {
   auto fail=[&](const char* why)->std::optional<NativeDomesticModel>{if(error)*error=why;return {};};
   if(!snapshot.nativeTrade || !snapshot.nativeTrade->domestic || !snapshot.nativeTrade->geometry ||
      !snapshot.nativeTrade->seaGeography)return fail("current domestic sources unavailable");
@@ -129,7 +130,7 @@ inline std::optional<NativeDomesticModel> BuildNativeDomesticModel(const Economy
     const auto id=uint32_t(result.edges.size());
     result.edges.push_back(std::move(geometry));result.seaEdges.push_back(type==2 || type==4);
     result.edgeStates.push_back({from,to});
-    result.graphEdges.push_back({a,b,float(length)*policy.costPerDistance[type]});
+    result.graphEdges.push_back({a,b,float(length)*policy.costPerDistance[type],type==1});
     // Split states at the same witnessed port can share a zero-length terminal;
     // a self-loop grants no extra connectivity or physical transport distance.
     if(a!=b){
@@ -439,6 +440,7 @@ inline std::optional<NativeDomesticModel> BuildNativeDomesticModel(const Economy
     result.buyerShareFixed.push_back(signal==signals.end()?-1:signal->second.share);
     result.shipmentMixed.push_back(signal!=signals.end() && signal->second.mixed);
   }
+  if(adjustedOrders)*adjustedOrders=std::move(model.orders);
   if(error)error->clear();return result;
 }
 } // namespace v3

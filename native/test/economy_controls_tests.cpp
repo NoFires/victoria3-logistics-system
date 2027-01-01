@@ -150,6 +150,29 @@ int main() {
   priced->priceWriteEnabled = true;
   priced->beta = 1.0;
   priced->states[id].priceDeltaFixed = -43901;
+  if constexpr (kRvaGameIsMultiplayer != 0) {
+    NativeEconomyClock clock;
+    assert(clock.Begin(1, 3, 500));
+    clock.Commit({{id, 0.5}});
+    assert(!NativeCaptureDue(false, false, 1, 1, 3, 3, 1001, 1000));
+    registry.Configuration(changed);
+    assert(registry.SetPlan(priced, changed));
+    uint32_t stateId = 0;
+    assert(!registry.ValidateWriteTarget(priced, clock, read, module, 0, &stateId) && currentPlan() == priced);
+    put(machine + 0x148, uint8_t(1));
+    assert(!registry.ValidateWriteTarget(priced, clock, read, module, address + 0x18, &stateId));
+    put(machine + 0x148, uint8_t(0));
+    assert(!currentPlan() && !registry.SetPlan(priced, changed));
+    assert(clock.Begin(1, 3, 500) && clock.Previous().empty());
+    registry.Configuration(changed);
+    auto renewed = std::make_shared<EconomyWritePlan>(*priced);
+    assert(registry.SetPlan(renewed, changed));
+    registry.RevokeSession(clock, priced);
+    assert(currentPlan() == renewed && clock.Active());
+    assert(registry.ValidateWriteTarget(renewed, clock, read, module, address + 0x18, &stateId) && stateId == id);
+    registry.RevokeSession(clock);
+    assert(!currentPlan() && !clock.Active());
+  }
   EconomySettings disabled;
   disabled.economyBeta = 0;
   std::vector<NativeStateCapacitySnapshot> capacities{{.state=id, .world=nativeWorld, .priceImpactModId=153}};

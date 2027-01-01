@@ -135,29 +135,43 @@ def run():
         assert res.returncode == 0, res.stdout + res.stderr
         assert payload.read_bytes() == updated_core and dll.read_bytes() == large_proxy
 
-        # Post-install SHA-256 verification failure on freight.dll must still trigger rollback.
+        # Fail after the file was replaced, including when rollback is blocked by a reader.
         tampered_script = repo / "deploy_post_hash_fail.ps1"
         needle = "    $installedHash = Get-DllSha256 $target\n"
-        assert needle in source.replace("\r\n", "\n"), "post-install hash line missing"
-        injected = source.replace("\r\n", "\n").replace(
-            needle,
-            "    $installedHash = if ($target -eq $core) { '0' * 64 } else { Get-DllSha256 $target }\n",
-            1,
-        )
-        tampered_script.write_text(injected, encoding="utf-8")
+        assert source.count(needle) == 1, "post-install hash line missing"
+
+        def fail_verification(target, lock=None):
+            inject = f"    if ($target -eq {target}) {{ $installedHash = '0' * 64\n"
+            if lock:
+                inject += f"      $script:held = [IO.File]::Open({lock}, 'Open', 'Read', 'Read')\n"
+            tampered_script.write_text(source.replace(needle, needle + inject + "    }\n"), encoding="utf-8")
+            result = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                                     "-File", str(tampered_script), "-GameRoot", str(game)],
+                                    capture_output=True, timeout=20, env=env)
+            output = result.stdout + result.stderr
+            assert result.returncode != 0 and b"SHA-256 mismatch" in output, output
+            return output
+
         rebuilt_core = b"MZ" + b"\x00" * 32 + core + b"v3"
         (repo / "dist/freight/freight.dll").write_bytes(rebuilt_core)
-        res = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                              "-File", str(tampered_script), "-GameRoot", str(game)],
-                             capture_output=True, text=True, timeout=20, env=env)
-        assert res.returncode != 0 and "SHA-256 mismatch" in (res.stdout + res.stderr)
-        assert payload.read_bytes() == updated_core, "post-install hash failure must restore prior freight.dll"
-        payload.unlink()
-        res = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                              "-File", str(tampered_script), "-GameRoot", str(game)],
-                             capture_output=True, text=True, timeout=20, env=env)
-        assert res.returncode != 0 and "SHA-256 mismatch" in (res.stdout + res.stderr)
-        assert not payload.exists(), "post-install hash failure on fresh install must remove new freight.dll"
+        (repo / "dist/version.dll").write_bytes(proxy + b"v3")
+        for target in ("$core", "$dll"):
+            fail_verification(target)
+            assert payload.read_bytes() == updated_core and dll.read_bytes() == large_proxy, target
+            payload.unlink()
+            dll.unlink()
+            fail_verification(target)
+            assert not payload.exists() and not dll.exists(), target
+            payload.write_bytes(updated_core)
+            dll.write_bytes(large_proxy)
+        assert not list(binary.rglob("*.ironroad-rollback-*"))
+        for lock, blocked, previous in (("$core", payload, updated_core), ("$dll", dll, large_proxy)):
+            output = fail_verification("$dll", lock)
+            saved, = binary.rglob("*.ironroad-rollback-*")
+            assert saved.read_bytes() == previous and saved.name.encode() in b"".join(output.split())
+            saved.replace(blocked)
+            assert payload.read_bytes() == updated_core and dll.read_bytes() == large_proxy
+        assert ini.read_bytes() == b"keep=1"
         print("PASS sandbox deployment: install, upgrade, uninstall, backup restoration, config retention, foreign DLL refusal, >1MiB marker, rollback, post-install hash rollback, SHA-256 fallback")
 
 

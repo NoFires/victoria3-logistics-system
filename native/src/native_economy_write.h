@@ -205,9 +205,10 @@ inline bool ValidateEconomySession(const GoodsMemoryReader& read, uint64_t modul
 // Validate the live CState, world and session before either controlled write.
 inline bool ValidateLiveStateMarketWriteTarget(
     const GoodsMemoryReader& read, uint64_t module, uint64_t expectedNativeWorld,
-    uint64_t stateMarketData, uint32_t* outStateId) {
-  if (stateMarketData < 0x10018 || !outStateId || !ValidateEconomySession(read, module, expectedNativeWorld))
-    return false;
+    uint64_t stateMarketData, uint32_t* outStateId, bool* sessionValid = nullptr) {
+  const bool valid = ValidateEconomySession(read, module, expectedNativeWorld);
+  if (sessionValid) *sessionValid = valid;
+  if (stateMarketData < 0x10018 || !outStateId || !valid) return false;
   const uint64_t stateObj = stateMarketData - 0x18;
   uint64_t stateVt = 0;
   uint32_t stateId = UINT32_MAX;
@@ -253,6 +254,21 @@ class EconomyWriteRegistry {
     std::lock_guard<std::mutex> lock(m_mutex);
     generation = m_generation;
     return m_settings;
+  }
+  void RevokeSession(NativeEconomyClock& clock, const std::shared_ptr<const EconomyWritePlan>& expected = {}) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (expected && expected != m_plan) return;
+    ++m_generation;
+    m_plan.reset();
+    clock.Disable();
+  }
+  bool ValidateWriteTarget(const std::shared_ptr<const EconomyWritePlan>& plan, NativeEconomyClock& clock,
+                           const GoodsMemoryReader& read, uint64_t module, uint64_t data, uint32_t* id) {
+    bool sessionValid = false;
+    if (!plan) return false;
+    if (ValidateLiveStateMarketWriteTarget(read, module, plan->nativeWorld, data, id, &sessionValid)) return true;
+    if (!sessionValid) RevokeSession(clock, plan);
+    return false;
   }
   bool SetPlan(std::shared_ptr<const EconomyWritePlan> plan, uint64_t generation) {
     std::lock_guard<std::mutex> lock(m_mutex);

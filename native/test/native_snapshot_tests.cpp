@@ -1,4 +1,5 @@
 #include "native_snapshot.h"
+#include "native_trade_view.h"
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
@@ -119,6 +120,25 @@ int main(){
   Check(box.Publish(b,newer) && !box.Publish(b,result),"newer completed command replaces undrained result; older command cannot overwrite it");
   Check(box.Take()==newer && box.Current(b) && box.Pending()==b && !box.Take(),"UI drain retains request for a later paused command");
   Check(!box.Publish(b,result),"old command cannot reappear after UI drain");
+  {
+    NativeSnapshotMailbox handoff;handoff.Request(b);
+    auto prepared=std::make_shared<NativeCaptureResult>(*newer);
+    auto facts=std::make_shared<NativeTradeFacts>();facts->world=1;facts->revision=3;
+    Check(handoff.Publish(b,result),"previous UI result waiting");
+    Check(handoff.Publish(b,prepared,[&]{
+      Check(handoff.LatestRevision()==3 && !handoff.Ready() && !handoff.Take(),
+          "writes expire immediately but UI cannot take a partially prepared capture");
+      prepared->facts=facts;
+    }),"publish capture after preparation");
+    auto taken=handoff.Take();
+    Check(taken==prepared && taken->facts==facts && !handoff.Take(),"UI receives the same precomputed facts once");
+    handoff.Request(b);
+    Check(!handoff.Publish(b,result,[&]{Check(handoff.Publish(b,newer),"newer capture wins");}) &&
+          handoff.Take()==newer,"late preparation cannot replace a newer revision");
+    handoff.Request(b);
+    Check(!handoff.Publish(b,result,[&]{handoff.Retire();}) && !handoff.Ready(),
+          "world retirement during preparation discards the result");
+  }
   box.Fail(b,2,"old command error");Check(box.TakeError().empty(),"older failure cannot clear newer command data");
   box.Request(a);std::thread late([&]{box.Retire();});late.join();
   Check(!box.Publish(a,result) && !box.Pending(),"world retirement cancels in-flight publication");

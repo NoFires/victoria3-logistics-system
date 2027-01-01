@@ -16,8 +16,10 @@ struct DomesticQuoteTotals {
 };
 
 // 1.15.3 default supply curve. The 75% price range is independent of MAPI.
-inline std::optional<int64_t> DomesticPriceFixed(int64_t base, int64_t buy, int64_t sell) {
-  if (base <= 0 || buy < 0 || sell < 0) return {};
+inline std::optional<int64_t> DomesticPriceFixed(int64_t base, __int128 buy, __int128 sell) {
+  // Restoring the international remainder scales a full milli-order counter by 100.
+  constexpr __int128 limit = __int128(INT64_MAX) * 100 + 99;
+  if (base <= 0 || buy < 0 || sell < 0 || buy > limit || sell > limit) return {};
   if (buy == sell) return base;
   const auto lo = std::min(buy, sell), hi = std::max(buy, sell);
   const auto ratio = lo ? std::min<__int128>(100000, __int128(hi - lo) * 100000 / lo) : 100000;

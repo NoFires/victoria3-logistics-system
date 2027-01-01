@@ -4,6 +4,13 @@
 
 Records player-facing and developer-facing changes by milestone. `R` numbers denote project rounds. See [Engine notes](ENGINE_RE_NOTES.md) for supported game versions and [Measured results](RESULTS.md) for current limitations. Licensed under [MIT + No Capture License (MITNC-1.1)](../../LICENSE).
 
+## Unreleased · R314 · 2026-12-31
+
+- Fixed capacity jumps on cyclic routes, direct coastal detours, repeated sea-gate attribution, mixed domestic quotes and rail receipts.
+- Connected the read-only weekly model. It values actual arrivals after loss, checks affordable quantities and accounts for inventory in transit. The bounded 8-week non-blocking queue resets the shadow epoch on overflow instead of blocking simulation. See [campaign binding](ECONOMY_PROPOSAL.md) for optional disk history. Older checkpoints cannot silently replace a newer branch.
+- Revoked stale plans on loss of session proof and retained vanilla callbacks on partial hook failures. Published snapshots together with precomputed facts. Retired native paths and active slots share the 8,192 limit after device recovery.
+- Restore both DLLs on installation failure and keep verified recovery copies when rollback is blocked.
+
 ## Unreleased · R312 · 2026-12-31
 
 Code and offline regression updates only (live `1.15.3` same-build verification pending; in-game transaction prices and writes stay on Version 1):

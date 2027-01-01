@@ -302,40 +302,34 @@ inline BottleneckPassResult RunProgressiveBottleneck(
     if (settle()) continue;
     if (std::erase_if(gates, [&](const auto& entry) { return coversGate(entry.first, entry.second, true); })) continue;
 
-    // Cyclic reservations: when one physical state is uniquely tightest and its
-    // P1-first rates satisfy every other gate, honor P1 priority on that gate.
-    // Otherwise grant the safe minimum ratio to all its routes (preserving
-    // order-independent fairness on symmetric cyclic ties).
-    const bool uniqueTightest = std::none_of(gates.begin(), gates.end(), [&](const auto& entry) {
-      if (entry.first.first == tightest->first.first) return false;
-      double total = 0.0;
-      for (const auto& [i, transit] : entry.second.visits) total += flows[i].requested;
-      return total > entry.second.remaining + kEps && entry.second.remaining / total <= ratio + kEps;
-    });
+    // Transfer P2's proportional share to P1 only within the spare capacity
+    // of every competing gate touched by either side of the interlock.
+    std::fill(share.begin(), share.end(), 0.0);
     double p1Demand = 0.0, p2Demand = 0.0;
-    for (const auto& [i, transit] : tightest->second.visits)
-      (transit ? p2Demand : p1Demand) += flows[i].requested;
-    const double p1Rate = p1Demand <= tightest->second.remaining + kEps ? 1.0 : tightest->second.remaining / p1Demand;
-    const double p2Left = std::max(0.0, tightest->second.remaining - p1Demand);
-    const double p2Rate = p2Demand <= p2Left + kEps ? 1.0 : p2Left / p2Demand;
-    bool prioritySafe = uniqueTightest;
-    if (prioritySafe) {
-      std::unordered_map<size_t, double> grant;
-      for (const auto& [i, transit] : tightest->second.visits)
-        grant[i] = flows[i].requested * (transit ? p2Rate : p1Rate);
-      for (const auto& [key, gate] : gates) {
-        double used = 0.0;
-        for (const auto& [i, transit] : gate.visits) {
-          if (auto found = grant.find(i); found != grant.end()) used += found->second;
-        }
-        if (used > gate.remaining + kEps) {
-          prioritySafe = false;
-          break;
-        }
-      }
-    }
     for (const auto& [i, transit] : tightest->second.visits) {
-      const double rate = prioritySafe ? (transit ? p2Rate : p1Rate) : ratio;
+      (transit ? p2Demand : p1Demand) += flows[i].requested;
+      share[i] = flows[i].requested;
+    }
+    const double budget = tightest->second.remaining;
+    double transfer = std::min((1.0 - ratio) * p1Demand, ratio * p2Demand);
+    for (const auto& [key, gate] : gates) {
+      if (transfer <= 0.0) break;
+      if (key.first == tightest->first.first && gate.visits == tightest->second.visits) continue;
+      double shared = 0.0, endpoints = 0.0, through = 0.0;
+      for (const auto& [i, transit] : gate.visits) {
+        if (share[i] > 0.0) shared += share[i];
+        else (transit ? through : endpoints) += flows[i].requested;
+      }
+      if (shared == 0.0) continue;
+      // Protect the other gate's own P1 up to the same budget, with a
+      // proportional floor for all routes. Tied bottlenecks have no spare.
+      const double reserved = std::max(ratio * endpoints, std::min(budget, endpoints)) + ratio * (through + shared);
+      transfer = std::min(transfer, std::max(0.0, gate.remaining - reserved));
+    }
+    const double p1Rate = p1Demand > 0.0 ? std::min(1.0, ratio + transfer / p1Demand) : ratio;
+    const double p2Rate = p2Demand > 0.0 ? std::max(0.0, ratio - transfer / p2Demand) : ratio;
+    for (const auto& [i, transit] : tightest->second.visits) {
+      const double rate = transit ? p2Rate : p1Rate;
       done[i] = true;
       res.cappedByGate[i] = rate < 1.0;
       res.cappedBySea[i] = res.cappedByGate[i] && tightest->first.second;

@@ -1,7 +1,11 @@
 #pragma once
 #include "goods_catalog.h"
 #include "offsets.h"
+#include "ribbon_cache.h"
+#include <array>
+#include <cassert>
 #include <map>
+#include <memory>
 #include <unordered_set>
 
 namespace v3 {
@@ -14,6 +18,24 @@ inline constexpr uint32_t kRvaSupplyArrowVtable=ProfileValue(0x048fec70,0x049296
 struct NativeArrowLease {
   std::string style;
   uint64_t arrow=0,type=0,path=0,points=0,vertex=0,constant=0;
+};
+
+// CArrow retains &slot.path even across device loss. Until unregistration is
+// verified, retired slots stay alive and count against the same 8192 limit.
+template<class Slot>
+class RetiredArrowSlots {
+ public:
+  bool CanUse(size_t index) const { return index < m_slots.size()-m_count; }
+  void Retire(std::vector<std::unique_ptr<Slot>>& active, RibbonCache& cache) {
+    assert(active.size()<=m_slots.size()-m_count);
+    for(auto& slot:active)if(slot && slot->arrow)m_slots[m_count++]=std::move(slot);
+    active.clear();
+    // Clear() preserves cache hits. No index from the lost device is usable.
+    cache=RibbonCache(m_slots.size()-m_count);
+  }
+ private:
+  std::array<std::unique_ptr<Slot>,8192> m_slots;
+  size_t m_count=0;
 };
 
 // R92: exact-build resource registration survives a normal world replacement.

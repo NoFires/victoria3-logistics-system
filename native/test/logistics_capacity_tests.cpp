@@ -244,6 +244,24 @@ void TestTransitReallocation() {
   // Three origins form a ring. Each must leave room for its neighbour's transit.
   check({{1, 100}, {2, 100}, {3, 100}, {4, 800}, {5, 800}, {6, 800}},
         {{1, 1, 4, 100, {{2}}}, {2, 2, 5, 100, {{3}}}, {3, 3, 6, 100, {{1}}}}, {50, 50, 50});
+  // A small expansion cannot give a whole ring to whichever endpoint is now tightest.
+  for (double a : {99.999, 100., 100.001, 101.}) {
+    const double split = std::min(a, 100.) / 2;
+    const double spare = std::max(a - 100., 0.);
+    for (uint32_t start : {1u, 3u}) {
+      const uint32_t end = 4 - start;
+      check({{start, a}, {2, 100}, {end, 101}, {4, 800}, {5, 800}, {6, 800}},
+            {{1, start, 4, 100, {{2}}}, {2, 2, 5, 100, {{end}}}, {3, end, 6, 100, {{start}}}},
+            {split, 100. - split, split + spare});
+    }
+  }
+  // Only the neighbouring gates' spare capacity can raise P1 above its
+  // proportional 25. An identical sea cap must not consume that spare twice.
+  for (double b : {75., 90., 100.}) {
+    check({{1, 50, 0, 0, false, 0, 1.}, {2, b}, {3, b}, {4, 800}},
+          {{1, 1, 4, 50, {{1, true}, {2}}}, {2, 3, 4, 50, {{1, true}}}, {3, 2, 4, 100, {{3}}}},
+          {b - 50., 100. - b, 50});
+  }
 
   check({{1, 70}, {2, 50}, {3, 800}, {4, 800}},
         {{1, 1, 3, 100, {{2}}}, {2, 2, 4, 100, {{1}}}}, {0, 50});

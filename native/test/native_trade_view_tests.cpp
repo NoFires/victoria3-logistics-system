@@ -103,6 +103,11 @@ int main(){
       return v->domesticQuotes[1];
     };
     const auto full=estimate(filter);
+    auto receipt=BuildNativeTradeFacts(input);
+    Check(receipt && receipt->shadowValuation.lots.size()==1,"one receipt for the split shipment");
+    const auto& legs=receipt->shadowValuation.lots.front().legs;
+    Check(legs.size()==3 && legs[0].mode==ShadowTransportMode::Rail && legs[1].mode==ShadowTransportMode::Rail &&
+          legs[2].mode==ShadowTransportMode::Road,"the two railway legs and road detour retain their modes");
     Check(full.quoted==1 && !full.skipped && full.quantityMilli==100000 &&
           full.goodsFixed==200000000 && full.buyerPaidFixed>full.goodsFixed &&
           full.sellerReceivedFixed<full.goodsFixed,"independent prices and transport on the actual two branches");
@@ -853,6 +858,18 @@ int main(){
       std::swap(sources->orders[0].production,sources->orders[0].consumption);
       std::swap(sources->orders[1].production,sources->orders[1].consumption);
     }
+    const uint64_t direct=(uint64_t(hb)<<35)|(uint64_t(ha)<<6);
+    network->strips[384]={ha,hb};network->connections[direct]={384};
+    sources->land.push_back({7,10,20,2,direct,true});
+    trade->capacityParams.k1=1;
+    trade->stateCapacities={{.state=10,.world=1,.grossInfrastructureFixed=100000,.seaAccessFactorFixed=20000},
+                            {.state=20,.world=1,.grossInfrastructureFixed=100000,.seaAccessFactorFixed=100000}};
+    auto split=BuildNativeTradeFacts(input);
+    Check(split && split->capacity && split->domesticCarriage.size()==1 &&
+          split->domesticCarriage[0].primaryFreight==0.2 && split->domesticCarriage[0].detourFreight==0.8 &&
+          split->capacity->states.at(10).seaCarried==0.2 && split->capacity->states.at(20).rawLa==1,
+          "a two-state shipping lane can use the direct road after the departure port fills");
+    sources->land.clear();trade->stateCapacities.clear();
     const auto originalPort=network->points.at(na);
     network->points[na]=network->points.at(pa);
     sources->portAccess[0].positions[1]=sources->portAccess[0].positions[0];
@@ -1549,7 +1566,7 @@ int main(){
   {
     // Wave B: RerouteTransit monotonicity, transit sea-gate loss, unverified isolation,
     // single-endpoint conservation, !tradeable filtering, and R311 quote/shadow integration.
-    auto makeBase=[&](int64_t transitCapFixed,bool landDetour,bool seaDetour){
+    auto makeBase=[&](int64_t transitCapFixed,bool landDetour,bool seaDetour,bool reenter=false){
       auto input=Snapshot();
       input.goods={{0,"transportation","luxury",1,true},{1,"grain","staple",50,false},{2,"local_dummy","staple",50,false}};
       input.goods[0].localOnly=true;
@@ -1579,7 +1596,15 @@ int main(){
         dom->land.push_back({uint32_t(network->connections.size()),srcState?srcState:from,dstState?dstState:to,rail?4u:2u,key,true});
         if(rail)dom->builtRails.push_back(dom->land.back());
       };
-      link(100,300,true);link(300,200,true);
+      link(100,300,true);
+      if(reenter){
+        network->points[102]={7,1};network->points[103]={8,1};
+        dom->portAccess.push_back({10,100,{102,103},{{{700000,100000},{800000,100000}}},100000});
+        link(300,102,true,300,100);link(103,200,false,100,200);
+        link(100,400,false);link(400,102,false,400,100);
+        trade->stateCapacities[0].seaAccessFactorFixed=50000;
+        trade->stateCapacities[3].grossInfrastructureFixed=100000;
+      }else link(300,200,true);
       if(landDetour)link(101,200,false,100,200);
       if(seaDetour){link(100,400,false);link(400,200,false);}
       return input;
@@ -1607,6 +1632,13 @@ int main(){
         Check(prevCarried<0 || got+1e-8>=prevCarried,"increasing transit capacity never lowers total carried volume");
         prevCarried=got;
       }
+    }
+    {
+      auto facts=BuildNativeTradeFacts(makeBase(200000,false,false,true));
+      Check(facts && facts->capacity && facts->capacity->flows.size()==1,"two separate ports in the source state");
+      const auto& f=facts->capacity->flows.front();
+      Check(facts->capacity->states.at(100).seaCarried==30 && f.allocated==30 &&
+            f.lostSeaAccess==50 && f.lostTransitCapacity==20,"re-entering the same state charges one sea gate per path");
     }
     // (b) Transit sea-gate detour shortfall is attributed to seaAccessCap.
     {
@@ -1735,6 +1767,8 @@ int main(){
       Check(facts && facts->domestic && facts->capacity,"R311 mixed/pure fixture solved");
       Check(facts->domestic->externalRemainders.at({100,1})[1]==17,
             "externalRemainders preserves sub-milli-order remainder from statePairs");
+      Check(facts->shadowValuation.entries.at({200,1}).originPriceFixed==DomesticPriceFixed(2000000,9000017,10000000),
+            "the mixed origin price includes the precise export remainder");
       Check(facts->domestic->mixedGoods.count({7,{100,200}})==1 &&
             facts->domestic->mixedGoods.count({8,{300,400}})==0 &&
             facts->domestic->buyerShares.count({8,{300,400}})==1 &&
@@ -1759,6 +1793,18 @@ int main(){
             facts->shadowValuation.lots[0].schemes.buyerPaysAllA.feasible &&
             facts->shadowValuation.lots[0].schemes.fixed75_25.feasible,
             "read-only shadow valuation holds accounting identities with simulated state revenue only");
+      for(bool importing:{false,true}){
+        trade->statePairs={{importing?900u:100u,importing?100u:900u,{{1,4000000}}}};
+        trade->groupPairs=trade->statePairs;
+        dom->orders[0].production=importing?20000:100000;
+        dom->orders[1].consumption=60000;
+        auto adjusted=BuildNativeTradeFacts(input);
+        Check(adjusted && adjusted->shadowValuation.entries.contains({200,1}) &&
+              adjusted->shadowValuation.entries.at({200,1}).originPriceFixed==2000000 &&
+              adjusted->shadowValuation.entries.at({200,1}).deliveredMilli==60000 &&
+              adjusted->shadowValuation.entries.at({200,1}).mixedWithInternational,
+              "balanced origin quotes include external orders once without billing international freight");
+      }
       // Fractional sibling lot must not poison confirmed sibling buyer at same origin.
       auto fracDom=std::make_shared<NativeDomesticSources>(*dom);
       fracDom->orders={{100,UINT32_MAX,7,1,100001,0},{200,UINT32_MAX,7,1,0,100000},{201,UINT32_MAX,7,1,0,1}};

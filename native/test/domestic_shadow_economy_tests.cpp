@@ -141,6 +141,9 @@ void TestCoalRailSteelExampleAndExpansion() {
   };
 
   const auto before = runScenario(20.0);
+  const auto fractional = runScenario(20.0005);
+  CHECK(fractional.lots.size() == 2);
+  CHECK(fractional.lots[0].carriedMilli == 20 * kUnit && fractional.lots[1].carriedMilli == 80 * kUnit);
   CHECK(before.advanced);
   CHECK(before.marketConservationErrorMilli == 0);
   CHECK(before.valuation.AllAccountingIdentitiesHold());
@@ -546,6 +549,120 @@ void TestLocalOnlyAndFixedPriceExcluded() {
   CHECK(res.valuation.readOnly);
 }
 
+void TestShipmentAndReceiptRegressions() {
+  ShadowEconomyInput base;
+  base.worldEpoch = 1;
+  base.hour = 168;
+  base.goods = {MakeGood(0, "coal", 30)};
+  base.states = {MakeState(1, 10), MakeState(2, 10)};
+  base.orders = {MakeOrder(1, 10, 0, 100 * kUnit, 0), MakeOrder(2, 10, 0, 0, 100 * kUnit)};
+  base.orders[0].originPriceOverrideFixed = 30 * kPound;
+  base.legs = {MakeLeg(1, 1, 2, ShadowTransportMode::Rail, 1.0, 1000.0, 2.0, 0, 101, true)};
+  {
+    auto in = base;
+    auto cfg = UnitWeightConfig();
+    cfg.goodsOverrides["coal"].transitLossRatePerWeek = 0.10;
+    in.orders[1].budget.maxBuyerLandedPerUnitFixed = 34 * kPound;
+    in.legs[0].transitWeeksOverride = 1;
+    in.legs[0].ratePerCapacityPerDistanceOverride = 4.0;
+    const auto sent = EvaluateDomesticShadowWeek(cfg, in, {});
+    CHECK(sent.nextState.inTransit.size() == 1 && sent.valuation.AllAccountingIdentitiesHold());
+    CHECK(sent.valuation.entries.at({2, 0}).deliveredMilli == 0);
+    CHECK(sent.lots[0].schemes.dynamicC.buyerPaidFixed == 90 * 34 * kPound);
+    CHECK(!sent.lots[0].schemes.buyerPaysAllA.feasible);
+    in.legs.clear();
+    in.orders[0].localProductionMilli = 0;
+    for (int week : {2, 4}) {
+      in.hour = 168 * week;
+      const auto received = EvaluateDomesticShadowWeek(cfg, in, sent.nextState);
+      const auto& entry = received.valuation.entries.at({2, 0});
+      CHECK(received.marketConservationErrorMilli == 0);
+      CHECK(entry.deliveredMilli == 90 * kUnit && entry.landedUnitPriceFixed == 34 * kPound);
+      CHECK(received.inventoryReports.back().domesticTransitLossMilli == 10 * kUnit);
+      CHECK(received.nextState.lockedContracts.empty() && received.valuation.carrierRevenueByBuildingFixed.empty());
+    }
+    // Expensive fast road beats a slower rail link, with or without a landed price cap.
+    in = base;
+    in.legs[0].transitWeeksOverride = 2;
+    in.legs.push_back(MakeLeg(2, 1, 2, ShadowTransportMode::Road, 1.0, 100.0, 5.0, 0, 102, true));
+    for (int cap : {34, 50}) {
+      in.orders[1].budget.maxBuyerLandedPerUnitFixed = cap * kPound;
+      const auto routed = EvaluateDomesticShadowWeek(cfg, in, {});
+      CHECK(routed.lots.size() == 1 && routed.lots[0].legs[0].edgeId == 2);
+      CHECK(routed.valuation.entries.at({2, 0}).landedUnitPriceFixed == 3250000);
+    }
+  }
+  {
+    auto in = base;
+    in.orders[0].budget.maxSellerFeeContributionFixed = 0;
+    in.orders[1].budget.extraBuyerFeeBudgetFixed = 100 * kPound;
+    const auto partial = EvaluateDomesticShadowWeek(UnitWeightConfig(), in, {});
+    CHECK(partial.inventoryReports.back().domesticArrivedMilli == 50 * kUnit);
+    CHECK(partial.inventoryReports.back().unmetBudgetMilli == 50 * kUnit);
+    CHECK(partial.inventoryReports.back().unmetTransportMilli == 0);
+    CHECK(partial.valuation.carrierRevenueByBuildingFixed.at(101) == 100 * kPound);
+    CHECK(partial.valuation.AllAccountingIdentitiesHold() && partial.marketConservationErrorMilli == 0);
+    for (const auto& lot : partial.lots) CHECK(!lot.blockedByBudget || lot.carriedMilli == 0);
+    in.orders[0].localProductionMilli = 80 * kUnit;
+    const auto scarce = EvaluateDomesticShadowWeek(UnitWeightConfig(), in, {});
+    CHECK(scarce.inventoryReports.back().unmetBudgetMilli == 30 * kUnit);
+    CHECK(scarce.inventoryReports.back().unmetSourceMilli == 20 * kUnit);
+    const auto reserved = EvaluateDomesticShadowWeek(UnitWeightConfig(2), in, {});
+    CHECK(reserved.inventoryReports.back().unmetBudgetMilli == 30 * kUnit);
+    CHECK(reserved.inventoryReports.back().unmetSourceMilli == 220 * kUnit);
+  }
+  {
+    auto in = base;
+    const auto cfg = UnitWeightConfig(2);
+    for (auto& o : in.orders) {
+      o.localProductionMilli = 150 * kUnit;
+      o.localConsumptionMilli = 100 * kUnit;
+    }
+    const auto balanced = EvaluateDomesticShadowWeek(cfg, in, {});
+    CHECK(balanced.lots.empty());
+    for (const auto& r : balanced.inventoryReports) {
+      CHECK(r.closingStockMilli == 50 * kUnit && r.unmetSourceMilli == 150 * kUnit);
+    }
+    // Safety reserves may not prevent a neighbour from meeting operating demand.
+    in.orders[1].localProductionMilli = 0;
+    const auto priority = EvaluateDomesticShadowWeek(cfg, in, {});
+    CHECK(priority.inventoryReports.back().actualUsedMilli == 50 * kUnit);
+    CHECK(priority.inventoryReports.front().safetyStockDemandMilli == 200 * kUnit);
+    CHECK(priority.lots.size() == 1);
+    in = base;
+    in.orders[0].localProductionMilli = 1000 * kUnit;
+    in.legs[0].transitWeeksOverride = 2;
+    ShadowEconomyState prev;
+    for (int week = 1; week <= 4; ++week) {
+      in.hour = 168 * week;
+      const auto r = EvaluateDomesticShadowWeek(cfg, in, prev);
+      CHECK(r.marketConservationErrorMilli == 0);
+      if (week == 2) CHECK(r.inventoryReports.back().safetyStockDemandMilli == 0);
+      if (week == 4) CHECK(r.inventoryReports.back().closingStockMilli == 200 * kUnit);
+      prev = r.nextState;
+    }
+  }
+  {
+    auto in = base;
+    in.states.push_back(MakeState(3, 10));
+    in.states.push_back(MakeState(4, 10));
+    for (auto& s : in.states) s.seaAccessFactor = 1.0;
+    in.states[1].stateCapacityLimit = 100.0;
+    in.orders[1] = MakeOrder(3, 10, 0, 0, 60 * kUnit);
+    in.orders.push_back(MakeOrder(4, 10, 0, 0, 40 * kUnit));
+    in.legs.clear();
+    for (uint32_t dst : {2, 3, 4}) {
+      auto leg = MakeLeg(dst, dst == 2 ? 1 : 2, dst, ShadowTransportMode::Coastal,
+                         1.0, 100.0, 2.0, 0, 101, true);
+      leg.usesSeaGate = true;
+      in.legs.push_back(leg);
+    }
+    const auto r = EvaluateDomesticShadowWeek(UnitWeightConfig(), in, {});
+    CHECK(r.valuation.entries.at({3, 0}).deliveredMilli == 60 * kUnit);
+    CHECK(r.valuation.entries.at({4, 0}).deliveredMilli == 40 * kUnit);
+  }
+}
+
 // Regression tests for reviewer-1 (#62) P1 #3-#7 and P2 #10.
 void TestReviewFixesRegressions() {
   const auto cfg = UnitWeightConfig(0);
@@ -704,15 +821,10 @@ void TestReviewFixesRegressions() {
     in.legs.push_back(MakeLeg(1, 1, 3, ShadowTransportMode::Rail, 1.0, 200.0, 4.0, 0, 101, true));
     in.legs.push_back(MakeLeg(2, 2, 3, ShadowTransportMode::Rail, 1.0, 200.0, 2.0, 0, 102, true));
     const auto res = EvaluateDomesticShadowWeek(cfg, in, {});
-    bool fulfilledByAlt = false;
-    bool rejectedCheap = false;
-    for (const auto& lot : res.lots) {
-      if (lot.source == 1 && lot.blockedByBudget) rejectedCheap = true;
-      if (lot.source == 2 && lot.schemes.dynamicC.feasible && lot.carriedMilli == 50 * kUnit) {
-        fulfilledByAlt = true;
-      }
-    }
-    CHECK(rejectedCheap && fulfilledByAlt);
+    // The first mine can offer only 25 units at £24. The other supplies all 50 for less.
+    CHECK(res.lots.size() == 1 && res.lots[0].source == 2);
+    CHECK(res.lots[0].schemes.dynamicC.feasible && res.lots[0].carriedMilli == 50 * kUnit);
+    CHECK(res.inventoryReports.back().unmetBudgetMilli == 0);
   }
 
   // P1 #7: Multi-origin component prorates external demand instead of duplicating k times.
@@ -785,6 +897,7 @@ void TestReviewFixesRegressions() {
     auto trade = std::make_shared<NativeWorldTradeSnapshot>();
     trade->states = {{1, UINT32_MAX, 10}, {2, UINT32_MAX, 10}};
     NativeStateCapacitySnapshot c1; c1.state = 1; c1.hasSeaAccess = true; c1.seaAccessFactorFixed = 0;
+    c1.grossInfrastructureFixed = 2500000;
     NativeStateCapacitySnapshot c2; c2.state = 2; c2.hasSeaAccess = false; c2.seaAccessFactorFixed = 0;
     trade->stateCapacities = {c1, c2};
     auto geom = std::make_shared<NativeSplineNetwork>();
@@ -799,6 +912,10 @@ void TestReviewFixesRegressions() {
     dom->land.push_back(lc);
     NativeShippingLane lane; lane.id = 0x10000005u; lane.kind = 0; lane.fromState = 1; lane.toState = 2;
     lane.travelDistanceFixed = 1234500;
+    lane.provinces = {{1, 2}};
+    dom->shipping.lanes.push_back(lane);
+    lane.id++;
+    lane.provinces.clear();
     dom->shipping.lanes.push_back(lane);
     trade->domestic = dom;
     snap.nativeTrade = trade;
@@ -807,6 +924,8 @@ void TestReviewFixesRegressions() {
     CHECK(adapted.has_value());
     CHECK(adapted->states[0].seaAccessFactor.has_value() && *adapted->states[0].seaAccessFactor == 0.0);
     CHECK(!adapted->states[1].seaAccessFactor.has_value());
+    CHECK(adapted->states[0].stateCapacityLimit == 100.0);
+    CHECK(adapted->states[1].stateCapacityLimit == 0.0);
     CHECK(adapted->legs.size() == 2);
     CHECK(std::abs(adapted->legs[0].distance - 5.0) < 1e-12);
     CHECK(adapted->legs[1].edgeId == ((uint64_t(1) << 63) | uint64_t(0x10000005u)));
@@ -826,6 +945,7 @@ int main() {
   TestPerishableTransitAndStorageConservation();
   TestMapiInvarianceAndSpeedDeterminism();
   TestLocalOnlyAndFixedPriceExcluded();
+  TestShipmentAndReceiptRegressions();
   TestReviewFixesRegressions();
   std::puts("PASS: R308 domestic shadow economy (all proposal examples, invariants, MAPI invariance, speed determinism, review regressions)");
   return 0;

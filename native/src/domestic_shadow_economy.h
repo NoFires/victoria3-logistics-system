@@ -699,8 +699,29 @@ inline ShadowWeekResult EvaluateDomesticShadowWeek(
 
   // Step 1: Receive due in-transit lots (apply compounded transit loss deterministically)
   // and retire settled lockedContracts alongside them.
+  struct Receipt {
+    int64_t quantity = 0;
+    int64_t paid = 0;
+    int64_t marginalFreight = 0;
+    int64_t buyerShare = -1;
+    bool estimated = false;
+    bool simulated = false;
+    bool mixed = false;
+    void Add(int64_t usable, int64_t payment, int64_t freight, int64_t share,
+             bool estimate, bool simulation, bool international) {
+      if (usable <= 0) return;
+      quantity = shadow_detail::SaturatingAddI64(quantity, usable);
+      paid = shadow_detail::SaturatingAddI64(paid, payment);
+      marginalFreight = freight;
+      buyerShare = share;
+      estimated |= estimate;
+      simulated |= simulation;
+      mixed |= international;
+    }
+  };
   std::map<ShadowStateGoodKey, int64_t> openingStock;
-  std::map<ShadowStateGoodKey, int64_t> arrivedMilli;
+  std::map<ShadowStateGoodKey, Receipt> receipts;
+  std::map<ShadowStateGoodKey, int64_t> expectedInbound;
   std::map<ShadowStateGoodKey, int64_t> transitLossMilli;
   std::map<ShadowStateGoodKey, int64_t> shippedMilli;
   int64_t openingInTransitTotal = 0;
@@ -715,15 +736,23 @@ inline ShadowWeekResult EvaluateDomesticShadowWeek(
       continue;
     }
     openingInTransitTotal = shadow_detail::SaturatingAddI64(openingInTransitTotal, lot.quantityMilli);
+    const double rate = ResolveGoodsProfile(gIt->second->key, config).transitLossRatePerWeek;
+    const uint64_t elapsed = lot.arrivalWeek - std::min(lot.arrivalWeek, lot.departWeek);
+    const int64_t loss = ApplyCompoundedTransitLossMilli(lot.quantityMilli, rate, elapsed);
+    const int64_t usable = lot.quantityMilli - loss;
+    const ShadowStateGoodKey dstKey{lot.destination, lot.good};
     if (lot.arrivalWeek <= week) {
-      const double rate = ResolveGoodsProfile(gIt->second->key, config).transitLossRatePerWeek;
-      const uint64_t elapsed = (week >= lot.departWeek) ? (week - lot.departWeek) : 0;
-      const int64_t loss = ApplyCompoundedTransitLossMilli(lot.quantityMilli, rate, elapsed);
-      const ShadowStateGoodKey dstKey{lot.destination, lot.good};
       allKeys.insert(dstKey);
-      arrivedMilli[dstKey] = shadow_detail::SaturatingAddI64(arrivedMilli[dstKey], lot.quantityMilli - loss);
+      const int64_t fee = shadow_detail::SaturatingAddI64(lot.buyerFeeFixed, lot.sellerFeeFixed);
+      const int64_t share = fee > 0
+          ? int64_t((__int128(lot.buyerFeeFixed) * kShadowShareScale + fee / 2) / fee) : -1;
+      const int64_t freight = usable > 0
+          ? int64_t(std::min<__int128>((__int128(fee) * kQuantityScale + usable / 2) / usable, INT64_MAX)) : 0;
+      receipts[dstKey].Add(usable, lot.buyerPaidFixed, freight, share, lot.estimated,
+                           lot.simulatedOnly, lot.mixedWithInternational);
       transitLossMilli[dstKey] = shadow_detail::SaturatingAddI64(transitLossMilli[dstKey], loss);
     } else {
+      expectedInbound[dstKey] = shadow_detail::SaturatingAddI64(expectedInbound[dstKey], usable);
       activeLotIds.insert(lot.lotId);
       stillInTransit.push_back(lot);
     }
@@ -816,12 +845,6 @@ inline ShadowWeekResult EvaluateDomesticShadowWeek(
     bool sellerBudgetLimited = false;
     bool mixed = false;
     bool tradeEligible = false;
-    int64_t deliveredValueWeighted = 0; // sum(carried * buyerPaid / qty)
-    int64_t deliveredQty = 0;
-    int64_t marginalUnitFreight = 0;
-    int64_t buyerShareUsed = -1;
-    bool estimated = false;
-    bool simulatedOnly = false;
   };
   std::map<ShadowStateGoodKey, WorkingNode> nodes;
   std::set<std::pair<uint32_t, uint32_t>> activeMarketGoods;
@@ -870,7 +893,7 @@ inline ShadowWeekResult EvaluateDomesticShadowWeek(
         ? 0
         : (wn.intlImp - wn.intlExp);
     const int64_t open = openingStock[k];
-    const int64_t arr = arrivedMilli[k];
+    const int64_t arr = receipts[k].quantity;
     // Pre-dispatch available resource (never double-counts goods already used locally).
     const int64_t availLocal = shadow_detail::SaturatingAddI64(
         shadow_detail::SaturatingAddI64(open, wn.localProd),
@@ -879,27 +902,22 @@ inline ShadowWeekResult EvaluateDomesticShadowWeek(
         uint64_t(config.stockTargetWeeks), wn.localUseTarget);
     // Current operating gap strictly before safety stock building.
     wn.operatingDemand = std::max<int64_t>(0, shadow_detail::SaturatingAddI64(wn.localUseTarget, -availLocal));
-    // Replenishment replaces raw net demand (ECONOMY_PROPOSAL.md §3 line 109-112).
-    const int64_t grossTarget = shadow_detail::SaturatingAddI64(wn.localUseTarget, targetStock);
-    wn.replenishmentDemand = std::max<int64_t>(0, shadow_detail::SaturatingAddI64(grossTarget, -availLocal));
-    wn.safetyStockDemand = std::max<int64_t>(0, wn.replenishmentDemand - wn.operatingDemand);
+    // Pending receipts can replace safety orders, never today's physical input.
+    wn.safetyStockDemand = std::max<int64_t>(0, targetStock - expectedInbound[k]);
     wn.availExport = std::max<int64_t>(0, shadow_detail::SaturatingAddI64(availLocal, -wn.localUseTarget));
     if (oIt != orderMap.end() && oIt->second.externalSupplyMilliOverride) {
-      wn.availExport = std::max<int64_t>(0, *oIt->second.externalSupplyMilliOverride);
+      wn.availExport = std::clamp<int64_t>(*oIt->second.externalSupplyMilliOverride, 0, wn.availExport);
     }
     if (oIt != orderMap.end() && oIt->second.externalDemandMilliOverride) {
       wn.operatingDemand = std::max<int64_t>(0, *oIt->second.externalDemandMilliOverride);
-      wn.replenishmentDemand = shadow_detail::SaturatingAddI64(wn.operatingDemand, wn.safetyStockDemand);
     }
     wn.remainingExport = wn.availExport;
     wn.remainingOperatingNeed = wn.operatingDemand;
-    wn.remainingSafetyNeed = wn.safetyStockDemand;
 
     wn.tradeEligible = g.tradeable && !g.localOnly && !g.fixedPrice && !g.freightIntermediary &&
                        g.basePriceFixed > 0;
-    if (wn.mixed && wn.tradeEligible) wn.estimated = true;
     nodes.emplace(k, wn);
-    if (wn.tradeEligible && (wn.availExport > 0 || wn.replenishmentDemand > 0)) {
+    if (wn.tradeEligible && (wn.availExport > 0 || wn.operatingDemand > 0 || wn.safetyStockDemand > 0)) {
       activeMarketGoods.insert({s.market, k.good});
     }
   }
@@ -953,7 +971,7 @@ inline ShadowWeekResult EvaluateDomesticShadowWeek(
         : (wn.intlImp - wn.intlExp);
     const int64_t supplyForQuote = std::max<int64_t>(0, shadow_detail::SaturatingAddI64(
         shadow_detail::SaturatingAddI64(openingStock[k], wn.localProd),
-        shadow_detail::SaturatingAddI64(intlDelta, arrivedMilli[k])));
+        shadow_detail::SaturatingAddI64(intlDelta, receipts[k].quantity)));
     int64_t buyForQuote = wn.localUseTarget;
     if (wn.availExport > 0) {
       const uint32_t mkt = stateMap.at(k.state).market;
@@ -992,193 +1010,195 @@ inline ShadowWeekResult EvaluateDomesticShadowWeek(
     if (leg.bidirectional) revAdj[leg.fromState].push_back({i, leg.toState});
   }
 
-  auto legUnitRates = [&](const ShadowRouteLegInput& leg, double capFactor,
-                          double& outRatePerOrder, double& outHandlingPerOrder,
-                          bool& outOpKnown, uint32_t& outTransitWeeks) {
-    const auto& mp = config.Mode(leg.mode);
-    const double rate = leg.ratePerCapacityPerDistanceOverride.value_or(mp.ratePerCapacityPerDistance);
-    const double handling = leg.handlingFeePerCapacityOverride.value_or(mp.fixedHandlingFeeGbp);
-    outRatePerOrder = std::max(0.0, rate) * std::max(0.0, leg.distance) * capFactor;
-    outHandlingPerOrder = std::max(0.0, handling) * capFactor;
-    outOpKnown = leg.operatorKnownOverride.value_or(
-        leg.operatorBuildingHandle != 0 || mp.operatorKnownByDefault);
-    outTransitWeeks = leg.transitWeeksOverride.value_or(mp.transitWeeks);
-  };
-
   struct BestPath {
-    bool found = false;
-    bool blockedByBudget = false;
-    uint32_t source = 0;
-    int64_t expectedLandedPerUnitFixed = INT64_MAX;
+    int64_t budgetShortfall = 0;
+    int64_t expectedLanded = INT64_MAX;
     int64_t totalUnitFreightFixed = 0;
-    int64_t originPriceFixed = 0;
-    int64_t buyerShareFixed = 50000;
-    uint32_t totalTransitWeeks = 0;
-    double bottleneckCapUnits = 0.0;
     std::vector<size_t> legIndices;
+    ShadowLotRecord lot;
   };
 
   auto findCheapestPath = [&](uint32_t market, uint32_t dst, uint32_t goodId,
-                              double capFactor, double transitLossPerWeek,
-                              const std::set<uint32_t>& excludedSources) -> BestPath {
+                              double capFactor, double lossRate, int64_t need) {
     BestPath best;
     const auto& members = stateComponentMembers.at({market, dst});
-    const auto shareIt = compBuyerShare.find({market, members, goodId});
-    const int64_t buyerShare = (shareIt != compBuyerShare.end()) ? shareIt->second : 50000;
-    const auto dstOrderIt = orderMap.find({dst, goodId});
-    const bool hasMaxLanded =
-        dstOrderIt != orderMap.end() && dstOrderIt->second.budget.maxBuyerLandedPerUnitFixed.has_value();
-    const int64_t maxLandedVal =
-        hasMaxLanded ? *dstOrderIt->second.budget.maxBuyerLandedPerUnitFixed : 0;
+    const double minimum = ComputeCapacityUnits(1, capFactor);
+    if (minimum <= 0 || stateRemCap[dst] <= 0 || stateRemCap[dst] + 1e-12 < minimum ||
+        std::none_of(members.begin(), members.end(), [&](uint32_t sid) {
+          auto it = nodes.find({sid, goodId});
+          return sid != dst && it != nodes.end() && it->second.remainingExport > 0;
+        })) return best;
+    const int64_t share = compBuyerShare.at({market, members, goodId});
+    const auto& buyer = nodes.at({dst, goodId});
+    const ShadowBudgetInput unlimited;
+    auto budget = [&](uint32_t sid) -> const ShadowBudgetInput& {
+      auto it = orderMap.find({sid, goodId});
+      return it == orderMap.end() ? unlimited : it->second.budget;
+    };
+    const auto& buyerBounds = budget(dst);
 
-    // Reverse Dijkstra from dst over physical states (O((V+E) log V)).
-    struct QueueItem {
-      double cost = 0.0;
-      uint32_t weeks = 0;
-      uint32_t node = 0;
-      bool operator>(const QueueItem& o) const {
-        if (std::abs(cost - o.cost) > 1e-12) return cost > o.cost;
-        if (weeks != o.weeks) return weeks > o.weeks;
-        return node > o.node;
+    // Reverse search. For perishable cargo a costlier but faster route may be
+    // the only affordable one. Keep bounded, non-dominated cost/time labels.
+    struct Label {
+      double cost;
+      uint32_t weeks, node;
+      size_t edge, next;
+      double capacity;
+      bool operator>(const Label& b) const {
+        return std::tie(cost, weeks, node, edge, next) > std::tie(b.cost, b.weeks, b.node, b.edge, b.next);
       }
     };
-    std::map<uint32_t, double> distCost;
-    std::map<uint32_t, uint32_t> distWeeks;
-    std::map<uint32_t, std::pair<uint32_t, size_t>> prev; // node -> {nextTowardsDst, legIdx}
-    std::priority_queue<QueueItem, std::vector<QueueItem>, std::greater<QueueItem>> pq;
-    distCost[dst] = 0.0;
-    distWeeks[dst] = 0;
-    pq.push({0.0, 0, dst});
-
+    std::vector<Label> labels;
+    std::map<uint32_t, std::pair<uint32_t, uint32_t>> visits; // count, fastest so far
+    std::map<uint32_t, int64_t> blockedSupply;
+    const uint32_t limit = lossRate > 0.0 ? 8 : 1;
+    std::priority_queue<Label, std::vector<Label>, std::greater<Label>> pq;
+    pq.push({0, 0, dst, 0, 0, stateRemCap[dst]});
     while (!pq.empty()) {
       const auto cur = pq.top();
       pq.pop();
-      if (cur.cost > distCost[cur.node] + 1e-12) continue;
-      if (cur.node != dst && stateRemCap[cur.node] <= 1e-12) continue;
-      auto adjIt = revAdj.find(cur.node);
-      if (adjIt == revAdj.end()) continue;
-      for (const auto& ae : adjIt->second) {
-        const size_t i = ae.legIdx;
-        const auto& leg = sortedLegs[i];
-        if (legRemCap[i] <= 1e-12) continue;
-        const uint32_t u = ae.from;
-        auto fu = stateMap.find(u);
-        auto fc = stateMap.find(cur.node);
-        if (fu == stateMap.end() || fc == stateMap.end()) continue;
-        if (fu->second.market != market || fc->second.market != market) continue;
-        if (fu->second.grossInfraFallback || fc->second.grossInfraFallback) continue;
-        if (leg.usesSeaGate && (!seaEligible(fu->second) || !seaEligible(fc->second) ||
-                                (stateSeaRemCap.count(u) && stateSeaRemCap[u] <= 1e-12) ||
-                                (stateSeaRemCap.count(cur.node) && stateSeaRemCap[cur.node] <= 1e-12))) continue;
-        if (stateRemCap[u] <= 1e-12) continue;
-
-        double rate = 0.0, handling = 0.0;
-        bool opKnown = false;
-        uint32_t wks = 0;
-        legUnitRates(leg, capFactor, rate, handling, opKnown, wks);
-        const double nc = cur.cost + rate + handling;
-        const uint32_t nw = cur.weeks + wks;
-        auto it = distCost.find(u);
-        const bool better = (it == distCost.end()) || (nc + 1e-12 < it->second) ||
-                            (std::abs(nc - it->second) <= 1e-12 &&
-                             (nw < distWeeks[u] || (nw == distWeeks[u] && i < prev[u].second)));
-        if (better) {
-          distCost[u] = nc;
-          distWeeks[u] = nw;
-          prev[u] = {cur.node, i};
-          pq.push({nc, nw, u});
+      auto& [count, fastest] = visits[cur.node];
+      if (count >= limit || (count && fastest <= cur.weeks)) continue;
+      ++count;
+      fastest = cur.weeks;
+      const size_t index = labels.size();
+      labels.push_back(cur);
+      if (auto it = revAdj.find(cur.node); it != revAdj.end()) {
+        for (const auto& ae : it->second) {
+          const auto& leg = sortedLegs[ae.legIdx];
+          const uint32_t u = ae.from;
+          if (stateMap.at(u).market != market) continue;
+          double cap = std::min({cur.capacity, stateRemCap[u], legRemCap[ae.legIdx]});
+          if (leg.usesSeaGate) {
+            if (!seaEligible(stateMap.at(u)) || !seaEligible(stateMap.at(cur.node))) continue;
+            cap = std::min({cap, stateSeaRemCap.at(u), stateSeaRemCap.at(cur.node)});
+          }
+          if (cap <= 0 || cap + 1e-12 < minimum) continue;
+          const auto& mode = config.Mode(leg.mode);
+          const uint32_t weeks = leg.transitWeeksOverride.value_or(mode.transitWeeks);
+          if (weeks > UINT32_MAX - cur.weeks) continue;
+          const auto& [n, t] = visits[u];
+          if (n >= limit || (n && t <= cur.weeks + weeks)) continue;
+          const double rate = leg.ratePerCapacityPerDistanceOverride.value_or(mode.ratePerCapacityPerDistance);
+          const double handling = leg.handlingFeePerCapacityOverride.value_or(mode.fixedHandlingFeeGbp);
+          const double cost = cur.cost + (std::max(0.0, rate * leg.distance) + std::max(0.0, handling)) * capFactor;
+          if (std::isfinite(cost)) pq.push({cost, cur.weeks + weeks, u, ae.legIdx, index, cap});
         }
       }
-    }
-
-    for (uint32_t src : members) {
-      if (src == dst || excludedSources.count(src)) continue;
-      auto snIt = nodes.find({src, goodId});
-      if (snIt == nodes.end() || snIt->second.remainingExport <= 0 || snIt->second.originPriceFixed <= 0) {
-        continue;
-      }
-      auto dcIt = distCost.find(src);
-      if (dcIt == distCost.end()) continue;
-      const uint32_t wks = distWeeks[src];
-      const double survive = std::pow(1.0 - transitLossPerWeek, double(wks));
-      if (!std::isfinite(survive) || survive <= 1e-9) continue;
-
-      const int64_t unitFreight = shadow_detail::RoundGbpToFixed(dcIt->second);
-      const int64_t buyerUnitFreight = int64_t((__int128(buyerShare) * unitFreight + 50000) / 100000);
-      const int64_t rawBuyerUnit = snIt->second.originPriceFixed + buyerUnitFreight;
-      // Expected buyer expenditure divided by expected usable arrived quantity (loss-adjusted).
-      const int64_t landed = int64_t(std::llround(double(rawBuyerUnit) / survive));
-      const auto srcOrderIt = orderMap.find({src, goodId});
-      const bool sellerFloorBound =
-          srcOrderIt != orderMap.end() && srcOrderIt->second.budget.minSellerNetPerUnitFixed.has_value();
-      const int64_t sellerMin = sellerFloorBound ? *srcOrderIt->second.budget.minSellerNetPerUnitFixed : 0;
-      if (sellerFloorBound && snIt->second.originPriceFixed < sellerMin) {
-        best.blockedByBudget = true;
-        continue;
-      }
-      const int64_t sellerRoom = std::max<int64_t>(0, snIt->second.originPriceFixed - sellerMin);
-      if (hasMaxLanded) {
-        const int64_t buyerMaxRaw = int64_t(std::floor(double(maxLandedVal) * survive + 1e-9));
-        // Under adjustable dynamic C, seller can absorb up to sellerRoom of unitFreight.
-        const int64_t minRawBuyerUnit =
-            snIt->second.originPriceFixed + std::max<int64_t>(0, unitFreight - sellerRoom);
-        const int64_t minLanded = int64_t(std::llround(double(minRawBuyerUnit) / survive));
-        if (minLanded > maxLandedVal) {
-          best.blockedByBudget = true;
-          continue;
-        }
-        const int64_t buyerRoom = std::max<int64_t>(0, buyerMaxRaw - snIt->second.originPriceFixed);
-        if (buyerRoom < INT64_MAX - sellerRoom && unitFreight > sellerRoom + buyerRoom) {
-          best.blockedByBudget = true;
-          continue;
-        }
+      const auto sIt = nodes.find({cur.node, goodId});
+      if (cur.node == dst || sIt == nodes.end()) continue;
+      const auto& seller = sIt->second;
+      if (seller.remainingExport <= 0 || seller.originPriceFixed <= 0) continue;
+      const auto& sellerBounds = budget(cur.node);
+      const int64_t desired = std::min(need, seller.remainingExport);
+      const double reqCap = ComputeCapacityUnits(desired, capFactor);
+      ShadowCarrierAllocation alloc;
+      alloc.carriedMilli = desired;
+      if (cur.capacity + 1e-12 < reqCap) {
+        alloc = AllocateCarriedMilliDeterministic({{state.nextLotId, desired, reqCap, cur.capacity}}).front();
+        if (alloc.skipped || alloc.carriedMilli <= 0) continue;
       }
 
-      // Reconstruct bottleneck capacity along the selected route (including sea gates).
+      // Use the same rounded receipts and surviving quantity for the budget
+      // check, route comparison and eventual settlement.
+      ShadowLotRecord candidate;
+      candidate.simulatedOnly = false;
       std::vector<size_t> path;
-      double capLim = std::min(stateRemCap[src], stateRemCap[dst]);
-      uint32_t cur = src;
-      bool cycle = false;
-      std::set<uint32_t> seen{src};
-      while (cur != dst) {
-        auto pit = prev.find(cur);
-        if (pit == prev.end()) { cycle = true; break; }
-        const size_t li = pit->second.second;
-        const uint32_t nxt = pit->second.first;
-        if (!seen.insert(nxt).second) { cycle = true; break; }
-        path.push_back(li);
-        capLim = std::min(capLim, legRemCap[li]);
-        if (sortedLegs[li].usesSeaGate) {
-          if (stateSeaRemCap.count(cur)) capLim = std::min(capLim, stateSeaRemCap[cur]);
-          if (stateSeaRemCap.count(nxt)) capLim = std::min(capLim, stateSeaRemCap[nxt]);
-        }
-        if (nxt != dst) capLim = std::min(capLim, stateRemCap[nxt]);
-        cur = nxt;
+      for (size_t i = index; i != 0; i = labels[i].next) {
+        const auto& hop = labels[i];
+        const auto& leg = sortedLegs[hop.edge];
+        const auto& mode = config.Mode(leg.mode);
+        const bool known = leg.operatorKnownOverride.value_or(leg.operatorBuildingHandle != 0 ||
+                                                               mode.operatorKnownByDefault);
+        path.push_back(hop.edge);
+        candidate.legs.push_back({leg.edgeId, hop.node, labels[hop.next].node, leg.mode, leg.distance,
+                                  0, 0, 0, known ? leg.operatorBuildingHandle : 0, known, !known});
+        candidate.simulatedOnly |= !known;
       }
-      if (cycle || path.empty() || capLim <= 1e-12) continue;
-
-      const bool better = !best.found ||
-                          (landed < best.expectedLandedPerUnitFixed) ||
-                          (landed == best.expectedLandedPerUnitFixed && wks < best.totalTransitWeeks) ||
-                          (landed == best.expectedLandedPerUnitFixed && wks == best.totalTransitWeeks &&
-                           src < best.source);
-      if (better) {
-        best.found = true;
-        best.source = src;
-        best.expectedLandedPerUnitFixed = landed;
-        best.totalUnitFreightFixed = unitFreight;
-        best.originPriceFixed = snIt->second.originPriceFixed;
-        best.buyerShareFixed = buyerShare;
-        best.totalTransitWeeks = wks;
-        best.bottleneckCapUnits = capLim;
-        best.legIndices = std::move(path);
+      int64_t usable = 0, buyerBudget = 0, sellerCosts = 0;
+      auto quote = [&](int64_t q) {
+        const double used = ComputeCapacityUnits(q, capFactor);
+        candidate.totalFeeFixed = 0;
+        for (size_t i = 0; i < path.size(); ++i) {
+          auto& rec = candidate.legs[i];
+          const auto& leg = sortedLegs[path[i]];
+          const auto& mode = config.Mode(leg.mode);
+          rec.capacityUsed = used;
+          rec.feeFixed = shadow_detail::FeeForCapacityFixed(
+              used, leg.ratePerCapacityPerDistanceOverride.value_or(mode.ratePerCapacityPerDistance),
+              leg.distance, leg.handlingFeePerCapacityOverride.value_or(mode.fixedHandlingFeeGbp),
+              &rec.handlingFeeFixed);
+          if (rec.feeFixed > INT64_MAX - rec.handlingFeeFixed ||
+              rec.TotalFeeFixed() > INT64_MAX - candidate.totalFeeFixed) return false;
+          candidate.totalFeeFixed += rec.TotalFeeFixed();
+        }
+        usable = q - ApplyCompoundedTransitLossMilli(q, lossRate, cur.weeks);
+        if (usable <= 0) return false;
+        const __int128 value = (__int128(q) * seller.originPriceFixed + kQuantityScale / 2) / kQuantityScale;
+        if (value <= 0 || value > INT64_MAX) return false;
+        buyerBudget = shadow_detail::ClampBudgetForUnitBounds(
+            usable, int64_t(value), true, buyerBounds, buyer.buyerExtraFeeRem);
+        sellerCosts = shadow_detail::ClampBudgetForUnitBounds(
+            q, int64_t(value), false, sellerBounds, seller.sellerExtraFeeRem);
+        return QuoteFreight({q, seller.originPriceFixed, candidate.totalFeeFixed,
+                             buyerBudget, sellerCosts, share, true}).has_value();
+      };
+      int64_t q = alloc.carriedMilli;
+      if (!quote(q)) {
+        if (usable <= 0) continue;
+        // Count the available supply once, even if several routes fail the same budget.
+        auto& blocked = blockedSupply[cur.node];
+        blocked = std::max(blocked, q);
+        if (!buyer.buyerBudgetLimited && !seller.sellerBudgetLimited) continue;
+        // A fixed weekly fee pool may fund a smaller lot. Probe whole milli-orders only.
+        int64_t lo = 0, hi = q;
+        while (hi - lo > 1) {
+          const int64_t mid = lo + (hi - lo) / 2;
+          if (quote(mid)) lo = mid;
+          else hi = mid;
+        }
+        if (!lo || !quote(lo)) continue;
+        q = lo;
+      }
+      candidate.schemes = CompareFreightSchemes(q, seller.originPriceFixed, candidate.totalFeeFixed,
+                                                 buyerBudget, sellerCosts, share);
+      const auto& bill = candidate.schemes.dynamicC;
+      if (!bill.feasible) continue;
+      const int64_t landed = int64_t(std::min<__int128>(
+          (__int128(bill.buyerPaidFixed) * kQuantityScale + usable / 2) / usable, INT64_MAX));
+      const uint64_t arrival = week + cur.weeks;
+      if (best.lot.carriedMilli > 0 && std::tie(landed, arrival, cur.node) >=
+          std::tie(best.expectedLanded, best.lot.arrivalWeek, best.lot.source)) continue;
+      candidate.market = market;
+      candidate.good = goodId;
+      candidate.source = cur.node;
+      candidate.destination = dst;
+      candidate.departWeek = week;
+      candidate.arrivalWeek = arrival;
+      candidate.orderedMilli = desired;
+      candidate.carriedMilli = q;
+      candidate.fractionalRemainderMilli = alloc.fractionalRemainderMilli;
+      candidate.originPriceFixed = seller.originPriceFixed;
+      candidate.dynamicBuyerShareFixed = share;
+      candidate.capacityFactor = capFactor;
+      candidate.rounded = alloc.rounded;
+      candidate.mixedWithInternational = seller.mixed || buyer.mixed;
+      candidate.estimated = candidate.mixedWithInternational || candidate.rounded || candidate.simulatedOnly;
+      best.expectedLanded = landed;
+      best.budgetShortfall = alloc.carriedMilli - q;
+      best.totalUnitFreightFixed = shadow_detail::RoundGbpToFixed(cur.cost);
+      best.legIndices = std::move(path);
+      best.lot = std::move(candidate);
+    }
+    if (best.lot.carriedMilli == 0) {
+      for (const auto& [sid, blocked] : blockedSupply) {
+        best.budgetShortfall += std::min(need - best.budgetShortfall, blocked);
       }
     }
     return best;
   };
 
   // Step 4: Multi-round sourcing & carriage allocation.
-  // Phase 0 serves operating demand first; Phase 1 serves remaining safety-stock replenishment.
   auto dispatchPhase = [&](bool safetyStockPass) {
     for (const auto& [market, goodId] : activeMarketGoods) {
       const auto& g = *goodMap.at(goodId);
@@ -1188,144 +1208,33 @@ inline ShadowWeekResult EvaluateDomesticShadowWeek(
         auto dIt = nodes.find({dst, goodId});
         if (dIt == nodes.end()) continue;
         auto& dstNode = dIt->second;
+        // Reopening an unfilled operating order as safety stock counts the same blocked supply twice.
+        if (safetyStockPass && dstNode.remainingOperatingNeed > 0) continue;
         int64_t& need = safetyStockPass ? dstNode.remainingSafetyNeed : dstNode.remainingOperatingNeed;
-        std::set<uint32_t> excludedSources;
         for (uint32_t round = 0; need > 0 && round < config.maxRerouteRounds; ++round) {
-          const auto best = findCheapestPath(
-              market, dst, goodId, capFactor, prof.transitLossRatePerWeek, excludedSources);
-          if (!best.found) {
-            if (best.blockedByBudget) dstNode.unmetBudget = shadow_detail::SaturatingAddI64(dstNode.unmetBudget, need);
-            break;
+          auto best = findCheapestPath(market, dst, goodId, capFactor, prof.transitLossRatePerWeek, need);
+          auto& lot = best.lot;
+          const int64_t carriedMilli = lot.carriedMilli;
+          if (carriedMilli <= 0 || round + 1 == config.maxRerouteRounds) {
+            dstNode.unmetBudget = shadow_detail::SaturatingAddI64(dstNode.unmetBudget, best.budgetShortfall);
           }
-          auto& srcNode = nodes.at({best.source, goodId});
-          const int64_t desiredMilli = std::min(need, srcNode.remainingExport);
-          if (desiredMilli <= 0) break;
-
-          const double reqCap = ComputeCapacityUnits(desiredMilli, capFactor);
-          int64_t carriedMilli = desiredMilli;
-          double fracRem = 0.0;
-          bool rounded = false;
-          if (best.bottleneckCapUnits < reqCap - 1e-12) {
-            const auto alloc = AllocateCarriedMilliDeterministic(
-                {{state.nextLotId, desiredMilli, reqCap, best.bottleneckCapUnits}});
-            if (alloc.empty() || alloc[0].skipped || alloc[0].carriedMilli <= 0) break;
-            carriedMilli = alloc[0].carriedMilli;
-            fracRem = alloc[0].fractionalRemainderMilli;
-            rounded = alloc[0].rounded;
-          }
-
-          // Compute exact per-leg receipts for carriedMilli.
-          const double usedCap = ComputeCapacityUnits(carriedMilli, capFactor);
-          std::vector<ShadowLegReceipt> receipts;
-          int64_t totalFeeFixed = 0;
-          bool anySimulated = false;
-          uint32_t curNode = best.source;
-          for (size_t li : best.legIndices) {
-            const auto& leg = sortedLegs[li];
-            const uint32_t nxtNode = (leg.fromState == curNode) ? leg.toState : leg.fromState;
-            const auto& mp = config.Mode(leg.mode);
-            const double rate = leg.ratePerCapacityPerDistanceOverride.value_or(mp.ratePerCapacityPerDistance);
-            const double handling = leg.handlingFeePerCapacityOverride.value_or(mp.fixedHandlingFeeGbp);
-            const bool opKnown = leg.operatorKnownOverride.value_or(
-                leg.operatorBuildingHandle != 0 || mp.operatorKnownByDefault);
-            int64_t handlingFixed = 0;
-            const int64_t feeFixed = shadow_detail::FeeForCapacityFixed(
-                usedCap, rate, leg.distance, handling, &handlingFixed);
-            ShadowLegReceipt rec;
-            rec.edgeId = leg.edgeId;
-            rec.fromState = curNode;
-            rec.toState = nxtNode;
-            rec.mode = leg.mode;
-            rec.distance = leg.distance;
-            rec.capacityUsed = usedCap;
-            rec.feeFixed = feeFixed;
-            rec.handlingFeeFixed = handlingFixed;
-            rec.operatorBuildingHandle = opKnown ? leg.operatorBuildingHandle : 0;
-            rec.operatorKnown = opKnown;
-            rec.simulatedOnly = !opKnown;
-            anySimulated = anySimulated || rec.simulatedOnly;
-            totalFeeFixed = shadow_detail::SaturatingAddI64(totalFeeFixed, rec.TotalFeeFixed());
-            receipts.push_back(rec);
-            curNode = nxtNode;
-          }
-
-          const __int128 goods128 =
-              (__int128(carriedMilli) * best.originPriceFixed + kQuantityScale / 2) / kQuantityScale;
-          const int64_t goodsFixed = int64_t(std::clamp<__int128>(goods128, 0, INT64_MAX));
-          const ShadowBudgetInput emptyBudget;
-          const auto dOrd = orderMap.find({dst, goodId});
-          const auto sOrd = orderMap.find({best.source, goodId});
-          const int64_t buyerBudget = shadow_detail::ClampBudgetForUnitBounds(
-              carriedMilli, goodsFixed, true,
-              dOrd != orderMap.end() ? dOrd->second.budget : emptyBudget,
-              dstNode.buyerExtraFeeRem);
-          const int64_t sellerCosts = shadow_detail::ClampBudgetForUnitBounds(
-              carriedMilli, goodsFixed, false,
-              sOrd != orderMap.end() ? sOrd->second.budget : emptyBudget,
-              srcNode.sellerExtraFeeRem);
-
-          ShadowLotRecord lot;
+          if (carriedMilli <= 0) break;
           lot.lotId = state.nextLotId++;
-          lot.market = market;
-          lot.good = goodId;
-          lot.source = best.source;
-          lot.destination = dst;
-          lot.departWeek = week;
-          lot.arrivalWeek = week + best.totalTransitWeeks;
-          lot.orderedMilli = desiredMilli;
-          lot.carriedMilli = carriedMilli;
-          lot.fractionalRemainderMilli = fracRem;
-          lot.originPriceFixed = best.originPriceFixed;
-          lot.totalFeeFixed = totalFeeFixed;
-          lot.dynamicBuyerShareFixed = best.buyerShareFixed;
-          lot.capacityFactor = capFactor;
-          lot.rounded = rounded;
-          lot.mixedWithInternational = srcNode.mixed || dstNode.mixed;
-          lot.simulatedOnly = anySimulated;
-          lot.estimated = lot.mixedWithInternational || rounded || anySimulated;
-          lot.legs = std::move(receipts);
-          lot.schemes = CompareFreightSchemes(
-              carriedMilli, best.originPriceFixed, totalFeeFixed,
-              buyerBudget, sellerCosts, best.buyerShareFixed);
-
-          if (!lot.schemes.dynamicC.feasible) {
-            lot.blockedByBudget = true;
-            lot.note = lot.schemes.dynamicC.reason;
-            excludedSources.insert(best.source);
-            res.lots.push_back(std::move(lot));
-            continue;
-          }
-
-          // Commit capacity deductions, locked budgets, shipment, and transit record.
-          uint32_t midSea = best.source;
-          for (size_t li : best.legIndices) {
-            if (std::isfinite(legRemCap[li])) legRemCap[li] = std::max(0.0, legRemCap[li] - usedCap);
-            const auto& leg = sortedLegs[li];
-            const uint32_t nxt = (leg.fromState == midSea) ? leg.toState : leg.fromState;
-            if (leg.usesSeaGate) {
-              if (stateSeaRemCap.count(midSea) && std::isfinite(stateSeaRemCap[midSea])) {
-                stateSeaRemCap[midSea] = std::max(0.0, stateSeaRemCap[midSea] - usedCap);
-              }
-              if (stateSeaRemCap.count(nxt) && std::isfinite(stateSeaRemCap[nxt])) {
-                stateSeaRemCap[nxt] = std::max(0.0, stateSeaRemCap[nxt] - usedCap);
-              }
+          auto& srcNode = nodes.at({lot.source, goodId});
+          const double usedCap = ComputeCapacityUnits(carriedMilli, capFactor);
+          // A through port is shared by its two adjacent sea legs.
+          bool previousSea = false;
+          stateRemCap[lot.source] -= usedCap;
+          for (size_t i = 0; i < best.legIndices.size(); ++i) {
+            const size_t li = best.legIndices[i];
+            const auto& leg = lot.legs[i];
+            legRemCap[li] = std::max(0.0, legRemCap[li] - usedCap);
+            stateRemCap[leg.toState] = std::max(0.0, stateRemCap[leg.toState] - usedCap);
+            if (sortedLegs[li].usesSeaGate) {
+              if (!previousSea) stateSeaRemCap[leg.fromState] -= usedCap;
+              stateSeaRemCap[leg.toState] -= usedCap;
             }
-            midSea = nxt;
-          }
-          if (std::isfinite(stateRemCap[best.source])) {
-            stateRemCap[best.source] = std::max(0.0, stateRemCap[best.source] - usedCap);
-          }
-          if (std::isfinite(stateRemCap[dst])) {
-            stateRemCap[dst] = std::max(0.0, stateRemCap[dst] - usedCap);
-          }
-          uint32_t mid = best.source;
-          for (size_t li : best.legIndices) {
-            const auto& leg = sortedLegs[li];
-            const uint32_t nxt = (leg.fromState == mid) ? leg.toState : leg.fromState;
-            if (nxt != dst && std::isfinite(stateRemCap[nxt])) {
-              stateRemCap[nxt] = std::max(0.0, stateRemCap[nxt] - usedCap);
-            }
-            mid = nxt;
+            previousSea = sortedLegs[li].usesSeaGate;
           }
 
           const auto& dc = lot.schemes.dynamicC;
@@ -1337,19 +1246,12 @@ inline ShadowWeekResult EvaluateDomesticShadowWeek(
           }
           srcNode.remainingExport -= carriedMilli;
           need -= carriedMilli;
-          shippedMilli[{best.source, goodId}] += carriedMilli;
-
-          dstNode.deliveredQty = shadow_detail::SaturatingAddI64(dstNode.deliveredQty, carriedMilli);
-          dstNode.deliveredValueWeighted = shadow_detail::SaturatingAddI64(dstNode.deliveredValueWeighted, dc.buyerPaidFixed);
-          dstNode.marginalUnitFreight = best.totalUnitFreightFixed;
-          dstNode.buyerShareUsed = dc.buyerShareEffectiveFixed;
-          dstNode.estimated = dstNode.estimated || lot.estimated;
-          dstNode.simulatedOnly = dstNode.simulatedOnly || lot.simulatedOnly;
+          shippedMilli[{lot.source, goodId}] += carriedMilli;
 
           if (lot.arrivalWeek <= week) {
-            const int64_t loss = ApplyLossRateMilli(carriedMilli, 0.0); // same-week immediate delivery
-            arrivedMilli[{dst, goodId}] += (carriedMilli - loss);
-            transitLossMilli[{dst, goodId}] += loss;
+            receipts[{dst, goodId}].Add(carriedMilli, dc.buyerPaidFixed, best.totalUnitFreightFixed,
+                                        dc.buyerShareEffectiveFixed, lot.estimated,
+                                        lot.simulatedOnly, lot.mixedWithInternational);
           } else {
             state.inTransit.push_back(ShadowInTransitLot{
                 lot.lotId, lot.market, lot.good, lot.source, lot.destination,
@@ -1377,6 +1279,15 @@ inline ShadowWeekResult EvaluateDomesticShadowWeek(
     }
   };
   dispatchPhase(false); // operating demand first
+  // Reserve local stock only after all operating orders. A state cannot sell
+  // the same surplus it is currently trying to replenish.
+  for (auto& [k, wn] : nodes) {
+    const int64_t target = shadow_detail::SaturatingMulNonNegI64(config.stockTargetWeeks, wn.localUseTarget);
+    wn.safetyStockDemand = std::max<int64_t>(0, wn.safetyStockDemand - wn.remainingExport);
+    wn.replenishmentDemand = shadow_detail::SaturatingAddI64(wn.operatingDemand, wn.safetyStockDemand);
+    wn.remainingSafetyNeed = wn.safetyStockDemand;
+    wn.remainingExport = std::max<int64_t>(0, wn.remainingExport - target);
+  }
   dispatchPhase(true);  // safety stock replenishment second
 
   // Step 5: Compute actual usage, storage loss, closing stock, output caps & conservation check.
@@ -1402,7 +1313,8 @@ inline ShadowWeekResult EvaluateDomesticShadowWeek(
         ? 0
         : (wn.intlImp - wn.intlExp);
     const int64_t open = openingStock[k];
-    const int64_t arr = arrivedMilli[k];
+    const auto& receipt = receipts[k];
+    const int64_t arr = receipt.quantity;
     const int64_t ship = shippedMilli[k];
     const int64_t rawAvailForUse = shadow_detail::SaturatingAddI64(
         shadow_detail::SaturatingAddI64(open, wn.localProd),
@@ -1430,17 +1342,17 @@ inline ShadowWeekResult EvaluateDomesticShadowWeek(
     }
 
     // Separate unmet source vs transport gap (excluding budget-blocked lots already tracked).
-    const int64_t remainingNeed = wn.remainingOperatingNeed + wn.remainingSafetyNeed;
+    const int64_t remainingNeed = shadow_detail::SaturatingAddI64(wn.remainingOperatingNeed, wn.remainingSafetyNeed);
     if (remainingNeed > 0) {
       int64_t marketSpareSupply = 0;
       for (uint32_t sid : marketStates[s.market]) {
         if (sid == k.state) continue;
         if (auto it = nodes.find({sid, k.good}); it != nodes.end()) {
-          marketSpareSupply += it->second.remainingExport;
+          marketSpareSupply = shadow_detail::SaturatingAddI64(marketSpareSupply, it->second.remainingExport);
         }
       }
       const int64_t remainingUnbudgeted = std::max<int64_t>(0, remainingNeed - wn.unmetBudget);
-      wn.unmetTransport = std::min(remainingUnbudgeted, marketSpareSupply);
+      wn.unmetTransport = std::min(remainingUnbudgeted, std::max<int64_t>(0, marketSpareSupply - wn.unmetBudget));
       wn.unmetSource = remainingUnbudgeted - wn.unmetTransport;
     }
 
@@ -1452,9 +1364,9 @@ inline ShadowWeekResult EvaluateDomesticShadowWeek(
     inv.lastWeekStorageLossMilli = storageLoss;
     state.inventory[k] = inv;
 
-    if (wn.deliveredQty > 0) {
-      state.lastLandedCostFixed[k] = int64_t(
-          (__int128(wn.deliveredValueWeighted) * kQuantityScale + wn.deliveredQty / 2) / wn.deliveredQty);
+    if (arr > 0) {
+      state.lastLandedCostFixed[k] = int64_t(std::min<__int128>(
+          (__int128(receipt.paid) * kQuantityScale + arr / 2) / arr, INT64_MAX));
     } else if (wn.originPriceFixed > 0) {
       state.lastLandedCostFixed[k] = wn.originPriceFixed;
     }
@@ -1485,7 +1397,7 @@ inline ShadowWeekResult EvaluateDomesticShadowWeek(
     rep.availInputRatio = availRatio;
     rep.vanillaOutputCapRatio = vanillaCap;
     rep.effectiveOutputCapRatio = std::min(vanillaCap, availRatio);
-    rep.mixedWithInternational = wn.mixed;
+    rep.mixedWithInternational = wn.mixed || receipt.mixed;
     if (auto iIt = intlNet.find(k); iIt != intlNet.end()) {
       rep.intlImportRemainder1e5 = iIt->second.importRem1e5;
       rep.intlExportRemainder1e5 = iIt->second.exportRem1e5;
@@ -1516,7 +1428,7 @@ inline ShadowWeekResult EvaluateDomesticShadowWeek(
 
   // Deterministic plan digest covering all feasible lots and closing inventory.
   uint64_t digest = 14695981039346656037ULL;
-  digest = shadow_detail::Fnv1aMix(digest, input.worldEpoch);
+  // Process-local world epochs change across reloads, even for the same economic inputs.
   digest = shadow_detail::Fnv1aMix(digest, week);
   for (const auto& lot : res.lots) {
     digest = shadow_detail::Fnv1aMix(digest, lot.source);
@@ -1547,14 +1459,10 @@ inline ShadowWeekResult EvaluateDomesticShadowWeek(
     e.state = rep.state;
     e.good = rep.good;
     e.originPriceFixed = wn.originPriceFixed;
-    if (wn.deliveredQty > 0) {
-      e.landedUnitPriceFixed = int64_t(
-          (__int128(wn.deliveredValueWeighted) * kQuantityScale + wn.deliveredQty / 2) / wn.deliveredQty);
-    } else {
-      e.landedUnitPriceFixed = wn.originPriceFixed;
-    }
-    e.marginalUnitFreightFixed = wn.marginalUnitFreight;
-    e.deliveredMilli = wn.deliveredQty;
+    const auto& receipt = receipts.at(k);
+    e.landedUnitPriceFixed = receipt.quantity > 0 ? state.lastLandedCostFixed.at(k) : wn.originPriceFixed;
+    e.marginalUnitFreightFixed = receipt.marginalFreight;
+    e.deliveredMilli = receipt.quantity;
     e.unmetSourceMilli = rep.unmetSourceMilli;
     e.unmetTransportMilli = rep.unmetTransportMilli;
     e.stockMilli = rep.closingStockMilli;
@@ -1562,10 +1470,10 @@ inline ShadowWeekResult EvaluateDomesticShadowWeek(
         ? double(rep.closingStockMilli) / double(rep.localTargetUseMilli)
         : 0.0;
     e.effectiveOutputCapRatio = res.stateOutputCapRatios[rep.state];
-    e.buyerShareFixed = wn.buyerShareUsed;
-    e.estimated = wn.estimated;
-    e.mixedWithInternational = wn.mixed;
-    e.simulatedOnly = wn.simulatedOnly;
+    e.buyerShareFixed = receipt.buyerShare;
+    e.estimated = receipt.estimated || rep.mixedWithInternational;
+    e.mixedWithInternational = rep.mixedWithInternational;
+    e.simulatedOnly = receipt.simulated;
     res.valuation.entries.emplace(k, e);
   }
 
@@ -1591,10 +1499,13 @@ inline std::optional<ShadowEconomyInput> BuildShadowInputFromSnapshot(
   out.goods = snapshot.goods;
   out.statePairs = trade.statePairs;
 
-  std::map<uint32_t, int64_t> localTransPrice;
+  std::map<uint32_t, const NativeStateCapacitySnapshot*> capacities;
   for (const auto& sc : trade.stateCapacities) {
-    localTransPrice[sc.state] = sc.localTransPriceFixed;
+    if (!capacities.emplace(sc.state, &sc).second) return fail("duplicate shadow state capacity");
   }
+  const auto& params = trade.capacityParams;
+  if (!(params.transportPerFreight > 0) || !std::isfinite(params.transportPerFreight) ||
+      !(params.k1 >= 0) || !std::isfinite(params.k1)) return fail("invalid shadow capacity parameters");
 
   auto splineDistance = [&](uint64_t splineKey) -> double {
     if (!trade.geometry || splineKey == UINT64_MAX) return 1.0;
@@ -1626,19 +1537,20 @@ inline std::optional<ShadowEconomyInput> BuildShadowInputFromSnapshot(
     ShadowStateInput s;
     s.state = st.id;
     s.market = st.market;
-    s.localTransPriceFixed = localTransPrice[st.id];
-    const auto capIt = std::find_if(trade.stateCapacities.begin(), trade.stateCapacities.end(),
-                                    [&](const auto& c) { return c.state == st.id; });
-    if (capIt != trade.stateCapacities.end()) {
-      s.grossInfraFallback = capIt->capacityUnreliable;
-      if (!capIt->capacityUnreliable && (capIt->hasSeaAccess || capIt->seaAccessFactorFixed > 0)) {
-        s.seaAccessFactor = std::clamp(double(capIt->seaAccessFactorFixed) / 100000.0, 0.0, 1.0);
-      }
+    s.grossInfraFallback = true;
+    s.stateCapacityLimit = 0.0;
+    if (auto it = capacities.find(st.id); it != capacities.end()) {
+      const auto cap = ToStateCapacityInput(*it->second);
+      s.localTransPriceFixed = cap.localTransPriceFixed;
+      s.grossInfraFallback = cap.grossInfraFallback;
+      s.seaAccessFactor = cap.seaAccessFactor;
+      const auto net = *cap.grossInfrastructure - (cap.railInfrastructure + cap.infrastructureUsage);
+      s.stateCapacityLimit = std::max(0.0, net) * params.k1 +
+                             cap.availableTransportSupply * params.RailPerTransport();
+      if (!std::isfinite(*s.stateCapacityLimit)) return fail("invalid shadow state capacity");
       // Keep vanilla MAPI/market access strictly in ignored reference fields.
-      out.referenceMarketAccessIgnored[st.id] =
-          std::clamp(double(capIt->vanillaMarketAccessFixed) / 100000.0, 0.0, 1.0);
-      out.referenceMapiIgnored[st.id] =
-          double(capIt->basePriceImpactFixed + capIt->scriptPriceModifiersFixed) / 100000.0;
+      out.referenceMarketAccessIgnored[st.id] = cap.vanillaMarketAccess;
+      out.referenceMapiIgnored[st.id] = cap.basePriceImpact + cap.scriptPriceModifiers;
     }
     out.states.push_back(s);
   }
@@ -1660,17 +1572,20 @@ inline std::optional<ShadowEconomyInput> BuildShadowInputFromSnapshot(
     leg.fromState = lc.source;
     leg.toState = lc.destination;
     leg.mode = (lc.type == 4) ? ShadowTransportMode::Rail : ShadowTransportMode::Road;
+    leg.operatorKnownOverride = false;
     leg.distance = lc.direct ? double(lc.direct->distanceFixed) / 100000.0 : splineDistance(lc.spline);
     out.legs.push_back(leg);
   }
   for (const auto& lane : trade.domestic->shipping.lanes) {
-    if (lane.kind != 0 || !stateMarket.count(lane.fromState) || !stateMarket.count(lane.toState)) continue;
+    if (lane.kind != 0 || lane.provinces.empty() || lane.fromState == lane.toState ||
+        !stateMarket.count(lane.fromState) || !stateMarket.count(lane.toState)) continue;
     if (stateMarket[lane.fromState] != stateMarket[lane.toState]) continue;
     ShadowRouteLegInput leg;
     leg.edgeId = (uint64_t(1) << 63) | uint64_t(lane.id);
     leg.fromState = lane.fromState;
     leg.toState = lane.toState;
     leg.mode = ShadowTransportMode::Coastal;
+    leg.operatorKnownOverride = false;
     leg.distance = double(lane.travelDistanceFixed) / double(kNativeShippingDistanceScale);
     leg.usesSeaGate = true;
     out.legs.push_back(leg);

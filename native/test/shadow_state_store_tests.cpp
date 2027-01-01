@@ -66,10 +66,105 @@ void TestSha256KnownVector() {
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
 }
 
+void TestOrderedSaves(const std::filesystem::path& root) {
+  ShadowStateStore store(root, 2);
+  const std::string key = "aaa", other = "bbb";
+  std::string err;
+  const auto ptr = store.LatestPointerPath(key);
+  auto checkPointer = [&](const ShadowEconomyState& state) {
+    const auto hash = shadow_store_detail::Sha256Hex(shadow_store_detail::SerializePayload(key, state));
+    CHECK(shadow_store_detail::ReadAllText(ptr) ==
+          "V3SHADOWPTR " + std::to_string(kShadowStateSchemaVersion) + " " + key + " " +
+          std::to_string(state.weekIndex) + " " + hash + "\n");
+  };
+  const auto first = MakeSampleState(101, 500, 1);
+  const auto second = MakeSampleState(102, 600, 2);
+  const auto earlier = MakeSampleState(100, 400, 3);
+  CHECK(store.SaveCheckpoint(key, first, &err));
+  CHECK(store.SaveCheckpoint(key, second, &err));
+  CHECK(store.SaveCheckpoint(other, second, &err));
+
+  // A delayed write is not confirmation that the player chose a new branch.
+  CHECK(!store.SaveCheckpoint(key, earlier, &err) && !err.empty());
+  CHECK(!store.SaveCheckpoint(key, MakeSampleState(101, 999, 9), &err));
+  CHECK(store.LoadForWeek(key, 101) == first);
+  CHECK(store.LoadForWeek(key, 102) == second);
+  CHECK(!store.LoadForWeek(key, 100));
+  checkPointer(second);
+
+  // A renamed checkpoint must not outrank its newer, correctly named neighbor.
+  std::filesystem::copy_file(store.CheckpointPath(key, 101), store.CheckpointPath(key, 103));
+  CHECK(store.LoadForWeek(key, 103) == second);
+  CHECK(store.LoadForWeek(key, 104) == second);
+  std::ofstream(ptr) << "stale";
+  CHECK(store.PruneAfterWeek(key, 103) == 0);
+  checkPointer(second);
+
+  // An unwritable pointer must not cause branch history to be deleted.
+  CHECK(std::filesystem::remove(ptr));
+  CHECK(std::filesystem::create_directory(ptr));
+  CHECK(store.PruneAfterWeek(key, 101, &err) == 0 && !err.empty());
+  CHECK(!store.SaveCheckpoint(key, MakeSampleState(104, 900, 4), &err));
+  CHECK(!std::filesystem::exists(store.CheckpointPath(key, 104)));
+  CHECK(store.LoadForWeek(key, 102) == second);
+  CHECK(std::filesystem::remove(ptr));
+
+  // Only a confirmed rewind may discard later weeks, and only under that key.
+  CHECK(store.PruneAfterWeek(key, 101, &err) == 2 && err.empty());
+  checkPointer(first);
+  CHECK(store.PruneAfterWeek(key, 99) == 1);
+  CHECK(!std::filesystem::exists(ptr));
+  CHECK(store.PruneAfterWeek(key, 99, &err) == 0 && err.empty());
+  CHECK(store.SaveCheckpoint(key, earlier, &err) && err.empty());
+  checkPointer(earlier);
+  CHECK(store.LoadForWeek(key, 102) == earlier);
+  CHECK(store.LoadForWeek(other, 102) == second);
+
+  // An unexpected entry at a checkpoint path is never a file to prune.
+  CHECK(std::filesystem::create_directory(store.CheckpointPath(key, 101)));
+  CHECK(!store.SaveCheckpoint(key, second, &err) && !err.empty());
+  CHECK(store.PruneAfterWeek(key, 99, &err) == 0 && !err.empty());
+  CHECK(std::filesystem::is_directory(store.CheckpointPath(key, 101)));
+  checkPointer(earlier);
+  CHECK(std::filesystem::remove(store.CheckpointPath(key, 101)));
+
+  // Whichever job wins the lock, a late older job cannot regress the head.
+  bool saved = false;
+  std::thread older([&] { store.SaveCheckpoint(key, first); });
+  std::thread newer([&] { saved = store.SaveCheckpoint(key, second); });
+  older.join();
+  newer.join();
+  CHECK(saved && store.LoadForWeek(key, 102) == second);
+  checkPointer(second);
+
+#ifdef _WIN32
+  // A sharing violation during deletion restores the still-valid head.
+  HANDLE held = CreateFileW(store.CheckpointPath(key, 102).c_str(), GENERIC_READ, FILE_SHARE_READ,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  CHECK(held != INVALID_HANDLE_VALUE);
+  CHECK(store.PruneAfterWeek(key, 99, &err) == 0 && !err.empty());
+  CloseHandle(held);
+  checkPointer(second);
+
+  // If pointer replacement fails after the checkpoint was written, keep
+  // the original bytes even on a same-week retry.
+  held = CreateFileW(ptr.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                     FILE_ATTRIBUTE_NORMAL, nullptr);
+  CHECK(held != INVALID_HANDLE_VALUE);
+  CHECK(!store.SaveCheckpoint(key, MakeSampleState(103, 700, 3), &err));
+  CHECK(!std::filesystem::exists(store.CheckpointPath(key, 103)));
+  CHECK(!store.SaveCheckpoint(key, MakeSampleState(102, 800, 4), &err));
+  CHECK(store.LoadForWeek(key, 102) == second);
+  CloseHandle(held);
+  checkPointer(second);
+#endif
+}
+
 void TestRoundTripRollbackAndIsolation() {
   const auto root = std::filesystem::temp_directory_path() / "v3_shadow_state_store_test";
   std::error_code ec;
   std::filesystem::remove_all(root, ec);
+  TestOrderedSaves(root / "ordered");
 
   const ShadowWorldFingerprint fpA{"campaign_alpha", 1836 * 365 * 24, 781, 54, "mods_a"};
   const ShadowWorldFingerprint fpB{"campaign_beta", 1836 * 365 * 24, 781, 54, "mods_a"};

@@ -110,7 +110,9 @@ $distCoreHash = Get-DllSha256 $distCore
 $distDllHash = Get-DllSha256 $distDll
 New-Item -ItemType Directory -Force -Path $runtime | Out-Null
 # Publish the payload before the bootstrap so a fresh installation is complete.
-function Install-FreightDll($source, $target, $expectedHash, [ref]$replaced) {
+$rollback = @{}
+$installed = @{}
+function Install-FreightDll($source, $target, $expectedHash) {
   $tmp = $target + '.' + [IO.Path]::GetRandomFileName()
   try {
     [IO.File]::Copy($source, $tmp, $true)
@@ -119,11 +121,18 @@ function Install-FreightDll($source, $target, $expectedHash, [ref]$replaced) {
       throw "Copied file SHA-256 mismatch for '$target': expected $expectedHash, got $tmpHash"
     }
     if (Test-Path -LiteralPath $target -PathType Leaf) {
+      $previous = $target + '.ironroad-rollback-' + [IO.Path]::GetRandomFileName()
+      $originalHash = Get-DllSha256 $target
+      [IO.File]::Copy($target, $previous)
+      $rollback[$target] = $previous
+      if ((Get-DllSha256 $previous) -ne $originalHash) {
+        throw "Failed to create verified rollback copy for '$target'."
+      }
       [IO.File]::Replace($tmp, $target, [NullString]::Value)
     } else {
       [IO.File]::Move($tmp, $target)
     }
-    if ($replaced) { $replaced.Value = $true }
+    $installed[$target] = $true
     $installedHash = Get-DllSha256 $target
     if ($installedHash -ne $expectedHash) {
       throw "Installed file SHA-256 mismatch for '$target': expected $expectedHash, got $installedHash"
@@ -132,38 +141,33 @@ function Install-FreightDll($source, $target, $expectedHash, [ref]$replaced) {
     if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
   }
 }
-$coreHadOriginal = Test-Path -LiteralPath $core -PathType Leaf
-$coreRollback = $core + '.ironroad-rollback-' + [IO.Path]::GetRandomFileName()
-$coreInstalled = $false
-$dllInstalled = $false
 try {
-  if ($coreHadOriginal) {
-    $origCoreHash = Get-DllSha256 $core
-    [IO.File]::Copy($core, $coreRollback, $true)
-    if ((Get-DllSha256 $coreRollback) -ne $origCoreHash) {
-      throw "Failed to create verified rollback copy for '$core'."
-    }
-  }
-  Install-FreightDll $distCore $core $distCoreHash ([ref]$coreInstalled)
-  Install-FreightDll $distDll $dll $distDllHash ([ref]$dllInstalled)
+  Install-FreightDll $distCore $core $distCoreHash
+  Install-FreightDll $distDll $dll $distDllHash
 } catch {
   $installError = $_
-  if ($coreInstalled) {
+  foreach ($target in $dll, $core) {
+    if (-not $installed[$target]) { continue }
+    $previous = $rollback[$target]
     try {
-      if ($coreHadOriginal -and (Test-Path -LiteralPath $coreRollback -PathType Leaf)) {
-        [IO.File]::Replace($coreRollback, $core, [NullString]::Value)
-        Write-Warning "Rolled back '$core' after bootstrap install failure."
-      } elseif (-not $coreHadOriginal -and (Test-Path -LiteralPath $core -PathType Leaf)) {
-        Remove-Item -LiteralPath $core -Force
-        Write-Warning "Removed newly installed '$core' after bootstrap install failure."
+      if ($previous) {
+        [IO.File]::Replace($previous, $target, [NullString]::Value)
+        Write-Warning "Rolled back '$target' after install failure."
+      } elseif (Test-Path -LiteralPath $target -PathType Leaf) {
+        Remove-Item -LiteralPath $target -Force
+        Write-Warning "Removed newly installed '$target' after install failure."
       }
     } catch {
-      Write-Warning "Rollback of '$core' failed: $($_.Exception.Message)"
+      $rollback.Remove($target)
+      Write-Warning "Rollback of '$target' failed: $($_.Exception.Message)"
+      if ($previous) { Write-Warning "Recovery copy: '$previous'" }
     }
   }
   throw $installError
 } finally {
-  if (Test-Path -LiteralPath $coreRollback) { Remove-Item -LiteralPath $coreRollback -Force }
+  foreach ($previous in $rollback.Values) {
+    if (Test-Path -LiteralPath $previous) { Remove-Item -LiteralPath $previous -Force }
+  }
 }
 Write-Host 'Existing mods and playsets were preserved. Disable the legacy ironroad_arrow mod if still active.'
 Write-Host "Installed bootstrap -> $dll (sha256=$distDllHash)"
