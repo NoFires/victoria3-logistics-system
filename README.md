@@ -147,7 +147,7 @@ Victoria 3\binaries\
 > **共存前置条件与当前限制**：
 > - **仅搭配 V3 Performance 标准玩家版**：Freight 与 V3 Performance 的 **`-TaskTiming` 性能剖析构建严格不兼容**（双方在 `0x036AF950` / `0x00CB3DD0` 存在重叠入口挂钩）。
 > - 主干 R305–R311 已与 V3 Performance `0.5.4` 完成[短程单机默认双开、切速与只读对照](docs/RESULTS.md#r305-经济修复与联合验证)；R312 进一步支持读取 `V3Performance\chain_dll.txt` 自定义链名。默认链会推迟 9 秒初始化图形界面，其他启动速度和长期经济效果待验证。仅需只读时，在 `freight.ini` 中设置 `economy_beta=0`、`economy_settle=0`。
-> - **版本与验收提示**：`proxy.cpp` 的 `GetFileVersionInfoByHandle` 64 位参数截断缺陷已在 `v0.1.1` 及之后版本修复并通过隔离加载器回归（含 `version_orig.dll` 改名加载测试），早期 `v0.1` 归档包仍含该缺陷，串联共存请使用 `v0.1.1`+；**当前已发布包（`v0.1.1`）尚未包含 R305–R312 修复与独立报价**，试用前请备份 `binaries\` 与存档。详见[已有其他 version.dll](docs/TROUBLESHOOTING.md#已有其他-versiondll)。
+> - **版本与验收提示**：`proxy.cpp` 的 `GetFileVersionInfoByHandle` 64 位参数截断缺陷已在 `v0.1.1` 及之后版本修复并通过隔离加载器回归（含 `version_orig.dll` 改名加载测试），早期 `v0.1` 归档包仍含该缺陷，串联共存请使用 `v0.1.1`+；**当前已发布包（`v0.1.1`）尚未包含 R305–R315 改动**。R315 新增面向 V3ModFramework 的初步插件构建（`native/build.ps1 -Plugin` / `tools/package_release.py --plugin`），保留双 UI、自包含可编辑资源与旧 `binaries\freight\` 只读无损迁移（`.legacy_migrated`）；宿主侧两阶段启动与三步目录收敛（`V3Performance` → 清理旧 `V3ModFramework` → 更名最终 MOD 框架目录）追踪在 `NoFires/victoria3-performance-improvement` Draft PR #33，独立过渡版仍完整保留。试用前请备份 `binaries\` 与存档。详见[已有其他 version.dll](docs/TROUBLESHOOTING.md#已有其他-versiondll)。
 
 ### 启动与验证
 

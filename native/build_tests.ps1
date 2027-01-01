@@ -328,6 +328,20 @@ if ($LASTEXITCODE -ne 0) { throw 'preview worker tests failed' }
 if ($LASTEXITCODE -ne 0) { throw 'logistics UI tests build failed' }
 & (Join-Path $testBuild 'logistics_ui_tests.exe')
 if ($LASTEXITCODE -ne 0) { throw 'logistics UI tests failed' }
+& (Join-Path $tools 'g++.exe') @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX `
+  -DFREIGHT_ENABLE_V3MF_BRIDGE_CORE "-I$here\src" "-I$here\third_party\v3mf" `
+  -o (Join-Path $testBuild 'v3mf_plugin_tests.exe') `
+  (Join-Path $here 'test\v3mf_plugin_tests.cpp') (Join-Path $here 'src\v3mf_plugin.cpp')
+if ($LASTEXITCODE -ne 0) { throw 'v3mf plugin tests build failed' }
+& (Join-Path $testBuild 'v3mf_plugin_tests.exe')
+if ($LASTEXITCODE -ne 0) { throw 'v3mf plugin tests failed' }
+& (Join-Path $tools 'g++.exe') @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX `
+  "-I$here\src" -o (Join-Path $testBuild 'editable_resources_migration_tests.exe') `
+  (Join-Path $here 'test\editable_resources_migration_tests.cpp') (Join-Path $here 'src\util.cpp') `
+  '-ladvapi32' '-lshell32' '-lole32' '-luuid'
+if ($LASTEXITCODE -ne 0) { throw 'editable resources migration tests build failed' }
+& (Join-Path $testBuild 'editable_resources_migration_tests.exe')
+if ($LASTEXITCODE -ne 0) { throw 'editable resources migration tests failed' }
 
 if ($CoreOnly) {
   Write-Host "PASS core C++ unit tests ($Profile)"

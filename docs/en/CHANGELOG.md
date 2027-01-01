@@ -4,6 +4,13 @@
 
 Records player-facing and developer-facing changes by milestone. `R` numbers denote project rounds. See [Engine notes](ENGINE_RE_NOTES.md) for supported game versions and [Measured results](RESULTS.md) for current limitations. Licensed under [MIT + No Capture License (MITNC-1.1)](../../LICENSE).
 
+## Unreleased · R315 · 2027-01-01
+
+- **V3ModFramework plugin migration (standalone transitional `version.dll + freight/freight.dll` retained)**: added `native/build.ps1 -Plugin` and `tools/package_release.py --plugin` outputting `V3Performance/plugins/v3_freight/{v3_freight.dll, plugin.json, LICENSE, THIRD_PARTY_NOTICES.txt}`; dynamically loads `d3d11.dll`, `D3DCOMPILER_47.dll`, and `dwmapi.dll` via `LOAD_LIBRARY_SEARCH_SYSTEM32` to meet the strict PE allowlist, with disk `v3mf_plugin_manifest`, non-forwarded export, and semicolon-delimited `game_builds` validation.
+- **Hook backend and dual UI preserved**: added `hook_backend.h` adapting V3MF `hook_safe`/`hook_raw` and standalone MinHook (no `MH_EnableHook(MH_ALL_HOOKS)` or hot-path `MH_RemoveHook`); both vanilla Market/State Logistics panels (incl. GORA 1.4.9) and the ImGui debug overlay (`VK_INSERT`) remain intact.
+- **Self-contained plugin resources and lossless migration**: editable resources (`assets/`, `native-gui/` with `.defaults/`, `data/`, `EDITING_RESOURCES.txt`, content-addressed `*.zip`) live under `api->plugin_dir_utf8()`; first startup performs read-only migration of user-modified files from legacy `binaries\freight\` and writes `.legacy_migrated` without touching the legacy folder.
+- **Safety and read-only service bridge**: upgraded `1.15.3` multiplayer refusal to dual-flag fail-closed checks (`0x05C9D578` `mp_role` + `0x05C9D6D0` `GameIsMultiplayer`); pre-registered the read-only lock-free fixed-slot `freight.shadow_valuation.v1` service (v2 price switching remains frozen). Limitation: guaranteed `MountData`-before-VFS ordering in plugin mode awaits `NoFires/victoria3-performance-improvement` Draft PR #33 Phase 0 two-stage startup.
+
 ## Unreleased · R314 · 2026-12-31
 
 - Fixed capacity jumps on cyclic routes, direct coastal detours, repeated sea-gate attribution, mixed domestic quotes and rail receipts.

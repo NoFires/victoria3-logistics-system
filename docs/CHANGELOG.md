@@ -4,6 +4,13 @@
 
 按里程碑记录影响玩家和开发者的变化。R 编号代表项目轮次。适配版本见[引擎说明](ENGINE_RE_NOTES.md)，当前限制见[实测结果](RESULTS.md)。
 
+## 未发布 · R315 · 2027-01-01
+
+- **V3ModFramework 插件模式迁移（保留独立过渡版 `version.dll + freight/freight.dll`）**：新增 `native/build.ps1 -Plugin` 与 `tools/package_release.py --plugin`，输出 `V3Performance/plugins/v3_freight/{v3_freight.dll, plugin.json, LICENSE, THIRD_PARTY_NOTICES.txt}`；动态加载 `d3d11.dll`、`D3DCOMPILER_47.dll`、`dwmapi.dll`（`LOAD_LIBRARY_SEARCH_SYSTEM32`）以满足严格 PE 导入白名单，并校验磁盘 `v3mf_plugin_manifest`、导出非转发与 `game_builds` 字符串格式。
+- **钩子与双 UI 保留**：新增 `hook_backend.h` 统一适配 V3MF `hook_safe`/`hook_raw` 与独立 MinHook（禁 `MH_EnableHook(MH_ALL_HOOKS)` 与热路径 `MH_RemoveHook`）；插件模式下原版市场/州物流面板（含 GORA 1.4.9）与 ImGui 调试 UI（`VK_INSERT`）均完整保留。
+- **插件目录自包含与无损迁移**：可编辑资源（`assets/`、`native-gui/` 含 `.defaults/`、`data/`、`EDITING_RESOURCES.txt` 与内容寻址 `*.zip`）全部经 `api->plugin_dir_utf8()` 落于插件目录；首次启动自动只读无损迁移旧 `binaries\freight\` 中用户修改过的 `freight.ini`/`assets/`/`native-gui/` 并写 `.legacy_migrated` 标记防重置复活（不改旧目录）。
+- **安全边界与只读服务桥接**：`1.15.3` 联机拒写升级为双状态位 fail-closed 校验（`0x05C9D578` `mp_role` + `0x05C9D6D0` `GameIsMultiplayer`）；预注册只读无锁固定槽池 `freight.shadow_valuation.v1` 服务（v2 成交价仍冻结）。限制：需待 `NoFires/victoria3-performance-improvement` Draft PR #33 Phase 0 两阶段启动落地后，插件模式才能保证 `MountData` 必在 VFS 枚举前挂入。
+
 ## 未发布 · R314 · 2026-12-31
 
 - 修正环网扩容跳变、双州海运漏绕行和同州海侧重复归因。国内报价使用撮合后的国际收支和小数余量，铁路凭据保留运输方式。

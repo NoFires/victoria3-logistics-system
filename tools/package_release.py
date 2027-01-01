@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -26,13 +27,79 @@ CORE_MARKER = b"=== Ironroad Victoria 3 overlay %04d-%02d-%02d %02d:%02d:%02d pi
 PROFILE_DEFAULT = "1.15.3"
 FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
 EXPECTED_RCDATA_IDS = {151, 201, 202, 203, 204, 205, 301, 302, 303, 304}
+PLUGIN_ID = "v3_freight"
+PLUGIN_DLL_NAME = "v3_freight.dll"
+PLUGIN_ARC_DIR = f"V3Performance/plugins/{PLUGIN_ID}"
+PLUGIN_REQUIRED_EXPORTS = {"v3mf_plugin_manifest", "v3mf_plugin_load"}
+# Aligned with V3ModFramework tools/v3mf_build.py (strict base system DLL allowlist).
+PLUGIN_FORBIDDEN_RUNTIME_DLLS = frozenset({
+    "libgcc_s_seh-1.dll",
+    "libgcc_s_dw2-1.dll",
+    "libgcc_s_sjlj-1.dll",
+    "libstdc++-6.dll",
+    "libwinpthread-1.dll",
+    "libc++.dll",
+    "libunwind.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "msvcp140.dll",
+})
+PLUGIN_ALLOWED_SYSTEM_DLLS = frozenset({
+    "kernel32.dll",
+    "kernelbase.dll",
+    "user32.dll",
+    "gdi32.dll",
+    "advapi32.dll",
+    "shell32.dll",
+    "shlwapi.dll",
+    "ntdll.dll",
+    "msvcrt.dll",
+    "ucrtbase.dll",
+    "ole32.dll",
+    "oleaut32.dll",
+    "psapi.dll",
+    "version.dll",
+    "ws2_32.dll",
+    "winmm.dll",
+    "bcrypt.dll",
+    "crypt32.dll",
+    "comdlg32.dll",
+    "comctl32.dll",
+    "imm32.dll",
+    "dbghelp.dll",
+    "setupapi.dll",
+    "userenv.dll",
+    "rpcrt4.dll",
+    "secur32.dll",
+})
+MIN_PLUGIN_MANIFEST_SIZE = 72
+
+
+def _is_allowed_plugin_import(name: str) -> bool:
+    low = name.strip().lower()
+    if low in PLUGIN_FORBIDDEN_RUNTIME_DLLS:
+        return False
+    if low in PLUGIN_ALLOWED_SYSTEM_DLLS:
+        return True
+    if low.startswith(("api-ms-win-crt-", "api-ms-win-core-", "ext-ms-win-")) and low.endswith(".dll"):
+        return True
+    return False
 
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _parse_pe64(data: bytes, label: str) -> tuple[int, int, list[tuple[int, int, int, int]]]:
+def _read_cstr_bytes(data: bytes, offset: int, max_len: int = 512) -> str:
+    if offset < 0 or offset >= len(data):
+        return ""
+    end = data.find(b"\x00", offset, min(len(data), offset + max_len))
+    if end == -1:
+        end = min(len(data), offset + max_len)
+    return data[offset:end].decode("utf-8", errors="replace")
+
+
+def _parse_pe64_dirs(data: bytes, label: str) -> tuple[int, list[tuple[int, int]], list[tuple[int, int, int, int]]]:
     if len(data) < 0x40 or data[:2] != b"MZ":
         raise ValueError(f"Not a valid PE binary ({label}): missing MZ header")
     pe_off = struct.unpack_from("<I", data, 0x3C)[0]
@@ -47,10 +114,13 @@ def _parse_pe64(data: bytes, label: str) -> tuple[int, int, list[tuple[int, int,
     magic = struct.unpack_from("<H", data, opt_off)[0]
     if magic != 0x20B:
         raise ValueError(f"Expected PE32+ image (0x20b) for {label}, got {magic:#x}")
+    image_base = struct.unpack_from("<Q", data, opt_off + 24)[0]
     num_dirs = struct.unpack_from("<I", data, opt_off + 108)[0]
     if num_dirs < 3:
         raise ValueError(f"PE32+ image missing resource directory slot ({label})")
-    rsrc_rva, rsrc_size = struct.unpack_from("<II", data, opt_off + 112 + 2 * 8)
+    dirs: list[tuple[int, int]] = []
+    for i in range(min(num_dirs, 16)):
+        dirs.append(struct.unpack_from("<II", data, opt_off + 112 + i * 8))
     sec_off = opt_off + opt_size
     if sec_off + num_sections * 40 > len(data):
         raise ValueError(f"Truncated PE section table ({label})")
@@ -58,7 +128,107 @@ def _parse_pe64(data: bytes, label: str) -> tuple[int, int, list[tuple[int, int,
     for i in range(num_sections):
         vsize, vaddr, raw_size, raw_ptr = struct.unpack_from("<IIII", data, sec_off + i * 40 + 8)
         sections.append((vsize, vaddr, raw_size, raw_ptr))
+    return image_base, dirs, sections
+
+
+def _parse_pe64(data: bytes, label: str) -> tuple[int, int, list[tuple[int, int, int, int]]]:
+    _image_base, dirs, sections = _parse_pe64_dirs(data, label)
+    rsrc_rva, rsrc_size = dirs[2]
     return rsrc_rva, rsrc_size, sections
+
+
+def _va_to_off(va_abs: int, image_base: int, sections: list[tuple[int, int, int, int]], total: int) -> int | None:
+    if va_abs == 0 or va_abs < image_base:
+        return None
+    rva = va_abs - image_base
+    if rva >= 0x40000000:
+        return None
+    try:
+        return _rva_to_off(sections, rva, 1, total)
+    except ValueError:
+        return None
+
+
+def _parse_pe64_plugin_info(data: bytes, label: str) -> dict:
+    image_base, dirs, sections = _parse_pe64_dirs(data, label)
+    export_rvas: dict[str, int] = {}
+    exp_rva, exp_size = dirs[0]
+    if exp_rva and exp_size >= 40:
+        exp_off = _rva_to_off(sections, exp_rva, 40, len(data))
+        num_funcs = struct.unpack_from("<I", data, exp_off + 20)[0]
+        num_names = struct.unpack_from("<I", data, exp_off + 24)[0]
+        funcs_rva = struct.unpack_from("<I", data, exp_off + 28)[0]
+        names_rva = struct.unpack_from("<I", data, exp_off + 32)[0]
+        ords_rva = struct.unpack_from("<I", data, exp_off + 36)[0]
+        if num_names:
+            if not (funcs_rva and names_rva and ords_rva):
+                raise ValueError(f"Plugin DLL ({label}) has incomplete PE export table")
+            funcs_off = _rva_to_off(sections, funcs_rva, num_funcs * 4, len(data))
+            names_off = _rva_to_off(sections, names_rva, num_names * 4, len(data))
+            ords_off = _rva_to_off(sections, ords_rva, num_names * 2, len(data))
+            for i in range(min(num_names, 65536)):
+                nrva = struct.unpack_from("<I", data, names_off + i * 4)[0]
+                ord_idx = struct.unpack_from("<H", data, ords_off + i * 2)[0]
+                if not nrva or ord_idx >= num_funcs:
+                    continue
+                noff = _rva_to_off(sections, nrva, 1, len(data))
+                name = _read_cstr_bytes(data, noff, 256)
+                sym_rva = struct.unpack_from("<I", data, funcs_off + ord_idx * 4)[0]
+                if exp_rva <= sym_rva < exp_rva + exp_size:
+                    raise ValueError(f"Plugin DLL ({label}) contains forwarded export {name!r}")
+                export_rvas[name] = sym_rva
+
+    imports: list[str] = []
+    imp_rva, imp_size = dirs[1]
+    if imp_rva and imp_size >= 20:
+        imp_off = _rva_to_off(sections, imp_rva, 20, len(data))
+        idx = 0
+        while imp_off + (idx + 1) * 20 <= len(data) and idx < 4096:
+            orig_ft, _, _, name_rva, ft = struct.unpack_from("<IIIII", data, imp_off + idx * 20)
+            if orig_ft == 0 and name_rva == 0 and ft == 0:
+                break
+            if name_rva:
+                noff = _rva_to_off(sections, name_rva, 1, len(data))
+                dll_name = _read_cstr_bytes(data, noff, 256)
+                if dll_name:
+                    imports.append(dll_name)
+            idx += 1
+
+    pe_manifest: dict | None = None
+    if "v3mf_plugin_manifest" in export_rvas:
+        m_off = _rva_to_off(sections, export_rvas["v3mf_plugin_manifest"], MIN_PLUGIN_MANIFEST_SIZE, len(data))
+        struct_size, flags, min_api, _res, id_va, ver_va, author_va, desc_va, builds_va, deps_va, caps_va = (
+            struct.unpack_from("<IIIIQQQQQQQ", data, m_off)
+        )
+        if struct_size < MIN_PLUGIN_MANIFEST_SIZE:
+            raise ValueError(
+                f"Plugin DLL ({label}) v3mf_plugin_manifest struct_size={struct_size} (< {MIN_PLUGIN_MANIFEST_SIZE})"
+            )
+
+        def read_va_str(va: int, max_len: int = 256) -> str | None:
+            if va == 0:
+                return None
+            off = _va_to_off(va, image_base, sections, len(data))
+            if off is None:
+                raise ValueError(f"Plugin DLL ({label}) v3mf_plugin_manifest pointer {va:#x} is outside PE raw sections")
+            return _read_cstr_bytes(data, off, max_len)
+
+        pe_manifest = {
+            "struct_size": struct_size,
+            "flags": flags,
+            "min_api_version": min_api,
+            "id": read_va_str(id_va, 128),
+            "version": read_va_str(ver_va, 64),
+            "author": read_va_str(author_va, 128),
+            "description": read_va_str(desc_va, 512),
+            "game_builds": read_va_str(builds_va, 256),
+            "dependencies": read_va_str(deps_va, 256),
+            "capabilities": read_va_str(caps_va, 128),
+        }
+        if not pe_manifest["id"] or not pe_manifest["version"]:
+            raise ValueError(f"Plugin DLL ({label}) v3mf_plugin_manifest id/version must be non-empty literals")
+
+    return {"exports": set(export_rvas), "imports": imports, "manifest": pe_manifest}
 
 
 def _rva_to_off(sections: list[tuple[int, int, int, int]], rva: int, size: int, total: int) -> int:
@@ -183,12 +353,130 @@ def _atomic_write_text(path: Path, text: str) -> None:
             tmp.unlink()
 
 
-def archive_name(tag: str, profile: str = PROFILE_DEFAULT) -> str:
+def archive_name(tag: str, profile: str = PROFILE_DEFAULT, *, plugin: bool = False) -> str:
     if not re.fullmatch(r"[A-Za-z0-9._-]+", tag):
         raise ValueError(f"Invalid archive tag: {tag!r}")
     if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", profile):
         raise ValueError(f"Invalid profile: {profile!r}")
+    if plugin:
+        return f"Victoria3-Logistics-System-{tag}-v3mf-plugin-win64-v3-{profile}.zip"
     return f"Victoria3-Logistics-System-{tag}-win64-v3-{profile}.zip"
+
+
+def verify_plugin_bundle(dll_bytes: bytes, manifest_bytes: bytes, label: str) -> dict:
+    pe_info = _parse_pe64_plugin_info(dll_bytes, label)
+    exports = pe_info["exports"]
+    imports = pe_info["imports"]
+    pe_manifest = pe_info["manifest"]
+    missing = sorted(PLUGIN_REQUIRED_EXPORTS - exports)
+    if missing:
+        raise ValueError(f"Plugin DLL ({label}) missing required V3MF exports: {missing}")
+    bad_forbidden = sorted({d for d in imports if d.lower() in PLUGIN_FORBIDDEN_RUNTIME_DLLS})
+    if bad_forbidden:
+        raise ValueError(f"Plugin DLL ({label}) imports forbidden runtime DLLs: {bad_forbidden}")
+    non_sys = sorted({d for d in imports if not _is_allowed_plugin_import(d)})
+    if non_sys:
+        raise ValueError(f"Plugin DLL ({label}) imports non-allowlisted DLLs: {non_sys}")
+    if pe_manifest is None:
+        raise ValueError(f"Plugin DLL ({label}) missing static v3mf_plugin_manifest")
+    try:
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid plugin.json for {label}: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError(f"plugin.json for {label} must be a JSON object")
+    if manifest.get("id") != PLUGIN_ID:
+        raise ValueError(f"plugin.json id must be {PLUGIN_ID!r}, got {manifest.get('id')!r}")
+    if manifest.get("dll") != PLUGIN_DLL_NAME:
+        raise ValueError(f"plugin.json dll must be {PLUGIN_DLL_NAME!r}, got {manifest.get('dll')!r}")
+    if pe_manifest["id"] != manifest.get("id"):
+        raise ValueError(f"PE v3mf_plugin_manifest id {pe_manifest['id']!r} != plugin.json id {manifest.get('id')!r}")
+    if pe_manifest["version"] != manifest.get("version"):
+        raise ValueError(
+            f"PE v3mf_plugin_manifest version {pe_manifest['version']!r} != plugin.json version {manifest.get('version')!r}"
+        )
+    if not isinstance(manifest.get("min_api_version"), int) or manifest["min_api_version"] < 1:
+        raise ValueError(f"plugin.json min_api_version must be integer >= 1, got {manifest.get('min_api_version')!r}")
+    game_builds = manifest.get("game_builds")
+    if not isinstance(game_builds, str) or not game_builds.strip():
+        raise ValueError(f"plugin.json game_builds must be a non-empty string, got {game_builds!r}")
+    caps = manifest.get("capabilities")
+    if not isinstance(caps, str) or "hook" not in {c.strip() for c in caps.split(",") if c.strip()}:
+        raise ValueError(f"plugin.json capabilities must be a comma-separated string containing 'hook', got {caps!r}")
+    expected_sha = str(manifest.get("dll_sha256", "")).strip().lower()
+    actual_sha = sha256_bytes(dll_bytes).lower()
+    if expected_sha != actual_sha:
+        raise ValueError(f"plugin.json dll_sha256 mismatch for {label}: expected {expected_sha!r}, got {actual_sha}")
+    return manifest
+
+
+def _write_reproducible_zip(
+    out: Path,
+    name: str,
+    payloads: list[tuple[str, bytes]],
+) -> tuple[Path, Path]:
+    out.mkdir(parents=True, exist_ok=True)
+    zip_path = out / name
+    tmp_zip = zip_path.with_name(f".{zip_path.name}.{os.getpid()}.tmp")
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+            for arcname, data in payloads:
+                info = zipfile.ZipInfo(arcname, date_time=FIXED_ZIP_TIME)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o100644 << 16
+                zf.writestr(info, data, compresslevel=9)
+        zip_bytes = tmp_zip.read_bytes()
+        os.replace(tmp_zip, zip_path)
+    finally:
+        if tmp_zip.exists():
+            tmp_zip.unlink()
+
+    lines = [f"{sha256_bytes(zip_bytes)}  {zip_path.name}"]
+    for arcname, data in payloads:
+        lines.append(f"{sha256_bytes(data)}  {arcname}")
+    sums_path = out / "SHA256SUMS.txt"
+    _atomic_write_text(sums_path, "\n".join(lines) + "\n")
+    return zip_path, sums_path
+
+
+def package_plugin_release(
+    tag: str,
+    dist_dir: Path | None = None,
+    output_dir: Path | None = None,
+    license_path: Path | None = None,
+    notices_path: Path | None = None,
+    profile: str = PROFILE_DEFAULT,
+    repo_root: Path | None = None,
+) -> tuple[Path, Path]:
+    base_root = (repo_root or ROOT).resolve()
+    dist = (dist_dir or (base_root / "dist-plugin")).resolve()
+    out = (output_dir or (base_root / "release_out")).resolve()
+    plugin_dir = dist / "V3Performance" / "plugins" / PLUGIN_ID
+    dll_path = plugin_dir / PLUGIN_DLL_NAME
+    manifest_path = plugin_dir / "plugin.json"
+    lic = (license_path or (base_root / "LICENSE")).resolve()
+    notices = (notices_path or (base_root / "THIRD_PARTY_NOTICES.txt")).resolve()
+
+    entries = [
+        (f"{PLUGIN_ARC_DIR}/{PLUGIN_DLL_NAME}", dll_path),
+        (f"{PLUGIN_ARC_DIR}/plugin.json", manifest_path),
+        (f"{PLUGIN_ARC_DIR}/LICENSE", lic),
+        (f"{PLUGIN_ARC_DIR}/THIRD_PARTY_NOTICES.txt", notices),
+    ]
+    payloads: list[tuple[str, bytes]] = []
+    for arcname, src in entries:
+        if not src.is_file() or src.stat().st_size == 0:
+            raise FileNotFoundError(f"Missing or empty plugin release input ({arcname}): {src}")
+        payloads.append((arcname, src.read_bytes()))
+
+    dll_bytes = payloads[0][1]
+    manifest_bytes = payloads[1][1]
+    if CORE_MARKER not in dll_bytes:
+        raise ValueError(f"Unrecognized Freight plugin DLL: {dll_path}")
+    verify_plugin_bundle(dll_bytes, manifest_bytes, str(dll_path))
+    verify_embedded_core(dll_bytes, base_root, str(dll_path))
+    verify_core_profile(dll_bytes, profile, base_root, str(dll_path))
+    return _write_reproducible_zip(out, archive_name(tag, profile, plugin=True), payloads)
 
 
 def package_release(
@@ -230,45 +518,32 @@ def package_release(
         raise ValueError(f"Unrecognized Freight core DLL: {core}")
     verify_embedded_core(core_bytes, base_root, str(core))
     verify_core_profile(core_bytes, profile, base_root, str(core))
-
-    out.mkdir(parents=True, exist_ok=True)
-    zip_path = out / archive_name(tag, profile)
-    tmp_zip = zip_path.with_name(f".{zip_path.name}.{os.getpid()}.tmp")
-    try:
-        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-            for arcname, data in payloads:
-                info = zipfile.ZipInfo(arcname, date_time=FIXED_ZIP_TIME)
-                info.compress_type = zipfile.ZIP_DEFLATED
-                info.external_attr = 0o100644 << 16
-                zf.writestr(info, data, compresslevel=9)
-        zip_bytes = tmp_zip.read_bytes()
-        os.replace(tmp_zip, zip_path)
-    finally:
-        if tmp_zip.exists():
-            tmp_zip.unlink()
-
-    lines = [f"{sha256_bytes(zip_bytes)}  {zip_path.name}"]
-    for arcname, data in payloads:
-        lines.append(f"{sha256_bytes(data)}  {arcname}")
-    sums_path = out / "SHA256SUMS.txt"
-    _atomic_write_text(sums_path, "\n".join(lines) + "\n")
-    return zip_path, sums_path
+    return _write_reproducible_zip(out, archive_name(tag, profile), payloads)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", required=True, help="Release tag or dev identifier (e.g. v0.1.1)")
     parser.add_argument("--profile", default=PROFILE_DEFAULT, help=f"Game profile (default {PROFILE_DEFAULT})")
-    parser.add_argument("--dist-dir", type=Path, default=ROOT / "dist", help="Directory containing version.dll and freight/freight.dll")
+    parser.add_argument("--plugin", action="store_true", help="Package the V3ModFramework plugin bundle (no version.dll)")
+    parser.add_argument("--dist-dir", type=Path, default=None, help="Dist directory (default dist/ or dist-plugin/ with --plugin)")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "release_out", help="Output directory for ZIP and SHA256SUMS.txt")
     args = parser.parse_args()
 
-    zip_path, sums_path = package_release(
-        tag=args.tag,
-        dist_dir=args.dist_dir,
-        output_dir=args.output_dir,
-        profile=args.profile,
-    )
+    if args.plugin:
+        zip_path, sums_path = package_plugin_release(
+            tag=args.tag,
+            dist_dir=args.dist_dir,
+            output_dir=args.output_dir,
+            profile=args.profile,
+        )
+    else:
+        zip_path, sums_path = package_release(
+            tag=args.tag,
+            dist_dir=args.dist_dir,
+            output_dir=args.output_dir,
+            profile=args.profile,
+        )
     print(sums_path.read_text(encoding="utf-8"), end="")
     print(f"Packaged: {zip_path}")
     return 0

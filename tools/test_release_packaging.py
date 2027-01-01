@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 from pathlib import Path
 import struct
 import subprocess
@@ -13,23 +14,43 @@ import zipfile
 
 from make_arrow_colors import asset_text
 from native_gui import TAB_OVERRIDE, localization_files
-from package_release import CORE_MARKER, PROXY_MARKER, archive_name, extract_profile_hashes, package_release
+from package_release import (
+    CORE_MARKER,
+    PLUGIN_ARC_DIR,
+    PLUGIN_DLL_NAME,
+    PROXY_MARKER,
+    archive_name,
+    extract_profile_hashes,
+    package_plugin_release,
+    package_release,
+)
 from package_runtime import DATA_FILES
 from release_notes import render
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _build_pe64(payload: bytes, rcdata: dict[int, bytes] | None = None, machine: int = 0x8664) -> bytes:
-    """Build a minimal PE32+ image with an optional RT_RCDATA resource section."""
+def _build_pe64(
+    payload: bytes,
+    rcdata: dict[int, bytes] | None = None,
+    machine: int = 0x8664,
+    exports: list[str] | None = None,
+    imports: list[str] | None = None,
+    forwarded_exports: set[str] | None = None,
+    manifest: dict | None = None,
+) -> bytes:
+    """Build a minimal PE32+ image with optional RT_RCDATA, exports, manifest, and imports."""
+    image_base = 0x180000000
     dos = bytearray(0x40)
     dos[:2] = b"MZ"
     struct.pack_into("<I", dos, 0x3C, 0x40)
     opt_size = 112 + 16 * 8
-    num_sections = 2 if rcdata is not None else 1
+    has_meta = exports is not None or imports is not None or manifest is not None
+    num_sections = 1 + (1 if rcdata is not None else 0) + (1 if has_meta else 0)
     pe_hdr = b"PE\x00\x00" + struct.pack("<HHIIIHH", machine, num_sections, 0, 0, 0, opt_size, 0x2022)
     opt = bytearray(opt_size)
     struct.pack_into("<H", opt, 0, 0x20B)  # PE32+
+    struct.pack_into("<Q", opt, 24, image_base)
     struct.pack_into("<I", opt, 108, 16)   # NumberOfRvaAndSizes
 
     def align(val: int, boundary: int = 0x200) -> int:
@@ -42,8 +63,11 @@ def _build_pe64(payload: bytes, rcdata: dict[int, bytes] | None = None, machine:
     text_sec[:8] = b".text\x00\x00\x00"
     struct.pack_into("<IIII", text_sec, 8, len(payload), text_rva, len(text_raw), header_size)
 
-    rsrc_raw = b""
-    rsrc_sec = bytearray()
+    next_rva = text_rva + align(len(text_raw), 0x1000)
+    next_raw = header_size + len(text_raw)
+    extra_secs = bytearray()
+    extra_raw = bytearray()
+
     if rcdata is not None:
         ids = sorted(rcdata)
         n = len(ids)
@@ -53,7 +77,7 @@ def _build_pe64(payload: bytes, rcdata: dict[int, bytes] | None = None, machine:
         dir_langs = dir_type + 16 + 8 * n
         data_entries = dir_langs + 24 * n
         blobs_start = data_entries + 16 * n
-        rsrc_rva = text_rva + align(len(text_raw), 0x1000)
+        rsrc_rva = next_rva
 
         buf = bytearray(blobs_start)
         struct.pack_into("<HH", buf, dir_root + 12, 0, 1)
@@ -75,12 +99,111 @@ def _build_pe64(payload: bytes, rcdata: dict[int, bytes] | None = None, machine:
         struct.pack_into("<II", opt, 112 + 2 * 8, rsrc_rva, rsrc_size)
         rsrc_sec = bytearray(40)
         rsrc_sec[:8] = b".rsrc\x00\x00\x00"
-        struct.pack_into("<IIII", rsrc_sec, 8, rsrc_size, rsrc_rva, len(rsrc_raw), header_size + len(text_raw))
+        struct.pack_into("<IIII", rsrc_sec, 8, rsrc_size, rsrc_rva, len(rsrc_raw), next_raw)
+        extra_secs.extend(rsrc_sec)
+        extra_raw.extend(rsrc_raw)
+        next_rva += align(len(rsrc_raw), 0x1000)
+        next_raw += len(rsrc_raw)
 
-    image = bytearray(dos + pe_hdr + opt + text_sec + rsrc_sec)
+    if has_meta:
+        meta_rva = next_rva
+        meta_buf = bytearray()
+        sym_rvas: dict[str, int] = {}
+
+        def alloc_cstr_va(text: str | None) -> int:
+            if text is None:
+                return 0
+            va = image_base + meta_rva + len(meta_buf)
+            meta_buf.extend(text.encode("utf-8") + b"\x00")
+            while len(meta_buf) % 4:
+                meta_buf.append(0)
+            return va
+
+        if manifest is not None:
+            id_va = alloc_cstr_va(manifest.get("id"))
+            ver_va = alloc_cstr_va(manifest.get("version"))
+            author_va = alloc_cstr_va(manifest.get("author", "NoFires"))
+            desc_va = alloc_cstr_va(manifest.get("description", "Fixture"))
+            builds_va = alloc_cstr_va(manifest.get("game_builds"))
+            deps_va = alloc_cstr_va(manifest.get("dependencies"))
+            caps_va = alloc_cstr_va(manifest.get("capabilities"))
+            while len(meta_buf) % 8:
+                meta_buf.append(0)
+            m_off = len(meta_buf)
+            meta_buf.extend(b"\x00" * 72)
+            struct.pack_into(
+                "<IIIIQQQQQQQ",
+                meta_buf,
+                m_off,
+                manifest.get("struct_size", 72),
+                manifest.get("flags", 0),
+                manifest.get("min_api_version", 1),
+                0,
+                id_va,
+                ver_va,
+                author_va,
+                desc_va,
+                builds_va,
+                deps_va,
+                caps_va,
+            )
+            sym_rvas["v3mf_plugin_manifest"] = meta_rva + m_off
+
+        if exports:
+            while len(meta_buf) % 4:
+                meta_buf.append(0)
+            exp_names = sorted(exports)
+            n = len(exp_names)
+            exp_off = len(meta_buf)
+            funcs_off = exp_off + 40
+            names_off = funcs_off + 4 * n
+            ords_off = names_off + 4 * n
+            meta_buf.extend(b"\x00" * (40 + 10 * n))
+            for i, name in enumerate(exp_names):
+                nrva = meta_rva + len(meta_buf)
+                meta_buf.extend(name.encode("ascii") + b"\x00")
+                if forwarded_exports and name in forwarded_exports:
+                    func_rva = meta_rva + exp_off + 4
+                else:
+                    func_rva = sym_rvas.get(name, text_rva)
+                struct.pack_into("<I", meta_buf, funcs_off + i * 4, func_rva)
+                struct.pack_into("<I", meta_buf, names_off + i * 4, nrva)
+                struct.pack_into("<H", meta_buf, ords_off + i * 2, i)
+            struct.pack_into(
+                "<IIIII",
+                meta_buf,
+                exp_off + 20,
+                n,
+                n,
+                meta_rva + funcs_off,
+                meta_rva + names_off,
+                meta_rva + ords_off,
+            )
+            struct.pack_into("<II", opt, 112, meta_rva + exp_off, len(meta_buf) - exp_off)
+
+        if imports:
+            while len(meta_buf) % 4:
+                meta_buf.append(0)
+            imp_off = len(meta_buf)
+            meta_buf.extend(b"\x00" * (20 * (len(imports) + 1)))
+            for i, dll_name in enumerate(imports):
+                nrva = meta_rva + len(meta_buf)
+                meta_buf.extend(dll_name.encode("ascii") + b"\x00")
+                struct.pack_into("<IIIII", meta_buf, imp_off + i * 20, 0, 0, 0, nrva, 0)
+            struct.pack_into("<II", opt, 112 + 8, meta_rva + imp_off, len(meta_buf) - imp_off)
+
+        meta_size = max(len(meta_buf), 1)
+        meta_raw = bytes(meta_buf).ljust(align(meta_size), b"\x00")
+        meta_sec = bytearray(40)
+        meta_sec[:8] = b".rdata\x00\x00"
+        struct.pack_into("<IIII", meta_sec, 8, meta_size, meta_rva, len(meta_raw), next_raw)
+        extra_secs.extend(meta_sec)
+        extra_raw.extend(meta_raw)
+
+    image = bytearray(dos + pe_hdr + opt + text_sec + extra_secs)
     image = image.ljust(header_size, b"\x00")
     image.extend(text_raw)
-    image.extend(rsrc_raw)
+    image.extend(extra_raw)
     return bytes(image)
 
 
@@ -282,8 +405,150 @@ def test_release_notes() -> None:
             raise AssertionError(f"Expected ValueError for {(bad_tag, bad_archive, bad_repo)!r}")
 
 
+def test_package_plugin_release() -> None:
+    with tempfile.TemporaryDirectory(prefix="freight-plugin-release-test-") as tmp:
+        base = Path(tmp)
+        plugin_dir = base / "dist-plugin" / "V3Performance" / "plugins" / "v3_freight"
+        plugin_dir.mkdir(parents=True)
+        rcdata = _repo_rcdata()
+        profile_hashes = extract_profile_hashes(ROOT)
+        core_payload = CORE_MARKER + b"\n" + profile_hashes["1.15.3"] + b"\x00"
+        good_exports = ["v3mf_plugin_manifest", "v3mf_plugin_load"]
+        good_imports = ["KERNEL32.dll", "USER32.dll", "ole32.dll"]
+        good_pe_manifest = {
+            "id": "v3_freight",
+            "version": "0.1.1",
+            "game_builds": "release/1.15.3;6b0d428d-612f000",
+            "capabilities": "hook,gfx",
+        }
+        dll_bytes = _build_pe64(
+            core_payload, rcdata=rcdata, exports=good_exports, imports=good_imports, manifest=good_pe_manifest
+        )
+        lic_bytes = (ROOT / "LICENSE").read_bytes()
+        notices_bytes = (ROOT / "THIRD_PARTY_NOTICES.txt").read_bytes()
+
+        def write_manifest(**overrides):
+            m = {
+                "schema_version": 1,
+                "id": "v3_freight",
+                "name": "V3 Freight Logistics",
+                "version": "0.1.1",
+                "dll": PLUGIN_DLL_NAME,
+                "dll_sha256": hashlib.sha256(dll_bytes).hexdigest(),
+                "min_api_version": 1,
+                "capabilities": "hook,gfx",
+                "game_builds": "release/1.15.3;6b0d428d-612f000",
+                "load_order": 200,
+            }
+            m.update(overrides)
+            raw = (json.dumps(m, indent=2) + "\n").encode("utf-8")
+            (plugin_dir / "plugin.json").write_bytes(raw)
+            return raw
+
+        (plugin_dir / PLUGIN_DLL_NAME).write_bytes(dll_bytes)
+        # Put stale notice copies inside plugin_dir to confirm packager reads base_root instead.
+        (plugin_dir / "LICENSE").write_bytes(b"STALE LICENSE\n")
+        (plugin_dir / "THIRD_PARTY_NOTICES.txt").write_bytes(b"STALE NOTICES\n")
+        manifest_bytes = write_manifest()
+
+        zip_path, sums_path = package_plugin_release(
+            tag="v0.1.1",
+            dist_dir=base / "dist-plugin",
+            output_dir=base / "out1",
+            repo_root=ROOT,
+        )
+        assert zip_path.name == archive_name("v0.1.1", plugin=True)
+        assert "v3mf-plugin" in zip_path.name
+        first_zip = zip_path.read_bytes()
+        zip_path2, _ = package_plugin_release(
+            tag="v0.1.1",
+            dist_dir=base / "dist-plugin",
+            output_dir=base / "out2",
+            repo_root=ROOT,
+        )
+        assert zip_path2.read_bytes() == first_zip, "Plugin ZIP output must be reproducible"
+
+        expected_names = [
+            f"{PLUGIN_ARC_DIR}/{PLUGIN_DLL_NAME}",
+            f"{PLUGIN_ARC_DIR}/plugin.json",
+            f"{PLUGIN_ARC_DIR}/LICENSE",
+            f"{PLUGIN_ARC_DIR}/THIRD_PARTY_NOTICES.txt",
+        ]
+        with zipfile.ZipFile(zip_path) as zf:
+            assert zf.namelist() == expected_names
+            assert "version.dll" not in zf.namelist()
+            assert zf.read(expected_names[0]) == dll_bytes
+            assert zf.read(expected_names[1]) == manifest_bytes
+            assert zf.read(expected_names[2]) == lic_bytes
+            assert zf.read(expected_names[3]) == notices_bytes
+            for info in zf.infolist():
+                assert info.date_time == (2026, 1, 1, 0, 0, 0)
+
+        raw_sums = sums_path.read_bytes()
+        assert b"\r" not in raw_sums
+        parsed = dict(line.split("  ", 1)[::-1] for line in raw_sums.decode("utf-8").splitlines())
+        assert parsed == {
+            zip_path.name: hashlib.sha256(first_zip).hexdigest(),
+            expected_names[0]: hashlib.sha256(dll_bytes).hexdigest(),
+            expected_names[1]: hashlib.sha256(manifest_bytes).hexdigest(),
+            expected_names[2]: hashlib.sha256(lic_bytes).hexdigest(),
+            expected_names[3]: hashlib.sha256(notices_bytes).hexdigest(),
+        }
+
+        # Reject missing export, forwarded export, disallowed import, and bad PE manifest.
+        for bad_exports, bad_imports, bad_fwd, bad_pm in (
+            (["v3mf_plugin_load"], good_imports, None, good_pe_manifest),
+            (["v3mf_plugin_manifest"], good_imports, None, good_pe_manifest),
+            (good_exports, good_imports, {"v3mf_plugin_load"}, good_pe_manifest),
+            (good_exports, ["KERNEL32.dll", "libstdc++-6.dll"], None, good_pe_manifest),
+            (good_exports, ["KERNEL32.dll", "d3d11.dll"], None, good_pe_manifest),
+            (good_exports, ["KERNEL32.dll", "D3DCOMPILER_47.dll"], None, good_pe_manifest),
+            (good_exports, ["KERNEL32.dll", "dwmapi.dll"], None, good_pe_manifest),
+            (good_exports, ["KERNEL32.dll", "winhttp.dll"], None, good_pe_manifest),
+            (good_exports, good_imports, None, {**good_pe_manifest, "id": "other_id"}),
+            (good_exports, good_imports, None, {**good_pe_manifest, "version": "9.9.9"}),
+            (good_exports, good_imports, None, {**good_pe_manifest, "struct_size": 48}),
+        ):
+            bad_dll = _build_pe64(
+                core_payload,
+                rcdata=rcdata,
+                exports=bad_exports,
+                imports=bad_imports,
+                forwarded_exports=bad_fwd,
+                manifest=bad_pm,
+            )
+            (plugin_dir / PLUGIN_DLL_NAME).write_bytes(bad_dll)
+            write_manifest(dll_sha256=hashlib.sha256(bad_dll).hexdigest())
+            try:
+                package_plugin_release(tag="v0.1.1", dist_dir=base / "dist-plugin", output_dir=base / "bad", repo_root=ROOT)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(
+                    f"Expected ValueError for exports={bad_exports} imports={bad_imports} fwd={bad_fwd} pm={bad_pm}"
+                )
+
+        (plugin_dir / PLUGIN_DLL_NAME).write_bytes(dll_bytes)
+        for bad_field in (
+            {"dll_sha256": "0" * 64},
+            {"capabilities": ["hook", "gfx"]},
+            {"game_builds": ["release/1.15.3;6b0d428d-612f000"]},
+            {"game_builds": ""},
+            {"id": "wrong_id"},
+            {"dll": "freight.dll"},
+        ):
+            write_manifest(**bad_field)
+            try:
+                package_plugin_release(tag="v0.1.1", dist_dir=base / "dist-plugin", output_dir=base / "bad", repo_root=ROOT)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"Expected ValueError for bad manifest field {bad_field}")
+
+
 def main() -> int:
     test_package_release()
+    test_package_plugin_release()
     test_release_notes()
     print("PASS release packaging and release notes checks")
     return 0

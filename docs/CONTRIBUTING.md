@@ -53,10 +53,11 @@ R312 起，[构建](../native/build.ps1)、[测试](../native/build_tests.ps1)�
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File native\build.ps1 -Offline
+powershell -ExecutionPolicy Bypass -File native\build.ps1 -Offline -Plugin
 powershell -ExecutionPolicy Bypass -File native\build_tests.ps1 -Offline
 ```
 
-试编输出到 `native/build/offline-1.15.3/dist/`，离线测试输出到 `native/build/tests/offline-1.15.3/`，部分工具共用 `native/build/tests/`。离线测试跳过部署和 DLL 运行时套件，1.15.3 仍需对应 EXE、原版 GUI 和纹理。两脚本均接受 `-Profile 1.15.1`。旧版离线模式跳过精确 EXE 验证。
+试编输出到 `native/build/offline-1.15.3/dist/`（加 `-Plugin` 输出 `native/build/offline-1.15.3/dist-plugin/V3Performance/plugins/v3_freight/`），离线测试输出到 `native/build/tests/offline-1.15.3/`，部分工具共用 `native/build/tests/`。`native/build.ps1 -Plugin` 产物 `v3_freight.dll` 通过 `LOAD_LIBRARY_SEARCH_SYSTEM32` 动态加载 `d3d11.dll`、`D3DCOMPILER_47.dll`、`dwmapi.dll` 以满足 V3ModFramework 严格系统 DLL 白名单，并用 `plugin.json` 的分号分隔 `game_builds` 字符串与磁盘 `v3mf_plugin_manifest` 对齐；可编辑资源（`assets/`、`native-gui/`、`data/`、`EDITING_RESOURCES.txt` 与 `*.zip`）经 `api->plugin_dir_utf8()` 落于插件目录，首次启动只读无损迁移旧 `binaries\freight\` 中用户修改过的文件并写入 `.legacy_migrated`（不改旧目录）。插件模式在宿主 `NoFires/victoria3-performance-improvement` Draft PR #33 Phase 0 两阶段启动落地前无法保证 `MountData` 必早于 VFS 枚举；独立过渡版 `version.dll + freight/freight.dll` 继续保留。离线测试跳过部署和 DLL 运行时套件，1.15.3 仍需对应 EXE、原版 GUI 和纹理。两脚本均接受 `-Profile 1.15.1`。旧版离线模式跳过精确 EXE 验证。
 
 正式构建和完整回归按以下顺序逐条运行，出错先定位。**完整回归、自测、安装和卸载前关闭所有游戏实例**，不要为了测试结束玩家进程。
 
@@ -91,5 +92,5 @@ python tools\agent_preflight.py --release --owner $owner
 ## 发布检查
 
 - 源码提交不含 `dist/`、`native/build/`、`release_out/`、`.local/`、游戏 EXE、存档、原始日志、转储、个人信息或私有分析资料。不要直接打包整个工作目录。
-- 本项目源码采用 **MIT + No Capture License（`MITNC-1.1`）**，详见 [LICENSE](../LICENSE)；核对[第三方声明](../THIRD_PARTY_NOTICES.txt)与派生数据、界面和着色器的范围。标准一键解压玩家包通过 `python -B tools\package_release.py --tag <tag>`（或 `.github/workflows/release.yml` 推送 `v*` 标签自动构建）生成，仅收录根目录 `version.dll`、`freight/freight.dll`、`freight/LICENSE` 与 `freight/THIRD_PARTY_NOTICES.txt` 以及配套 `SHA256SUMS.txt`；链接时去除调试信息。推送 `v*` 标签前先在 `docs/CHANGELOG.md` 添加对应条目并通过 `python -B tools\check_docs.py --tag <tag>`。
+- 本项目源码采用 **MIT + No Capture License（`MITNC-1.1`）**，详见 [LICENSE](../LICENSE)；核对[第三方声明](../THIRD_PARTY_NOTICES.txt)与派生数据、界面和着色器的范围。标准一键解压玩家包通过 `python -B tools\package_release.py --tag <tag>`（或 `.github/workflows/release.yml` 推送 `v*` 标签自动构建）生成，仅收录根目录 `version.dll`、`freight/freight.dll`、`freight/LICENSE` 与 `freight/THIRD_PARTY_NOTICES.txt` 以及配套 `SHA256SUMS.txt`；链接时去除调试信息。R315 另提供 `python -B tools\package_release.py --plugin` 打包 V3ModFramework 插件包（`V3Performance/plugins/v3_freight/{v3_freight.dll, plugin.json, LICENSE, THIRD_PARTY_NOTICES.txt}`），执行严格系统 DLL 白名单、无转发导出、`game_builds` 字符串与磁盘 `v3mf_plugin_manifest` 一致性校验。推送 `v*` 标签前先在 `docs/CHANGELOG.md` 添加对应条目并通过 `python -B tools\check_docs.py --tag <tag>`。
 - 玩家交付物只需两份 DLL。附上适配版本、SHA256、安装和恢复办法、默认经济设置与实测限制。原始 starter 清单只描述当时的文本包，不用于判断当前文件可否删除。
