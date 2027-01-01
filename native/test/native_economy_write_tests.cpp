@@ -3,6 +3,7 @@
 #include "native_snapshot.h"
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 
 using namespace v3;
@@ -431,19 +432,48 @@ int main() {
   CHECK(!decode());
 
   uint32_t outId = 0;
-  if constexpr (kRvaGameIsMultiplayer != 0) {
+  const char* reason = nullptr;
+  if constexpr (kRvaMpRole != 0 && kRvaGameIsMultiplayer != 0) {
+    constexpr uint64_t mpRoleAddr = module + kRvaMpRole;
     constexpr uint64_t multiplayer = module + kRvaGameIsMultiplayer;
-    CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
-    put(multiplayer, uint32_t(0x100));
-    CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
-    put(multiplayer, uint32_t(1));
-    CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
+    // Both flags missing -> refused (mp_role checked first).
+    CHECK(!ValidateEconomySession(read, module, world, &reason) && reason &&
+          std::strcmp(reason, "mp_role_unreadable") == 0);
+    // Only 0x05C9D6D0 == 0 while 0x05C9D578 unreadable -> refused.
     put(multiplayer, uint32_t(0));
-    CHECK(ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId) && outId == fullHandle);
+    CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId, nullptr, &reason) &&
+          reason && std::strcmp(reason, "mp_role_unreadable") == 0);
+    // Only 0x05C9D578 != 0 (Client=1 / Host=2) while 0x05C9D6D0 == 0 -> refused.
+    put(mpRoleAddr, uint8_t(1));
+    CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId, nullptr, &reason) &&
+          reason && std::strcmp(reason, "mp_role_nonzero") == 0);
+    put(mpRoleAddr, uint8_t(2));
+    CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId, nullptr, &reason) &&
+          reason && std::strcmp(reason, "mp_role_nonzero") == 0);
+    // Only 0x05C9D578 == 0 while 0x05C9D6D0 unreadable -> refused.
+    put(mpRoleAddr, uint8_t(0));
+    mem.erase(multiplayer);
+    mem.erase(multiplayer + 1);
+    mem.erase(multiplayer + 2);
+    mem.erase(multiplayer + 3);
+    CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId, nullptr, &reason) &&
+          reason && std::strcmp(reason, "game_is_multiplayer_unreadable") == 0);
+    // Only 0x05C9D6D0 != 0 while 0x05C9D578 == 0 -> refused.
+    put(multiplayer, uint32_t(0x100));
+    CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId, nullptr, &reason) &&
+          reason && std::strcmp(reason, "game_is_multiplayer_nonzero") == 0);
+    put(multiplayer, uint32_t(1));
+    CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId, nullptr, &reason) &&
+          reason && std::strcmp(reason, "game_is_multiplayer_nonzero") == 0);
+    // Both flags == 0 -> allowed.
+    put(multiplayer, uint32_t(0));
+    CHECK(ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId, nullptr, &reason) &&
+          outId == fullHandle && reason == nullptr);
 
     // The additional machine flag must also be clear.
     put(machine + 0x148, uint8_t(1));
-    CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
+    CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId, nullptr, &reason) &&
+          reason && std::strcmp(reason, "invalid_session_state") == 0);
     put(machine + 0x148, uint8_t(0));
 
     // Wrong world -> refused!
@@ -466,8 +496,13 @@ int main() {
     put(table + 8 + 5ull * 16ull, uint64_t(0x90000));
     CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
   } else {
-    // Profiles without a verified multiplayer flag fail closed.
-    CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId));
+    // Profiles without both verified multiplayer flag RVAs fail closed even when memory bytes are zero.
+    put(module + 0x05C9D578, uint8_t(0));
+    put(module + 0x05C9D6D0, uint32_t(0));
+    CHECK(!ValidateLiveStateMarketWriteTarget(read, module, world, stateObj + 0x18, &outId, nullptr, &reason) &&
+          reason != nullptr);
+    CHECK(std::strcmp(reason, kRvaMpRole == 0 ? "mp_role_rva_unverified"
+                                              : "game_is_multiplayer_rva_unverified") == 0);
   }
 
   EconomyWriteRegistry reg;

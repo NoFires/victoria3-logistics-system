@@ -13,7 +13,7 @@ def verified_profile(data, version):
     index = 1 if version == '1.15.1' else 2
     text = re.sub(r'#ifndef FREIGHT_PROFILE_1153\n(.*?)#else\n(.*?)#endif',
                   lambda m: m[index], text, flags=re.S)
-    text = re.sub(r'ProfileValue\((0x[0-9A-Fa-f]+), (0x[0-9A-Fa-f]+|0)\)',
+    text = re.sub(r'ProfileValue\((0x[0-9A-Fa-f]+|0), (0x[0-9A-Fa-f]+|0)\)',
                   lambda m: m[index], text)
     expected = re.search(r'kExpectedExeSha256\s*=\s*"([0-9a-f]{64})"', text)[1]
     if f'kGameVersion = "{version}"' not in text or hashlib.sha256(data).hexdigest() != expected:

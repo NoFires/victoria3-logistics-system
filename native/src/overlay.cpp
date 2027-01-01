@@ -18,7 +18,11 @@
 #include <imgui_impl_dx11.h>
 #include <imgui_impl_win32.h>
 
-#include <MinHook.h>
+#include "hook_backend.h"
+#include "v3mf_plugin.h"
+#ifdef FREIGHT_V3MF_PLUGIN
+#include "../third_party/v3mf/v3mf.h"
+#endif
 #include <dxgi1_2.h>
 #include <dxgi1_4.h>
 
@@ -70,6 +74,23 @@ std::string TrimAscii(std::string s) {
   while (!s.empty() && isWs(static_cast<unsigned char>(s.back()))) s.pop_back();
   return s;
 }
+using FnD3D11CreateDeviceAndSwapChain = HRESULT(WINAPI*)(
+    IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL*, UINT, UINT,
+    const DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**, ID3D11Device**, D3D_FEATURE_LEVEL*,
+    ID3D11DeviceContext**);
+FnD3D11CreateDeviceAndSwapChain ResolveD3D11CreateDeviceAndSwapChain() {
+  static const FnD3D11CreateDeviceAndSwapChain s_fn = []() -> FnD3D11CreateDeviceAndSwapChain {
+    static HMODULE s_mod = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!s_mod) return nullptr;
+    return reinterpret_cast<FnD3D11CreateDeviceAndSwapChain>(
+        reinterpret_cast<void*>(GetProcAddress(s_mod, "D3D11CreateDeviceAndSwapChain")));
+  }();
+  return s_fn;
+}
+// Persistent trampoline slots passed directly to hook_raw so callbacks never read unset pointers.
+void* g_origStateUpdateAccessAndImpactSlot = nullptr;
+void* g_origStateRebuildOrdersSlot = nullptr;
+#ifndef FREIGHT_V3MF_PLUGIN
 std::wstring DetectChainDllName() {
   const std::wstring exeDir = DirectoryOf(ModulePath(nullptr));
   if (!exeDir.empty()) {
@@ -93,6 +114,7 @@ std::wstring DetectChainDllName() {
   }
   return L"version_orig.dll";
 }
+#endif
 thread_local unsigned g_frameTimingDepth=0;
 using FnSetPath = void(__fastcall*)(void*, void*);
 using FnAppend = void(__fastcall*)(void*, void*);
@@ -1231,7 +1253,9 @@ bool Overlay::Install(std::string* error) {
   m_dataDir += L"\\ironroad";
   if (!RuntimeDataDirectory().empty()) m_dataDir = RuntimeDataDirectory();
   m_settingsPath = m_dataDir + L"\\freight.ini";
-  if (!RuntimeDataDirectory().empty()) {
+  if (!RuntimeRootDirectory().empty()) {
+    m_settingsPath = RuntimeRootDirectory() + L"\\freight.ini";
+  } else if (!RuntimeDataDirectory().empty()) {
     const auto root = DirectoryOf(RuntimeDataDirectory());
     if (!root.empty()) m_settingsPath = root + L"\\freight.ini";
   }
@@ -1293,9 +1317,9 @@ bool Overlay::Install(std::string* error) {
         V3_INFO("synthetic freight test snapshot restored (%zu orders)", snapshot->orders.size());
     }
   }
-  auto hookInit = MH_Initialize();
-  if (hookInit != MH_OK && hookInit != MH_ERROR_ALREADY_INITIALIZED) {
-    if (error) *error = "MinHook initialization failed";
+  std::string hookErr;
+  if (!v3::hooks::Initialize(&hookErr)) {
+    if (error) *error = hookErr.empty() ? "Hook backend initialization failed" : hookErr;
     return false;
   }
 
@@ -1308,41 +1332,56 @@ bool Overlay::Install(std::string* error) {
     if (m_settings.nativeVariables && m_stateDataLoaded) {
       void* end=base+kRvaAccessScopeEnd;
       void* retire=base+kRvaDestroyNativeWorld;
-      if (MH_CreateHook(retire,(LPVOID)&Overlay::DestroyNativeWorldThunk,&m_origDestroyNativeWorld)==MH_OK &&
-          MH_EnableHook(retire)==MH_OK &&
-          MH_CreateHook(end,(LPVOID)&Overlay::AccessScopeEndThunk,&m_origAccessScopeEnd)==MH_OK &&
-          MH_EnableHook(end)==MH_OK) {
+#ifdef FREIGHT_V3MF_PLUGIN
+      const bool retireOk = v3::hooks::Install("destroy_native_world", retire,
+                                               reinterpret_cast<void*>(&Overlay::DestroyNativeWorldSafePre),
+                                               nullptr, v3::hooks::Kind::Safe, &hookErr);
+#else
+      const bool retireOk = v3::hooks::Install("destroy_native_world", retire,
+                                               reinterpret_cast<void*>(&Overlay::DestroyNativeWorldThunk),
+                                               &m_origDestroyNativeWorld, v3::hooks::Kind::Safe, &hookErr);
+#endif
+      const bool endOk = retireOk && v3::hooks::Install("access_scope_end", end,
+                                                        reinterpret_cast<void*>(&Overlay::AccessScopeEndThunk),
+                                                        &m_origAccessScopeEnd, v3::hooks::Kind::Raw, &hookErr);
+      if (retireOk && endOk) {
         if (m_settings.economyBeta > 0 || m_settings.economySettle) EnsureEconomyWriteHooks();
         m_nativeCaptureHooked.store(true);
         RequestNativeSnapshot();
         V3_INFO("native world retirement and completed command snapshot hooks installed");
-      } else V3_WARN("native world retirement/capture hook failed; economy unavailable");
+      } else {
+        if (retireOk) {
+          std::string rbErr;
+          v3::hooks::Disable(retire, &rbErr);
+        }
+        V3_WARN("native world retirement/capture hook failed (%s); economy unavailable", hookErr.c_str());
+      }
     }
     if (m_settings.probeAccess && !kNativeDiagnosticsVerified)
       V3_WARN("native diagnostics disabled: this build's optional hooks are not verified");
     if (m_settings.probeAccess && kNativeDiagnosticsVerified) {
       void* tick=base+kRvaPartialDailyTick;
-      if (MH_CreateHook(tick,(LPVOID)&PartialDailyTickThunk,
-                        (LPVOID*)&g_origPartialDailyTick)==MH_OK && MH_EnableHook(tick)==MH_OK)
+      if (v3::hooks::Install("partial_daily_tick", tick, reinterpret_cast<void*>(&PartialDailyTickThunk),
+                             reinterpret_cast<void**>(&g_origPartialDailyTick), v3::hooks::Kind::Raw, &hookErr))
         V3_INFO("native access tick probe installed (16 observations only)");
-      else V3_WARN("native access tick probe hook failed");
+      else V3_WARN("native access tick probe hook failed: %s", hookErr.c_str());
       constexpr uint8_t straitSignature[] = {0x40,0x53,0x55,0x57,0x41,0x56,0x48,0x83};
       void* permission=base+0x00BE7C10;
       if(std::memcmp(permission,straitSignature,sizeof(straitSignature))!=0)
         V3_WARN("native strait probe refused: signature mismatch");
-      else if(MH_CreateHook(permission,(LPVOID)&StraitPermissionProbe,(LPVOID*)&g_origStraitPermission)==MH_OK &&
-              MH_EnableHook(permission)==MH_OK)
+      else if(v3::hooks::Install("strait_permission", permission, reinterpret_cast<void*>(&StraitPermissionProbe),
+                                 reinterpret_cast<void**>(&g_origStraitPermission), v3::hooks::Kind::Raw, &hookErr))
         V3_INFO("native strait probe installed (32 observations only)");
-      else V3_WARN("native strait probe hook failed");
+      else V3_WARN("native strait probe hook failed: %s", hookErr.c_str());
       constexpr uint8_t classificationSignature[]={0x48,0x89,0x4c,0x24,0x08,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56};
       void* classification=base+0x0141FDA0;
       if(std::memcmp(classification,classificationSignature,sizeof(classificationSignature))!=0)
         V3_WARN("native strait classification probe refused: signature mismatch");
       else if(g_origStraitPermission &&
-              MH_CreateHook(classification,(LPVOID)&StraitClassificationProbe,(LPVOID*)&g_origStraitClassification)==MH_OK &&
-              MH_EnableHook(classification)==MH_OK)
+              v3::hooks::Install("strait_classification", classification, reinterpret_cast<void*>(&StraitClassificationProbe),
+                                 reinterpret_cast<void**>(&g_origStraitClassification), v3::hooks::Kind::Raw, &hookErr))
         V3_INFO("native strait classification probe installed (owned outputs, diagnostic only)");
-      else V3_WARN("native strait classification probe hook failed");
+      else V3_WARN("native strait classification probe hook failed: %s", hookErr.c_str());
       constexpr uint8_t buildSignature[]={0x48,0x89,0x4c,0x24,0x08,0x55,0x53,0x56,0x57,0x41,0x54,0x41,0x55};
       constexpr uint8_t constructorSignature[]={0x4c,0x89,0x44,0x24,0x18,0x48,0x89,0x54,0x24,0x10,0x53,0x41,0x54};
       void* build=base+0x0140D830;void* constructor=base+0x0140FAA0;
@@ -1350,113 +1389,132 @@ bool Overlay::Install(std::string* error) {
          std::memcmp(constructor,constructorSignature,sizeof(constructorSignature))!=0)
         V3_WARN("native domestic lane probe refused: signature mismatch");
       else if(g_origStraitClassification &&
-              MH_CreateHook(constructor,(LPVOID)&ShippingConstructorProbe,(LPVOID*)&g_origShippingConstructor)==MH_OK &&
-              MH_CreateHook(build,(LPVOID)&DomesticLaneBuildProbe,(LPVOID*)&g_origDomesticLaneBuild)==MH_OK &&
-              MH_EnableHook(constructor)==MH_OK && MH_EnableHook(build)==MH_OK)
+              v3::hooks::Install("shipping_constructor", constructor, reinterpret_cast<void*>(&ShippingConstructorProbe),
+                                 reinterpret_cast<void**>(&g_origShippingConstructor), v3::hooks::Kind::Raw, &hookErr) &&
+              v3::hooks::Install("domestic_lane_build", build, reinterpret_cast<void*>(&DomesticLaneBuildProbe),
+                                 reinterpret_cast<void**>(&g_origDomesticLaneBuild), v3::hooks::Kind::Raw, &hookErr))
         V3_INFO("native domestic lane probe installed (natural builds, diagnostic only)");
-      else V3_WARN("native domestic lane probe hook failed");
+      else V3_WARN("native domestic lane probe hook failed: %s", hookErr.c_str());
       constexpr uint8_t tradeSignature[]={0x48,0x8b,0xc4,0x48,0x89,0x58,0x10,0x4c,0x89,0x48,0x20,0x4c,0x89,0x40,0x18};
       void* tradeSearch=base+0x0141F1D0;
       if(std::memcmp(tradeSearch,tradeSignature,sizeof(tradeSignature))!=0)
         V3_WARN("native trade search probe refused: signature mismatch");
       else if(g_origStraitClassification &&
-              MH_CreateHook(tradeSearch,(LPVOID)&NativeTradeSearchProbe,(LPVOID*)&g_origNativeTradeSearch)==MH_OK && MH_EnableHook(tradeSearch)==MH_OK)
+              v3::hooks::Install("native_trade_search", tradeSearch, reinterpret_cast<void*>(&NativeTradeSearchProbe),
+                                 reinterpret_cast<void**>(&g_origNativeTradeSearch), v3::hooks::Kind::Raw, &hookErr))
         V3_INFO("native trade search probe installed (seven slots, 4352 owned results, scoped budgets, diagnostic only)");
-      else V3_WARN("native trade search probe hook failed");
+      else V3_WARN("native trade search probe hook failed: %s", hookErr.c_str());
       constexpr uint8_t portSignature[]={0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x48,0x89,0x7c,0x24,0x18};
       void* portSearch=base+0x014500F0;
       if(std::memcmp(portSearch,portSignature,sizeof(portSignature))!=0)
         V3_WARN("native port selection probe refused: signature mismatch");
       else if(g_origNativeTradeSearch && g_origDomesticLaneBuild &&
-              MH_CreateHook(portSearch,(LPVOID)&NativePortSearchProbe,(LPVOID*)&g_origNativePortSearch)==MH_OK && MH_EnableHook(portSearch)==MH_OK)
+              v3::hooks::Install("native_port_search", portSearch, reinterpret_cast<void*>(&NativePortSearchProbe),
+                                 reinterpret_cast<void**>(&g_origNativePortSearch), v3::hooks::Kind::Raw, &hookErr))
         V3_INFO("native port selection probe installed (nine slots, full states, natural calls, diagnostic only)");
-      else V3_WARN("native port selection probe hook failed");
+      else V3_WARN("native port selection probe hook failed: %s", hookErr.c_str());
       constexpr uint8_t pathSignature[]={0x48,0x8b,0xc4,0x48,0x89,0x50,0x10,0x55,0x53,0x56,0x57,0x41,0x54};
       void* path=base+0x014043D0;
       if(std::memcmp(path,pathSignature,sizeof(pathSignature))!=0)
         V3_WARN("native path probe refused: signature mismatch");
-      else if(MH_CreateHook(path,(LPVOID)&NativePathSearchProbe,(LPVOID*)&g_origNativePathSearch)==MH_OK && MH_EnableHook(path)==MH_OK)
+      else if(v3::hooks::Install("native_path_search", path, reinterpret_cast<void*>(&NativePathSearchProbe),
+                                 reinterpret_cast<void**>(&g_origNativePathSearch), v3::hooks::Kind::Raw, &hookErr))
         V3_INFO("native path probe installed (natural searches, 64 owned results, diagnostic only)");
-      else V3_WARN("native path probe hook failed");
+      else V3_WARN("native path probe hook failed: %s", hookErr.c_str());
     }
     if (m_settings.probePanelMarket && kNativeDiagnosticsVerified) {
       constexpr uint8_t expected[] = {0x40,0x53,0x48,0x83,0xEC,0x30,0x48,0x83,0xC1,0x70};
       void* getter = base + 0x0225AC90;
       if (std::memcmp(getter, expected, sizeof(expected)) != 0) {
         V3_WARN("panel market probe refused: getter signature mismatch");
-      } else if (MH_CreateHook(getter, (LPVOID)&PanelMarketThunk,
-                               (LPVOID*)&g_origPanelMarket) == MH_OK &&
-                 MH_EnableHook(getter) == MH_OK) {
+      } else if (v3::hooks::Install("panel_market", getter, reinterpret_cast<void*>(&PanelMarketThunk),
+                                    reinterpret_cast<void**>(&g_origPanelMarket), v3::hooks::Kind::Raw, &hookErr)) {
         V3_INFO("panel market getter probe installed (observation only)");
       } else {
-        V3_WARN("panel market getter probe hook failed");
+        V3_WARN("panel market getter probe hook failed: %s", hookErr.c_str());
       }
     }
     if (m_settings.probeRegister && kNativeDiagnosticsVerified) {
       void* reg = base + kRvaScriptRegister;
-      if (MH_CreateHook(reg, (LPVOID)&ScriptRegisterThunk,
-                        (LPVOID*)&g_origScriptRegister) == MH_OK &&
-          MH_EnableHook(reg) == MH_OK) {
+      if (v3::hooks::Install("script_register", reg, reinterpret_cast<void*>(&ScriptRegisterThunk),
+                             reinterpret_cast<void**>(&g_origScriptRegister), v3::hooks::Kind::Raw, &hookErr)) {
         V3_INFO("script register probe installed at %p", reg);
       } else {
-        V3_WARN("script register probe hook failed");
+        V3_WARN("script register probe hook failed: %s", hookErr.c_str());
       }
     }
-    if (MH_CreateHook(base + kRvaRenderPass, (LPVOID)&Overlay::PassThunk, &m_origPass) == MH_OK &&
-        MH_CreateHook(base + kRvaSetPath, (LPVOID)&Overlay::SetPathThunk, &m_origSetPath) == MH_OK &&
-        MH_CreateHook(base + kRvaBucketAppend, (LPVOID)&Overlay::AppendThunk, &m_origAppend) == MH_OK) {
-      m_nativeHooks = MH_EnableHook(MH_ALL_HOOKS) == MH_OK;      V3_INFO("native hooks installed (render pass %p, set path %p, append %p)",
+#ifdef FREIGHT_V3MF_PLUGIN
+    auto* v3mfApi = v3::hooks::GetV3mfApi();
+    const bool passOk = v3mfApi && V3MF_HAS(v3mfApi, hook_safe) &&
+                        v3mfApi->hook_safe(base + kRvaRenderPass, &Overlay::PassSafePre, &Overlay::PassSafePost, nullptr) == V3MF_OK;
+#else
+    const bool passOk = v3::hooks::Install("arrow_render_pass", base + kRvaRenderPass,
+                                           reinterpret_cast<void*>(&Overlay::PassThunk),
+                                           &m_origPass, v3::hooks::Kind::Safe, &hookErr);
+#endif
+    const bool setPathOk = v3::hooks::Install("arrow_set_path", base + kRvaSetPath,
+                                              reinterpret_cast<void*>(&Overlay::SetPathThunk),
+                                              &m_origSetPath, v3::hooks::Kind::Raw, &hookErr);
+    const bool appendOk = v3::hooks::Install("arrow_bucket_append", base + kRvaBucketAppend,
+                                             reinterpret_cast<void*>(&Overlay::AppendThunk),
+                                             &m_origAppend, v3::hooks::Kind::Raw, &hookErr);
+    if (passOk && setPathOk && appendOk) {
+      m_nativeHooks = true;
+      V3_INFO("native hooks installed (render pass %p, set path %p, append %p)",
               base + kRvaRenderPass, base + kRvaSetPath, base + kRvaBucketAppend);
     } else {
-      V3_ERR("native hook creation failed");
+      std::string rbErr;
+      if (appendOk) v3::hooks::Disable(base + kRvaBucketAppend, &rbErr);
+      if (setPathOk) v3::hooks::Disable(base + kRvaSetPath, &rbErr);
+      if (passOk) v3::hooks::Disable(base + kRvaRenderPass, &rbErr);
+      V3_ERR("native hook installation failed (pass=%d setPath=%d append=%d: %s)",
+             int(passOk), int(setPathOk), int(appendOk), hookErr.c_str());
     }
     if (m_settings.probeEconomy && kNativeDiagnosticsVerified) {
       void* target = base + 0x019791F0;
-      if (MH_CreateHook(target, (LPVOID)&EconomyCallbackThunk,
-                        (LPVOID*)&g_origEconomyCallback) == MH_OK &&
-          MH_EnableHook(target) == MH_OK) {
+      if (v3::hooks::Install("economy_callback", target, reinterpret_cast<void*>(&EconomyCallbackThunk),
+                             reinterpret_cast<void**>(&g_origEconomyCallback), v3::hooks::Kind::Raw, &hookErr)) {
         V3_INFO("economy production probe installed at %p", target);
         void* reader = base + 0x0195BA00;
-        if (MH_CreateHook(reader, (LPVOID)&ProductionReaderThunk,
-                          (LPVOID*)&g_origProductionReader) == MH_OK &&
-            MH_EnableHook(reader) == MH_OK) {
+        if (v3::hooks::Install("production_reader", reader, reinterpret_cast<void*>(&ProductionReaderThunk),
+                               reinterpret_cast<void**>(&g_origProductionReader), v3::hooks::Kind::Raw, &hookErr)) {
           V3_INFO("economy reader probe installed at %p", reader);
         } else {
-          V3_WARN("economy reader probe hook failed");
+          V3_WARN("economy reader probe hook failed: %s", hookErr.c_str());
         }
         void* keyed = base + 0x0103F3C0;
         void* indexed = base + 0x0103F440;
-        if (MH_CreateHook(keyed, (LPVOID)&ContainerKeyedThunk,
-                          (LPVOID*)&g_origContainerKeyed) == MH_OK &&
-            MH_EnableHook(keyed) == MH_OK) {
+        if (v3::hooks::Install("container_keyed", keyed, reinterpret_cast<void*>(&ContainerKeyedThunk),
+                               reinterpret_cast<void**>(&g_origContainerKeyed), v3::hooks::Kind::Raw, &hookErr)) {
           V3_INFO("economy keyed container probe installed at %p", keyed);
         } else {
-          V3_WARN("economy keyed container hook failed");
+          V3_WARN("economy keyed container hook failed: %s", hookErr.c_str());
         }
-        if (MH_CreateHook(indexed, (LPVOID)&ContainerIndexedThunk,
-                          (LPVOID*)&g_origContainerIndexed) == MH_OK &&
-            MH_EnableHook(indexed) == MH_OK) {
+        if (v3::hooks::Install("container_indexed", indexed, reinterpret_cast<void*>(&ContainerIndexedThunk),
+                               reinterpret_cast<void**>(&g_origContainerIndexed), v3::hooks::Kind::Raw, &hookErr)) {
           V3_INFO("economy indexed container probe installed at %p", indexed);
         } else {
-          V3_WARN("economy indexed container hook failed");
+          V3_WARN("economy indexed container hook failed: %s", hookErr.c_str());
         }
       } else {
-        V3_WARN("economy production probe hook failed");
+        V3_WARN("economy production probe hook failed: %s", hookErr.c_str());
       }
     }
   } else {
     V3_WARN("native profile not ready; arrow hooks disabled");
   }
 
+#ifndef FREIGHT_V3MF_PLUGIN
   // shortcut: the standard chain lost Present after frame one here. Replace this boot-thread delay once a reliable first-frame signal is available.
   const std::wstring chainDll = DetectChainDllName();
   if (Game::Instance().Ready() && GetModuleHandleW(chainDll.c_str())) {
     V3_INFO("detected chain module '%s'; delaying DXGI probe 9 s", Narrow(chainDll).c_str());
     Sleep(9000);
   }
+#endif
 
   // Build a throwaway swap chain to resolve IDXGISwapChain::Present. This runs on
-  // the bootstrap thread, never under the loader lock.
+  // the bootstrap thread (or main thread under V3MF), never under the loader lock.
   WNDCLASSEXW wc{};
   wc.cbSize = sizeof(wc);
   wc.lpfnWndProc = DefWindowProcW;
@@ -1485,9 +1543,11 @@ bool Overlay::Install(std::string* error) {
   ID3D11Device* probeDevice = nullptr;
   ID3D11DeviceContext* probeContext = nullptr;
   D3D_FEATURE_LEVEL level{};
-  HRESULT hr = D3D11CreateDeviceAndSwapChain(
-      nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &desc,
-      &probeSwap, &probeDevice, &level, &probeContext);
+  auto d3d11Create = ResolveD3D11CreateDeviceAndSwapChain();
+  HRESULT hr = d3d11Create
+                   ? d3d11Create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                                 D3D11_SDK_VERSION, &desc, &probeSwap, &probeDevice, &level, &probeContext)
+                   : E_FAIL;
   if (FAILED(hr) || !probeSwap) {
     DestroyWindow(probe);
     UnregisterClassW(L"IronroadProbeWindow", wc.hInstance);
@@ -1498,24 +1558,35 @@ bool Overlay::Install(std::string* error) {
   void** vt = *(void***)probeSwap;
   void* presentAddr = vt[8];
   void* resizeAddr = vt[13];
-  MH_STATUS s1 = MH_CreateHook(presentAddr, (LPVOID)&Overlay::PresentThunk, &m_origPresent);
-  MH_STATUS sr = MH_CreateHook(resizeAddr, (LPVOID)&Overlay::ResizeBuffersThunk, &m_origResizeBuffers);
   // Present1 belongs to the optional IDXGISwapChain1 interface, which may
   // have a different vtable from the base swap chain.
   IDXGISwapChain1* probeSwap1 = nullptr;
   void* present1Addr = nullptr;
-  MH_STATUS s2 = MH_ERROR_UNSUPPORTED_FUNCTION;
   if (SUCCEEDED(probeSwap->QueryInterface(__uuidof(IDXGISwapChain1),
                                          reinterpret_cast<void**>(&probeSwap1))) && probeSwap1) {
     present1Addr = (*(void***)probeSwap1)[22];
-    if (present1Addr && present1Addr != presentAddr)
-      s2 = MH_CreateHook(present1Addr, (LPVOID)&Overlay::Present1Thunk, &m_origPresent1);
     probeSwap1->Release();
   }
-  if (s1 == MH_OK) s1 = MH_EnableHook(presentAddr);
-  if (s2 == MH_OK) s2 = MH_EnableHook(present1Addr);
-  if (sr == MH_OK) sr = MH_EnableHook(resizeAddr);
-  m_presentHooked = (s1 == MH_OK) || (s2 == MH_OK);
+#ifdef FREIGHT_V3MF_PLUGIN
+  auto* dxgiApi = v3::hooks::GetV3mfApi();
+  const bool haveSafe = dxgiApi && V3MF_HAS(dxgiApi, hook_safe);
+  const bool presentOk = haveSafe && dxgiApi->hook_safe(presentAddr, &Overlay::PresentSafePre, &Overlay::PresentSafePost, nullptr) == V3MF_OK;
+  const bool present1Ok = haveSafe && present1Addr && present1Addr != presentAddr &&
+                          dxgiApi->hook_safe(present1Addr, &Overlay::Present1SafePre, &Overlay::Present1SafePost, nullptr) == V3MF_OK;
+  const bool resizeOk = haveSafe && dxgiApi->hook_safe(resizeAddr, &Overlay::ResizeBuffersSafePre, &Overlay::ResizeBuffersSafePost, nullptr) == V3MF_OK;
+#else
+  const bool presentOk = v3::hooks::Install("dxgi_present", presentAddr,
+                                            reinterpret_cast<void*>(&Overlay::PresentThunk),
+                                            &m_origPresent, v3::hooks::Kind::Safe, &hookErr);
+  const bool present1Ok = present1Addr && present1Addr != presentAddr &&
+                          v3::hooks::Install("dxgi_present1", present1Addr,
+                                             reinterpret_cast<void*>(&Overlay::Present1Thunk),
+                                             &m_origPresent1, v3::hooks::Kind::Safe, &hookErr);
+  const bool resizeOk = v3::hooks::Install("dxgi_resize_buffers", resizeAddr,
+                                           reinterpret_cast<void*>(&Overlay::ResizeBuffersThunk),
+                                           &m_origResizeBuffers, v3::hooks::Kind::Safe, &hookErr);
+#endif
+  m_presentHooked = presentOk || present1Ok;
 
   probeSwap->Release();
   probeContext->Release();
@@ -1528,7 +1599,7 @@ bool Overlay::Install(std::string* error) {
     return false;
   }
   V3_INFO("present hook installed (present=%p present1=%p resize=%p resize_ok=%d)",
-          presentAddr, present1Addr, resizeAddr, int(sr == MH_OK));
+          presentAddr, present1Addr, resizeAddr, int(resizeOk));
   return true;
 }
 
@@ -2049,14 +2120,92 @@ bool Overlay::RecoverNativeWorld() {
 void __fastcall Overlay::PassThunk(void* ctx) {
   Overlay& o = Instance();
   if (o.m_inPass) {
-    ((void(__fastcall*)(void*))o.m_origPass)(ctx);
+    if (o.m_origPass) ((void(__fastcall*)(void*))o.m_origPass)(ctx);
     return;
   }
   o.m_inPass = true;
   o.OnRenderPass(ctx);
-  ((void(__fastcall*)(void*))o.m_origPass)(ctx);
+  if (o.m_origPass) ((void(__fastcall*)(void*))o.m_origPass)(ctx);
   o.m_inPass = false;
 }
+#ifdef FREIGHT_V3MF_PLUGIN
+void Overlay::PassSafePre(V3MF_HookCall* call) {
+  if (!call) return;
+  Overlay& o = Instance();
+  if (o.m_inPass) return;
+  o.m_inPass = true;
+  call->scratch[0] = 1;
+  o.OnRenderPass(reinterpret_cast<void*>(call->args[0]));
+}
+void Overlay::PassSafePost(V3MF_HookCall* call) {
+  if (!call) return;
+  if (call->scratch[0]) Instance().m_inPass = false;
+}
+void Overlay::ResizeBuffersSafePre(V3MF_HookCall* call) {
+  if (!call) return;
+  Overlay& o = Instance();
+  auto* self = reinterpret_cast<IDXGISwapChain*>(call->args[0]);
+  if (self && self == o.m_swap) o.ReleaseBackbuffer();
+}
+void Overlay::ResizeBuffersSafePost(V3MF_HookCall* call) {
+  if (!call) return;
+  const HRESULT hr = static_cast<HRESULT>(static_cast<uint32_t>(call->ret));
+  if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+    Instance().HandleDeviceLost(reinterpret_cast<IDXGISwapChain*>(call->args[0]));
+  }
+}
+void Overlay::PresentSafePre(V3MF_HookCall* call) {
+  if (!call) return;
+  Overlay& o = Instance();
+  auto* self = reinterpret_cast<IDXGISwapChain*>(call->args[0]);
+  const UINT flags = static_cast<UINT>(call->args[2]);
+  if (o.m_frameTiming) {
+    if (g_frameTimingDepth == 0) o.RecordFrameTiming(self, flags);
+    ++g_frameTimingDepth;
+    call->scratch[0] = 1;
+  }
+  const bool isMain = (o.m_imguiReady && self == o.m_swap) || o.IsMainSwapchain(self);
+  if (!isMain) return;
+  call->scratch[1] = 1;
+  if (!o.m_imguiReady && !o.m_initializing && !o.m_imguiDisabled && GetTickCount64() >= o.m_imguiRetryAt.load()) {
+    o.m_initializing = true;
+    if (!o.InitImGui(self) && !o.m_imguiDisabled) o.m_imguiRetryAt.store(GetTickCount64() + 1000);
+    o.m_initializing = false;
+  } else if (o.m_imguiReady) {
+    o.OnPresent(self);
+  }
+}
+void Overlay::PresentSafePost(V3MF_HookCall* call) {
+  if (!call) return;
+  Overlay& o = Instance();
+  if (call->scratch[0] && g_frameTimingDepth > 0) --g_frameTimingDepth;
+  if (!call->scratch[1]) return;
+  const HRESULT hr = static_cast<HRESULT>(static_cast<uint32_t>(call->ret));
+  if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+    o.HandleDeviceLost(reinterpret_cast<IDXGISwapChain*>(call->args[0]));
+  }
+  if (o.m_presentLog < 6) {
+    ++o.m_presentLog;
+    ImDrawData* dd = ImGui::GetCurrentContext() ? ImGui::GetDrawData() : nullptr;
+    const int vtx = dd ? dd->TotalVtxCount : (o.m_imguiReady && !o.m_visible.load() ? 0 : -1);
+    V3_INFO("present #%u hr=0x%08lx imgui=%d vtx=%d", o.m_presentLog, (unsigned long)hr,
+            (int)o.m_imguiReady, vtx);
+  }
+}
+void Overlay::Present1SafePre(V3MF_HookCall* call) {
+  PresentSafePre(call);
+}
+void Overlay::Present1SafePost(V3MF_HookCall* call) {
+  if (!call) return;
+  Overlay& o = Instance();
+  if (call->scratch[0] && g_frameTimingDepth > 0) --g_frameTimingDepth;
+  if (!call->scratch[1]) return;
+  const HRESULT hr = static_cast<HRESULT>(static_cast<uint32_t>(call->ret));
+  if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+    o.HandleDeviceLost(reinterpret_cast<IDXGISwapChain*>(call->args[0]));
+  }
+}
+#endif
 
 void Overlay::OnRenderPass(void* ctx) {
   ++m_passCalls;
@@ -3006,7 +3155,8 @@ static bool ReadEconomyField(uint64_t address, void* out, size_t size) {
 void __fastcall Overlay::StateUpdateAccessAndImpactThunk(void* stateMarketData) {
   using FnUpdateAccess = void(__fastcall*)(void*);
   auto& self = Instance();
-  auto* orig = reinterpret_cast<FnUpdateAccess>(self.m_origStateUpdateAccessAndImpact.load());
+  auto* orig = reinterpret_cast<FnUpdateAccess>(
+      __atomic_load_n(&g_origStateUpdateAccessAndImpactSlot, __ATOMIC_ACQUIRE));
   if (orig) orig(stateMarketData);
   if (!self.m_economyHooksInstalled.load()) return;
   const auto plan = self.m_economyWrites.CurrentPlan(self.m_economyWorld, self.m_snapshotMailbox);
@@ -3032,7 +3182,8 @@ void __fastcall Overlay::StateRebuildOrdersThunk(void* stateMarketData, uint8_t 
   using FnRebuildOrders = void(__fastcall*)(void*, uint8_t);
   using FnGoodsCounterAdd = void(__fastcall*)(void*, const void*, int64_t);
   auto& self = Instance();
-  auto* orig = reinterpret_cast<FnRebuildOrders>(self.m_origStateRebuildOrders.load());
+  auto* orig = reinterpret_cast<FnRebuildOrders>(
+      __atomic_load_n(&g_origStateRebuildOrdersSlot, __ATOMIC_ACQUIRE));
   if (orig) orig(stateMarketData, flag);
   if (!self.m_economyHooksInstalled.load()) return;
   const auto plan = self.m_economyWrites.CurrentPlan(self.m_economyWorld, self.m_snapshotMailbox);
@@ -3069,27 +3220,26 @@ void Overlay::EnsureEconomyWriteHooks() {
   auto* targetAccess = base + kRvaStateUpdateAccessAndImpact;
   auto* targetOrders = base + kRvaStateRebuildOrders;
   // A concurrent callback can still hold its trampoline after disable. Keep it for retries.
-  auto prepare = [](void* target, void* thunk, std::atomic<void*>& original) {
-    if (original.load()) return true;
-    void* trampoline = nullptr;
-    if (MH_CreateHook(target, thunk, &trampoline) != MH_OK) return false;
-    original.store(trampoline);
+  std::string err;
+  auto ensureInstalled = [&](const char* name, void* target, void* thunk,
+                             void*& slot, std::atomic<void*>& mirror) {
+    if (!v3::hooks::Install(name, target, thunk, &slot, v3::hooks::Kind::Raw, &err)) return false;
+    mirror.store(__atomic_load_n(&slot, __ATOMIC_ACQUIRE));
     return true;
   };
-  if (!prepare(targetAccess, reinterpret_cast<void*>(&Overlay::StateUpdateAccessAndImpactThunk),
-               m_origStateUpdateAccessAndImpact) ||
-      !prepare(targetOrders, reinterpret_cast<void*>(&Overlay::StateRebuildOrdersThunk),
-               m_origStateRebuildOrders)) {
-    V3_WARN("failed to prepare controlled economy hooks");
+  if (!ensureInstalled("state_update_access_and_impact", targetAccess,
+                       reinterpret_cast<void*>(&Overlay::StateUpdateAccessAndImpactThunk),
+                       g_origStateUpdateAccessAndImpactSlot, m_origStateUpdateAccessAndImpact)) {
+    V3_WARN("failed to enable StateUpdateAccessAndImpact hook: %s", err.c_str());
     return;
   }
-  auto enable = [](void* target) {
-    const auto status = MH_EnableHook(target);
-    return status == MH_OK || status == MH_ERROR_ENABLED;
-  };
-  if (!enable(targetAccess) || !enable(targetOrders)) {
-    const auto rollback = MH_DisableHook(targetAccess);
-    V3_WARN("failed to enable controlled economy hooks; price rollback status=%d", int(rollback));
+  if (!ensureInstalled("state_rebuild_orders", targetOrders,
+                       reinterpret_cast<void*>(&Overlay::StateRebuildOrdersThunk),
+                       g_origStateRebuildOrdersSlot, m_origStateRebuildOrders)) {
+    std::string rollbackErr;
+    const bool rolledBack = v3::hooks::Disable(targetAccess, &rollbackErr);
+    V3_WARN("failed to enable StateRebuildOrders hook (%s); price rollback=%d (%s)",
+            err.c_str(), int(rolledBack), rollbackErr.c_str());
     return;
   }
   m_economyHooksInstalled = true;
@@ -3103,6 +3253,7 @@ void Overlay::ResetCaptureSidecarState() {
 }
 
 void Overlay::ResetShadowWeeks() {
+  v3::v3mf_bridge::ClearShadowValuation();
   std::lock_guard<std::mutex> lock(m_sidecarQueueMutex);
   if (!m_sidecarWorld) return;
   ++m_sidecarEpoch;
@@ -3340,8 +3491,15 @@ void __fastcall Overlay::DestroyNativeWorldThunk(void* nativeWorld) {
     PublishNativeLogisticsSort(nullptr);
     V3_WARN("native world retirement handoff failed; old requests discarded");
   }
-  reinterpret_cast<void(__fastcall*)(void*)>(o.m_origDestroyNativeWorld)(nativeWorld);
+  if (o.m_origDestroyNativeWorld)
+    reinterpret_cast<void(__fastcall*)(void*)>(o.m_origDestroyNativeWorld)(nativeWorld);
 }
+#ifdef FREIGHT_V3MF_PLUGIN
+void Overlay::DestroyNativeWorldSafePre(V3MF_HookCall* call) {
+  if (!call) return;
+  Overlay::DestroyNativeWorldThunk(reinterpret_cast<void*>(call->args[0]));
+}
+#endif
 
 void __fastcall Overlay::AccessScopeEndThunk(void* scope) {
   auto& o=Instance();
@@ -3392,7 +3550,10 @@ void Overlay::CopyAtNativeScopeEnd(uint64_t caller) {
   const auto start=GetTickCount64();std::string why;
   uint64_t generation=0;
   const auto config=m_economyWrites.Configuration(generation);
-  const bool active=m_economyHooksInstalled.load() && (config.economyBeta>0 || config.economySettle) &&
+  bool hostMp = false;
+  const bool hostBlocksWrite = v3::v3mf_bridge::QueryHostIsMultiplayer(&hostMp) && hostMp;
+  const bool active=!hostBlocksWrite && m_economyHooksInstalled.load() &&
+      (config.economyBeta>0 || config.economySettle) &&
       ValidateEconomySession(memory,base,access->world);
   if(!active){
     m_economyWrites.RevokeSession(m_economyClock);
@@ -3994,6 +4155,7 @@ void Overlay::OnUiThreadPublish() {  std::array<std::string, 9> values;
     PublishNativeLogisticsSort(sortDocument.get());
     RefreshNativeLogisticsSort();
   }
+  if (published) v3::v3mf_bridge::NotifyGuiDirty();
   V3_INFO("UI-thread variables published");
   if (m_settings.testHideVariable && !m_hideTestWritten) {
     std::string error;

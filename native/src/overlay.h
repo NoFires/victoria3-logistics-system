@@ -31,8 +31,13 @@
 #include <deque>
 #include <thread>
 
+struct V3MF_HookCall;
+
 namespace v3 {
 class ShadowStateStore;
+
+bool FreightInitEarly(HMODULE self, const std::wstring& rootDir, bool installVeh, std::string* error);
+bool FreightInitOverlay(std::string* error);
 
 struct Settings : EconomySettings {
   std::string arrowType = "ironroadBuildingOutput";
@@ -143,6 +148,17 @@ class Overlay {
   static void __fastcall AppendThunk(void* arrow, void* ctx);
   static void __fastcall AccessScopeEndThunk(void* scope);
   static void __fastcall DestroyNativeWorldThunk(void* world);
+#ifdef FREIGHT_V3MF_PLUGIN
+  static void DestroyNativeWorldSafePre(V3MF_HookCall* call);
+  static void PassSafePre(V3MF_HookCall* call);
+  static void PassSafePost(V3MF_HookCall* call);
+  static void ResizeBuffersSafePre(V3MF_HookCall* call);
+  static void ResizeBuffersSafePost(V3MF_HookCall* call);
+  static void PresentSafePre(V3MF_HookCall* call);
+  static void PresentSafePost(V3MF_HookCall* call);
+  static void Present1SafePre(V3MF_HookCall* call);
+  static void Present1SafePost(V3MF_HookCall* call);
+#endif
   static void __fastcall StateUpdateAccessAndImpactThunk(void* stateMarketData);
   static void __fastcall StateRebuildOrdersThunk(void* stateMarketData, uint8_t flag);
   void EnsureEconomyWriteHooks();

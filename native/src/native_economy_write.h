@@ -177,8 +177,14 @@ inline int64_t ApplyControlledPriceImpactFixed(
   return int64_t(std::clamp<__int128>(__int128(rawModifierSumFixed) + entry.priceDeltaFixed, lo, 100000));
 }
 
-inline bool ValidateEconomySession(const GoodsMemoryReader& read, uint64_t module, uint64_t expectedNativeWorld) {
-  if (!read || !module || !expectedNativeWorld) return false;
+inline bool ValidateEconomySession(const GoodsMemoryReader& read, uint64_t module, uint64_t expectedNativeWorld,
+                                   const char** outReason = nullptr) {
+  auto fail = [&](const char* reason) {
+    if (outReason) *outReason = reason;
+    return false;
+  };
+  if (outReason) *outReason = nullptr;
+  if (!read || !module || !expectedNativeWorld) return fail("missing_session_input");
   auto field = [&](uint64_t p, uint64_t off, auto& v) {
     return p && off <= UINT64_MAX - p && sizeof(v) <= UINT64_MAX - (p + off) && read(p + off, &v, sizeof(v));
   };
@@ -190,14 +196,23 @@ inline bool ValidateEconomySession(const GoodsMemoryReader& read, uint64_t modul
       !field(root, 0x588, phase) || phase != 4 ||
       !field(root, 0x608, machine) || !field(machine, 0x120, world) || world != expectedNativeWorld ||
       !field(machine, 0x148, machineFlag) || machineFlag != 0) {
-    return false;
+    return fail("invalid_session_state");
+  }
+  if constexpr (kRvaMpRole == 0) {
+    // Fail closed when this profile lacks a verified multiplayer role byte offset.
+    return fail("mp_role_rva_unverified");
+  } else {
+    uint8_t mpRole = 0xFFu;
+    if (!field(module, kRvaMpRole, mpRole)) return fail("mp_role_unreadable");
+    if (mpRole != 0u) return fail("mp_role_nonzero");
   }
   if constexpr (kRvaGameIsMultiplayer == 0) {
     // Fail closed when this profile lacks a verified multiplayer flag offset.
-    return false;
+    return fail("game_is_multiplayer_rva_unverified");
   } else {
     uint32_t multiplayer = 1;
-    if (!field(module, kRvaGameIsMultiplayer, multiplayer) || multiplayer != 0) return false;
+    if (!field(module, kRvaGameIsMultiplayer, multiplayer)) return fail("game_is_multiplayer_unreadable");
+    if (multiplayer != 0u) return fail("game_is_multiplayer_nonzero");
   }
   return true;
 }
@@ -205,8 +220,9 @@ inline bool ValidateEconomySession(const GoodsMemoryReader& read, uint64_t modul
 // Validate the live CState, world and session before either controlled write.
 inline bool ValidateLiveStateMarketWriteTarget(
     const GoodsMemoryReader& read, uint64_t module, uint64_t expectedNativeWorld,
-    uint64_t stateMarketData, uint32_t* outStateId, bool* sessionValid = nullptr) {
-  const bool valid = ValidateEconomySession(read, module, expectedNativeWorld);
+    uint64_t stateMarketData, uint32_t* outStateId, bool* sessionValid = nullptr,
+    const char** outReason = nullptr) {
+  const bool valid = ValidateEconomySession(read, module, expectedNativeWorld, outReason);
   if (sessionValid) *sessionValid = valid;
   if (stateMarketData < 0x10018 || !outStateId || !valid) return false;
   const uint64_t stateObj = stateMarketData - 0x18;

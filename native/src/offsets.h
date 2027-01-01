@@ -94,6 +94,8 @@ constexpr uint32_t kRvaArrowSubmitStage   = ProfileValue(0x05418A98, 0x05447A90)
 constexpr uint32_t kRvaStateUpdateAccessAndImpact = ProfileValue(0x00D9DF00, 0x00DACDD0);
 constexpr uint32_t kRvaStateRebuildOrders         = ProfileValue(0x00D9E180, 0x00DAD050);
 constexpr uint32_t kRvaGoodsCounterAdd            = ProfileValue(0x01477BD0, 0x0148ACC0);
+// 3-state multiplayer role byte (0=SP, 1=Client, 2=Host; 0x0f9ed4d..0x0f9ed6b in 1.15.3); 0 (fail-closed) on 1.15.1.
+constexpr uint32_t kRvaMpRole                     = ProfileValue(0, 0x05C9D578);
 // GameIsMultiplayer (RVA 0x2038B70) tests the entire DWORD in 1.15.3; 0 (fail-closed) on 1.15.1.
 constexpr uint32_t kRvaGameIsMultiplayer          = ProfileValue(0, 0x05C9D6D0);
 

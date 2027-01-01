@@ -264,7 +264,7 @@ bool PrepareNativeGui(HMODULE self,const std::wstring& gameRoot,const std::wstri
     }
     for(const char* required:{"ironroad_state_freight_cell","ironroad_state_filters","ironroad_market_logistics_content","ironroad_flow_legend"})
       if(types[required]!=1)throw std::runtime_error(std::string("native GUI required type missing or repeated: ")+required+
-          "; player files retained, compare freight/native-gui/.defaults");
+          "; player files retained, compare native-gui/.defaults");
     const auto zip=BuildStoredZip(files);
     std::filesystem::create_directories(cacheRoot);
     const auto path=cacheRoot+L"\\native-gui-"+Widen(Sha256Bytes(zip.data(),zip.size()))+L".zip";

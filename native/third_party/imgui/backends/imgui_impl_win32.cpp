@@ -892,9 +892,35 @@ float ImGui_ImplWin32_GetDpiScaleForHwnd(void* hwnd)
 // Transparency related helpers (optional)
 //--------------------------------------------------------------------------------------------------------
 
-#if defined(_MSC_VER)
-#pragma comment(lib, "dwmapi")  // Link with dwmapi.lib. MinGW will require linking with '-ldwmapi'
-#endif
+// Load dwmapi.dll dynamically so plugin builds keep zero static import on it.
+struct ImGui_ImplWin32_DwmApi
+{
+    using FnIsCompositionEnabled = HRESULT(WINAPI*)(BOOL*);
+    using FnGetColorizationColor = HRESULT(WINAPI*)(DWORD*, BOOL*);
+    using FnEnableBlurBehindWindow = HRESULT(WINAPI*)(HWND, const DWM_BLURBEHIND*);
+    FnIsCompositionEnabled IsCompositionEnabled = nullptr;
+    FnGetColorizationColor GetColorizationColor = nullptr;
+    FnEnableBlurBehindWindow EnableBlurBehindWindow = nullptr;
+};
+static const ImGui_ImplWin32_DwmApi& ImGui_ImplWin32_GetDwmApi()
+{
+    static const ImGui_ImplWin32_DwmApi s_api = []() -> ImGui_ImplWin32_DwmApi
+    {
+        ImGui_ImplWin32_DwmApi api;
+        static HMODULE s_module = ::LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (s_module)
+        {
+            api.IsCompositionEnabled = reinterpret_cast<ImGui_ImplWin32_DwmApi::FnIsCompositionEnabled>(
+                reinterpret_cast<void*>(::GetProcAddress(s_module, "DwmIsCompositionEnabled")));
+            api.GetColorizationColor = reinterpret_cast<ImGui_ImplWin32_DwmApi::FnGetColorizationColor>(
+                reinterpret_cast<void*>(::GetProcAddress(s_module, "DwmGetColorizationColor")));
+            api.EnableBlurBehindWindow = reinterpret_cast<ImGui_ImplWin32_DwmApi::FnEnableBlurBehindWindow>(
+                reinterpret_cast<void*>(::GetProcAddress(s_module, "DwmEnableBlurBehindWindow")));
+        }
+        return api;
+    }();
+    return s_api;
+}
 
 // [experimental]
 // Borrowed from GLFW's function updateFramebufferTransparency() in src/win32_window.c
@@ -904,27 +930,31 @@ void ImGui_ImplWin32_EnableAlphaCompositing(void* hwnd)
     if (!_IsWindowsVistaOrGreater())
         return;
 
+    const ImGui_ImplWin32_DwmApi& dwm = ImGui_ImplWin32_GetDwmApi();
+    if (!dwm.IsCompositionEnabled || !dwm.EnableBlurBehindWindow)
+        return;
+
     BOOL composition;
-    if (FAILED(::DwmIsCompositionEnabled(&composition)) || !composition)
+    if (FAILED(dwm.IsCompositionEnabled(&composition)) || !composition)
         return;
 
     BOOL opaque;
     DWORD color;
-    if (_IsWindows8OrGreater() || (SUCCEEDED(::DwmGetColorizationColor(&color, &opaque)) && !opaque))
+    if (_IsWindows8OrGreater() || (dwm.GetColorizationColor && SUCCEEDED(dwm.GetColorizationColor(&color, &opaque)) && !opaque))
     {
         HRGN region = ::CreateRectRgn(0, 0, -1, -1);
         DWM_BLURBEHIND bb = {};
         bb.dwFlags = DWM_BB_ENABLE | DWM_BB_BLURREGION;
         bb.hRgnBlur = region;
         bb.fEnable = TRUE;
-        ::DwmEnableBlurBehindWindow((HWND)hwnd, &bb);
+        dwm.EnableBlurBehindWindow((HWND)hwnd, &bb);
         ::DeleteObject(region);
     }
     else
     {
         DWM_BLURBEHIND bb = {};
         bb.dwFlags = DWM_BB_ENABLE;
-        ::DwmEnableBlurBehindWindow((HWND)hwnd, &bb);
+        dwm.EnableBlurBehindWindow((HWND)hwnd, &bb);
     }
 }
 

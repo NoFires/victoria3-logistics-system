@@ -4,8 +4,8 @@
 #include "log.h"
 #include "market_panel.h"
 #include "state_panel.h"
+#include "hook_backend.h"
 #include <windows.h>
-#include <MinHook.h>
 #include <atomic>
 #include <algorithm>
 #include <cstring>
@@ -206,14 +206,17 @@ bool InstallNativeLogisticsSort(uint8_t* base,std::string* error){
   void* targets[]={base+selector.rva,base+marketQuantity.rva,base+stateQuantity.rva};
   void* thunks[]={reinterpret_cast<void*>(&SortThunk),reinterpret_cast<void*>(&MarketQuantity),reinterpret_cast<void*>(&StateQuantity)};
   void** originals[]={reinterpret_cast<void**>(&originalSort),reinterpret_cast<void**>(&originalMarketQuantity),reinterpret_cast<void**>(&originalStateQuantity)};
+  const char* names[]={"LogisticsSortSelector","LogisticsMarketQuantity","LogisticsStateQuantity"};
   size_t created=0;
-  for(;created<3;++created)if(MH_CreateHook(targets[created],thunks[created],originals[created])!=MH_OK)break;
-  if(created==3){
-    bool queued=true;
-    for(auto* target:targets)queued=MH_QueueEnableHook(target)==MH_OK && queued;
-    if(queued && MH_ApplyQueued()==MH_OK){V3_INFO("native logistics sorting enabled: original selector, direction flags and stable sorter");return true;}
+  for(;created<3;++created){
+    if(!hooks::Install(names[created],targets[created],thunks[created],originals[created],hooks::Kind::Raw,error))break;
   }
-  while(created){auto* target=targets[--created];MH_DisableHook(target);MH_RemoveHook(target);}
-  return fail("native sort hooks unavailable");
+  if(created==3){
+    V3_INFO("native logistics sorting enabled: original selector, direction flags and stable sorter");
+    return true;
+  }
+  while(created){hooks::Disable(targets[--created]);}
+  if(error && error->empty())*error="native sort hooks unavailable";
+  return false;
 }
 } // namespace v3

@@ -152,8 +152,16 @@ def check_1153(pe, v):
             'lea r8, [rsp + 0x50]', 'lea rdx, [rsp + 0x40]', 'lea rcx, [rsp + 0x30]', call('PreEnumerateAssets'))
     ordered(code('PreEnumerateAssets'), 'mov r14d, r9d', 'mov rdi, r8', 'mov rbx, rdx', 'mov rsi, rcx')
 
+    # Verified 3-state multiplayer role byte (0=SP, 1=Client, 2=Host) read by ValidateEconomySession.
+    mp_role = v['kRvaMpRole']
+    role_in_data = any(name == '.data' and va <= mp_role and mp_role + 1 <= va + vsize
+                       for name, va, vsize, _raw, _rsize in pe.secs)
+    check(not pe.in_text(mp_role) and role_in_data, 'mp_role global outside writable .data section')
+    ordered(body(pe, 0x0F9ECF0), f'movzx eax, byte ptr [{mp_role:#x}]', 'test al, 0xfd',
+            'cmp byte ptr [0x5c9d6db], 0', 'cmp al, 2')
+
     # GameIsMultiplayer tests the entire DWORD global used by ValidateEconomySession.
-    mp_global = v.get('kRvaGameIsMultiplayer', 0x05C9D6D0)
+    mp_global = v['kRvaGameIsMultiplayer']
     in_data = any(name == '.data' and va <= mp_global and mp_global + 4 <= va + vsize
                   for name, va, vsize, _raw, _rsize in pe.secs)
     check(not pe.in_text(mp_global) and in_data, 'GameIsMultiplayer global outside writable .data section')
@@ -181,7 +189,7 @@ def verify(exe, version):
     discover_arrow(rec, values)
     if current:
         check_1153(pe, values)
-        print('PASS 1.15.3 panel dispatch, balance callables, arrow ownership, VFS call sites and GameIsMultiplayer DWORD')
+        print('PASS 1.15.3 panel dispatch, balance callables, arrow ownership, VFS call sites, mp_role BYTE and GameIsMultiplayer DWORD')
     print(f'PASS {version} sha256={sha} complete=true signatures=25+6 RTTI=10 arrow discovery')
     print('OUTSIDE THIS STATIC CHECK: VFS timing and archive visibility, UI rows, simulation access, graphics device, '
           'path lifetime, rendering and world replacement')

@@ -45,9 +45,18 @@
 #include <stdio.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
-#ifdef _MSC_VER
-#pragma comment(lib, "d3dcompiler") // Automatically link with d3dcompiler.lib as we are using D3DCompile() below.
-#endif
+// Load D3DCOMPILER_47.dll dynamically so plugin builds keep zero static import on it.
+static pD3DCompile ImGui_ImplDX11_GetD3DCompile()
+{
+    static const pD3DCompile s_compile = []() -> pD3DCompile
+    {
+        static HMODULE s_module = ::LoadLibraryExW(L"D3DCOMPILER_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!s_module)
+            return nullptr;
+        return reinterpret_cast<pD3DCompile>(reinterpret_cast<void*>(::GetProcAddress(s_module, "D3DCompile")));
+    }();
+    return s_compile;
+}
 
 // DirectX11 data
 struct ImGui_ImplDX11_Data
@@ -430,7 +439,8 @@ bool    ImGui_ImplDX11_CreateDeviceObjects()
             }";
 
         ID3DBlob* vertexShaderBlob;
-        if (FAILED(D3DCompile(vertexShader, strlen(vertexShader), nullptr, nullptr, nullptr, "main", "vs_4_0", 0, 0, &vertexShaderBlob, nullptr)))
+        pD3DCompile d3dCompile = ImGui_ImplDX11_GetD3DCompile();
+        if (!d3dCompile || FAILED(d3dCompile(vertexShader, strlen(vertexShader), nullptr, nullptr, nullptr, "main", "vs_4_0", 0, 0, &vertexShaderBlob, nullptr)))
             return false; // NB: Pass ID3DBlob* pErrorBlob to D3DCompile() to get error showing in (const char*)pErrorBlob->GetBufferPointer(). Make sure to Release() the blob!
         if (bd->pd3dDevice->CreateVertexShader(vertexShaderBlob->GetBufferPointer(), vertexShaderBlob->GetBufferSize(), nullptr, &bd->pVertexShader) != S_OK)
         {
@@ -485,7 +495,8 @@ bool    ImGui_ImplDX11_CreateDeviceObjects()
             }";
 
         ID3DBlob* pixelShaderBlob;
-        if (FAILED(D3DCompile(pixelShader, strlen(pixelShader), nullptr, nullptr, nullptr, "main", "ps_4_0", 0, 0, &pixelShaderBlob, nullptr)))
+        pD3DCompile d3dCompile = ImGui_ImplDX11_GetD3DCompile();
+        if (!d3dCompile || FAILED(d3dCompile(pixelShader, strlen(pixelShader), nullptr, nullptr, nullptr, "main", "ps_4_0", 0, 0, &pixelShaderBlob, nullptr)))
             return false; // NB: Pass ID3DBlob* pErrorBlob to D3DCompile() to get error showing in (const char*)pErrorBlob->GetBufferPointer(). Make sure to Release() the blob!
         if (bd->pd3dDevice->CreatePixelShader(pixelShaderBlob->GetBufferPointer(), pixelShaderBlob->GetBufferSize(), nullptr, &bd->pPixelShader) != S_OK)
         {

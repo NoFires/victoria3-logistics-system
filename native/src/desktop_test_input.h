@@ -1,6 +1,6 @@
 #pragma once
 #include <windows.h>
-#include <MinHook.h>
+#include "hook_backend.h"
 #include <atomic>
 #include <cstdint>
 #include <cwchar>
@@ -70,17 +70,17 @@ inline bool Install(HWND hwnd) {
   setTarget=user?(void*)GetProcAddress(user,"SetCursorPos"):nullptr;
   clipTarget=user?(void*)GetProcAddress(user,"ClipCursor"):nullptr;
   if(!getTarget || !setTarget || !clipTarget)return false;
-  if(MH_CreateHook(getTarget,(LPVOID)&Get,nullptr)!=MH_OK)return false;
-  if(MH_CreateHook(setTarget,(LPVOID)&Set,nullptr)!=MH_OK){MH_RemoveHook(getTarget);return false;}
-  if(MH_CreateHook(clipTarget,(LPVOID)&RejectClip,nullptr)!=MH_OK){
-    MH_RemoveHook(getTarget);MH_RemoveHook(setTarget);return false;
+  if(!hooks::Install("DesktopTestGetCursorPos",getTarget,reinterpret_cast<void*>(&Get),nullptr,hooks::Kind::Raw))return false;
+  if(!hooks::Install("DesktopTestSetCursorPos",setTarget,reinterpret_cast<void*>(&Set),nullptr,hooks::Kind::Raw)){
+    hooks::Disable(getTarget);return false;
+  }
+  if(!hooks::Install("DesktopTestClipCursor",clipTarget,reinterpret_cast<void*>(&RejectClip),nullptr,hooks::Kind::Raw)){
+    hooks::Disable(getTarget);hooks::Disable(setTarget);return false;
   }
   captureMessage=RegisterWindowMessageW(kCaptureMessage);
   window.store(hwnd);
-  if(!captureMessage || MH_EnableHook(getTarget)!=MH_OK || MH_EnableHook(setTarget)!=MH_OK ||
-     MH_EnableHook(clipTarget)!=MH_OK){
-    MH_DisableHook(getTarget);MH_DisableHook(setTarget);MH_DisableHook(clipTarget);
-    MH_RemoveHook(getTarget);MH_RemoveHook(setTarget);MH_RemoveHook(clipTarget);
+  if(!captureMessage){
+    hooks::Disable(getTarget);hooks::Disable(setTarget);hooks::Disable(clipTarget);
     window.store(nullptr);return false;
   }
   active.store(true);return true;

@@ -1,12 +1,15 @@
 #include "embedded_assets.h"
 #include "game.h"
+#include "hook_backend.h"
+#ifdef FREIGHT_V3MF_PLUGIN
+#include "../third_party/v3mf/v3mf.h"
+#endif
 #include "native_gui.h"
 #include "native_vfs.h"
 #include "editable_resources.h"
 #include "log.h"
 #include "offsets.h"
 #include "util.h"
-#include <MinHook.h>
 #include <atomic>
 #include <cstring>
 #include <filesystem>
@@ -14,7 +17,7 @@
 
 namespace v3 {
 namespace {
-std::wstring dataDirectory, assetArchive, guiArchive;
+std::wstring runtimeRootOverride, runtimeRootDirectory, dataDirectory, assetArchive, guiArchive;
 std::atomic<bool> mountedArchive{false};
 std::atomic<bool> mountedGui{false};
 #ifdef FREIGHT_PROFILE_1153
@@ -26,12 +29,9 @@ using ResetRootsFn = void(__fastcall*)();
 struct NativeStringView { const char* data; uint32_t length; uint32_t flags = 0; };
 static_assert(sizeof(NativeStringView) == 16);
 using PreEnumerateFn = void(__fastcall*)(const NativeStringView*, const NativeStringView*, const NativeStringView*, int32_t);
-PreEnumerateFn originalEnumerate = nullptr;
 using MountDataFn = void(__fastcall*)(void*, void*, void*);
-MountDataFn originalMountData = nullptr;
 
-void __fastcall MountDataThunk(void* roots, void* prefix, void* paths) {
-  originalMountData(roots, prefix, paths);
+void RunMountDataPost() {
   auto* base = Game::Instance().Base();
   auto mount = [&](const std::wstring& path, std::atomic<bool>& mounted, const char* label) {
     if (path.empty() || mounted.load()) return;
@@ -59,7 +59,7 @@ void __fastcall MountDataThunk(void* roots, void* prefix, void* paths) {
     std::wstring archive;
     std::string why;
     if (PrepareGoraGui(runtimeModule,DirectoryOf(DirectoryOf(ModulePath(nullptr))),
-                       DirectoryOf(ModulePath(runtimeModule)),source.wstring(),&archive,&why))
+                       RuntimeRootDirectory(),source.wstring(),&archive,&why))
       mount(archive, mountedGora, "GORA market compatibility");
     else V3_WARN("GORA market compatibility disabled: %s",why.c_str());
   } catch (const std::exception& ex) {
@@ -67,6 +67,42 @@ void __fastcall MountDataThunk(void* roots, void* prefix, void* paths) {
   }
 #endif
 }
+
+void RunPreEnumeratePre(const NativeStringView* root, const NativeStringView* extension) {
+  const bool models = root && root->length == 10 && std::memcmp(root->data, "gfx/models", 10) == 0;
+  const bool assets = extension && extension->length == 6 && std::memcmp(extension->data, ".asset", 6) == 0;
+  // The archive must be mounted before the game's asynchronous file-list cache
+  // is populated, not in the later ThreadedInitTextureLookup callback.
+  if (models && assets) {
+    if (mountedArchive.load()) {
+      V3_INFO("embedded archive ready BEFORE gfx/models .asset enumeration");
+    } else {
+      V3_ERR("embedded startup mount missed; refusing to mutate frozen VFS configuration");
+    }
+  }
+  if (root && root->length == 3 && std::memcmp(root->data, "gui", 3) == 0)
+    V3_INFO("native GUI enumeration; prepared=%d mounted=%d", !guiArchive.empty(), mountedGui.load());
+}
+
+#ifdef FREIGHT_V3MF_PLUGIN
+void MountDataSafePost(V3MF_HookCall* call) {
+  if (!call) return;
+  RunMountDataPost();
+}
+void PreEnumerateSafePre(V3MF_HookCall* call) {
+  if (!call) return;
+  RunPreEnumeratePre(reinterpret_cast<const NativeStringView*>(call->args[0]),
+                     reinterpret_cast<const NativeStringView*>(call->args[1]));
+}
+#else
+PreEnumerateFn originalEnumerate = nullptr;
+MountDataFn originalMountData = nullptr;
+
+void __fastcall MountDataThunk(void* roots, void* prefix, void* paths) {
+  originalMountData(roots, prefix, paths);
+  RunMountDataPost();
+}
+#endif
 
 bool WriteResource(HMODULE self, int id, const std::wstring& path, std::string* error) {
   HRSRC resource = FindResourceW(self, MAKEINTRESOURCEW(id), RT_RCDATA);
@@ -90,23 +126,20 @@ bool WriteResource(HMODULE self, int id, const std::wstring& path, std::string* 
   return ok;
 }
 
+#ifndef FREIGHT_V3MF_PLUGIN
 void __fastcall PreEnumerateThunk(const NativeStringView* root, const NativeStringView* extension,
     const NativeStringView* excluded, int32_t depth) {
-  const bool models = root && root->length == 10 && std::memcmp(root->data, "gfx/models", 10) == 0;
-  const bool assets = extension && extension->length == 6 && std::memcmp(extension->data, ".asset", 6) == 0;
-  // The archive must be mounted before the game's asynchronous file-list cache
-  // is populated, not in the later ThreadedInitTextureLookup callback.
-  if (models && assets) {
-    if (mountedArchive.load()) {
-      V3_INFO("embedded archive ready BEFORE gfx/models .asset enumeration");
-    } else {
-      V3_ERR("embedded startup mount missed; refusing to mutate frozen VFS configuration");
-    }
-  }
-  if (root && root->length == 3 && std::memcmp(root->data, "gui", 3) == 0)
-    V3_INFO("native GUI enumeration; prepared=%d mounted=%d", !guiArchive.empty(), mountedGui.load());
+  RunPreEnumeratePre(root, extension);
   originalEnumerate(root, extension, excluded, depth);
 }
+#endif
+}
+
+void SetRuntimeRootOverride(const std::wstring& rootDir) {
+  runtimeRootOverride = TrimTrailingSeparators(rootDir);
+}
+const std::wstring& RuntimeRootDirectory() {
+  return runtimeRootDirectory.empty() ? runtimeRootOverride : runtimeRootDirectory;
 }
 
 bool PrepareEmbeddedRuntime(HMODULE self, std::string* error) {
@@ -114,10 +147,30 @@ bool PrepareEmbeddedRuntime(HMODULE self, std::string* error) {
 #ifdef FREIGHT_PROFILE_1153
     runtimeModule = self;
 #endif
-    const auto root = DirectoryOf(ModulePath(self));
-    if (root.empty()) { if (error) *error = "freight DLL directory unavailable"; return false; }
+    const auto root = runtimeRootOverride.empty()
+        ? TrimTrailingSeparators(DirectoryOf(ModulePath(self)))
+        : runtimeRootOverride;
+    if (root.empty()) { if (error) *error = "freight runtime directory unavailable"; return false; }
+    runtimeRootDirectory = root;
     dataDirectory = root + L"\\data";
     std::filesystem::create_directories(dataDirectory);
+    const auto exeDir = TrimTrailingSeparators(DirectoryOf(ModulePath(nullptr)));
+    const auto legacyRoot = exeDir.empty() ? std::wstring{} : exeDir + L"\\freight";
+    const auto oldRoot = LocalAppDataDir() + L"\\IronroadV3";
+    const std::vector<std::wstring> iniFallbacks = {
+        oldRoot + L"\\ironroad.ini",
+        oldRoot + L"\\data\\ironroad.ini",
+        exeDir.empty() ? std::wstring{} : exeDir + L"\\ironroad\\ironroad.ini"};
+    // Non-destructive read-only migration from legacy binaries\freight\ before EditableResources runs.
+    if (!legacyRoot.empty() && !SameDirectoryPath(root, legacyRoot)) {
+      const auto mig = MigrateLegacyResources(legacyRoot, root, iniFallbacks);
+      if (mig.iniMigrated)
+        V3_INFO("migrated freight.ini from %ls", mig.iniSource.c_str());
+      if (!mig.migratedFiles.empty())
+        V3_INFO("migrated %zu customized resource(s) from legacy freight directory", mig.migratedFiles.size());
+      for (const auto& conflict : mig.conflicts)
+        V3_WARN("resource migration conflict kept target file: %ls", conflict.c_str());
+    }
     const std::string editing=
         "Freight editable resources / 可编辑资源\r\n\r\n"
         "native-gui/gui/: GUI files generated from your installed game and our fragment.\r\n"
@@ -163,16 +216,13 @@ bool PrepareEmbeddedRuntime(HMODULE self, std::string* error) {
         V3_INFO("native GUI archive prepared from verified installed market panel: %ls", guiArchive.c_str());
       else V3_ERR("native GUI disabled: %s", why.c_str());
     }
-    // Copy old preferences only when the new canonical file is absent.
+    // Standalone fallback: copy old ironroad.ini preferences when freight.ini is absent.
     const auto rootIni = root + L"\\freight.ini";
     if (!std::filesystem::exists(rootIni)) {
-      const auto oldRoot = LocalAppDataDir() + L"\\IronroadV3";
-      const std::wstring candidates[] = {
-          root + L"\\ironroad.ini", oldRoot + L"\\ironroad.ini",
-          oldRoot + L"\\data\\ironroad.ini",
-          DirectoryOf(root) + L"\\ironroad\\ironroad.ini"};
+      std::vector<std::wstring> candidates = { root + L"\\ironroad.ini" };
+      for (const auto& item : iniFallbacks) candidates.push_back(item);
       for (const auto& source : candidates) {
-        if (!std::filesystem::exists(source)) continue;
+        if (source.empty() || !std::filesystem::exists(source)) continue;
         const auto temporary = rootIni + L".migration.tmp";
         if (!CopyFileW(source.c_str(), temporary.c_str(), FALSE) ||
             !MoveFileExW(temporary.c_str(), rootIni.c_str(), MOVEFILE_WRITE_THROUGH)) {
@@ -193,23 +243,42 @@ bool PrepareEmbeddedRuntime(HMODULE self, std::string* error) {
 
 bool InstallEmbeddedAssetHook(std::string* error) {
   if (!Game::Instance().Ready() || assetArchive.empty()) return false;
-  auto result = MH_Initialize();
-  if (result != MH_OK && result != MH_ERROR_ALREADY_INITIALIZED) {
-    if (error) *error = "MinHook init for embedded assets failed";
+  if (!hooks::Initialize(error)) {
+    if (error && error->empty()) *error = "hook backend init for embedded assets failed";
     return false;
   }
   auto target = Game::Instance().Base() + kRvaPreEnumerateAssets;
   auto mountTarget = Game::Instance().Base() + kRvaMountData;
-  if (MH_CreateHook(mountTarget, reinterpret_cast<LPVOID>(&MountDataThunk), reinterpret_cast<LPVOID*>(&originalMountData)) != MH_OK ||
-      MH_EnableHook(mountTarget) != MH_OK) {
-    if (error) *error = "embedded startup MountData hook failed";
+#ifdef FREIGHT_V3MF_PLUGIN
+  const V3MF_API* api = hooks::GetV3mfApi();
+  if (!api || !V3MF_HAS(api, hook_safe)) {
+    if (error) *error = "V3MF_API missing hook_safe for embedded assets";
     return false;
   }
-  if (MH_CreateHook(target, reinterpret_cast<LPVOID>(&PreEnumerateThunk), reinterpret_cast<LPVOID*>(&originalEnumerate)) != MH_OK ||
-      MH_EnableHook(target) != MH_OK) {
-    if (error) *error = "embedded model asset hook failed";
+  const int mountRc = api->hook_safe(mountTarget, nullptr, &MountDataSafePost, nullptr);
+  if (mountRc != V3MF_OK) {
+    if (error) *error = "embedded startup MountData hook_safe failed (rc=" + std::to_string(mountRc) + ")";
     return false;
   }
+  const int enumRc = api->hook_safe(target, &PreEnumerateSafePre, nullptr, nullptr);
+  if (enumRc != V3MF_OK) {
+    hooks::Disable(mountTarget);
+    if (error) *error = "embedded model asset hook_safe failed (rc=" + std::to_string(enumRc) + ")";
+    return false;
+  }
+#else
+  if (!hooks::Install("MountData", mountTarget, reinterpret_cast<void*>(&MountDataThunk),
+                      reinterpret_cast<void**>(&originalMountData), hooks::Kind::Safe, error)) {
+    if (error && error->empty()) *error = "embedded startup MountData hook failed";
+    return false;
+  }
+  if (!hooks::Install("PreEnumerateAssets", target, reinterpret_cast<void*>(&PreEnumerateThunk),
+                      reinterpret_cast<void**>(&originalEnumerate), hooks::Kind::Safe, error)) {
+    hooks::Disable(mountTarget);
+    if (error && error->empty()) *error = "embedded model asset hook failed";
+    return false;
+  }
+#endif
   V3_INFO("embedded asset pre-enumeration hook installed");
   return true;
 }

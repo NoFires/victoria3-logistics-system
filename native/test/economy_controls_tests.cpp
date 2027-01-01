@@ -126,6 +126,7 @@ int main() {
   put(root + 0x608, machine);
   put(machine + 0x120, nativeWorld);
   put(machine + 0x148, uint8_t(0));
+  put(module + 0x05C9D578, uint8_t(0));
   put(module + 0x05C9D6D0, uint32_t(0));
   put(module + kRvaStateDb, db);
   put(db + 0x20, table);
@@ -150,7 +151,7 @@ int main() {
   priced->priceWriteEnabled = true;
   priced->beta = 1.0;
   priced->states[id].priceDeltaFixed = -43901;
-  if constexpr (kRvaGameIsMultiplayer != 0) {
+  if constexpr (kRvaMpRole != 0 && kRvaGameIsMultiplayer != 0) {
     NativeEconomyClock clock;
     assert(clock.Begin(1, 3, 500));
     clock.Commit({{id, 0.5}});
@@ -170,6 +171,12 @@ int main() {
     registry.RevokeSession(clock, priced);
     assert(currentPlan() == renewed && clock.Active());
     assert(registry.ValidateWriteTarget(renewed, clock, read, module, address + 0x18, &stateId) && stateId == id);
+    put(module + kRvaMpRole, uint8_t(1));
+    assert(!registry.ValidateWriteTarget(renewed, clock, read, module, address + 0x18, &stateId));
+    assert(!currentPlan() && !clock.Active());
+    put(module + kRvaMpRole, uint8_t(2));
+    assert(!ValidateEconomySession(read, module, nativeWorld));
+    put(module + kRvaMpRole, uint8_t(0));
     registry.RevokeSession(clock);
     assert(!currentPlan() && !clock.Active());
   }
@@ -199,7 +206,7 @@ int main() {
     registry.Configure(next);
     assert(!registry.CommitPrice(priced, world, mailbox, id, 95000, cache));
   };
-  if constexpr (kRvaGameIsMultiplayer != 0) {
+  if constexpr (kRvaMpRole != 0 && kRvaGameIsMultiplayer != 0) {
     writeThenDisable(true);
     std::vector<NativeStateCapacitySnapshot> emptyCaps;
     assert(registry.RestorePrices(read, module, world, nativeWorld, emptyCaps, &stats) == 0);
@@ -216,6 +223,11 @@ int main() {
     put(machine + 0x148, uint8_t(1));
     assert(restore() == 0 && stats.refusedSession == 1 && cache == 51099);
     put(machine + 0x148, uint8_t(0));
+    put(module + kRvaMpRole, uint8_t(1));
+    assert(restore() == 0 && stats.refusedSession == 1 && cache == 51099);
+    put(module + kRvaMpRole, uint8_t(2));
+    assert(restore() == 0 && stats.refusedSession == 1 && cache == 51099);
+    put(module + kRvaMpRole, uint8_t(0));
     assert(restore() == 1 && stats.restored == 1 && !stats.casFailed && cache == 95000 && restore() == 0);
     // beta=0 with settle=1 keeps the 3B plan usable after restoring prices.
     auto settleOnly = std::make_shared<EconomyWritePlan>();
