@@ -37,9 +37,9 @@ Victoria 3 Logistics System 在《维多利亚 3》的原版市场与州面板�
 - **线宽与图例**：线宽按正的区段商品数量分八档（阈值 `10 / 50 / 200 / 500 / 2,000 / 5,000 / 20,000`，相对宽度 `0.5` 到 `6`），零数量与未满足需求不加宽。单商品模式采用稳定商品配色，净流向决定箭头（双向等量时不画单向标记）。
 - **几何与单位**：缺失可核实岸端时只绘制能确定方向的片段，不补造直线，同时保留已知货量。`MU` 为已铺铁路的地图长度单位（不含未建铁路样条），`--` 表示数据尚不可用。详见[架构与货流口径](docs/ARCHITECTURE.md)。
 
-### v0.1 实测范围与已知限制
+### 实测范围与已知限制（公开版 `v0.1.1` · 主干 R315 / V3MF v2）
 
-下表汇总归档版本 **`v0.1`（R301）** 在 Steam Windows x64 `1.15.3` 上的实际验证范围与尚未通过或未覆盖的限制。当前已发布版本为 **`v0.1.1`**（含 `proxy.cpp` 64 位截断修复与默认开启单机经济）；未发布主干 **R305–R312** 新增停写恢复改进、按游戏周调度、独立国内报价（只读试算）与影子闭环等，尚待统一重绑 A01–A27 实机验收，详见[实测结果](docs/RESULTS.md)与[当前优先级](docs/STATUS.md)。
+下表汇总归档版本 **`v0.1`（R301）** 在 Steam Windows x64 `1.15.3` 上的实际验证范围与尚未通过或未覆盖的限制。当前已发布版本为 **`v0.1.1`**（含 `proxy.cpp` 64 位截断修复与默认开启单机经济）；未发布主干 **R305–R315** 新增停写恢复改进、按游戏周调度、独立国内报价（只读试算）、影子闭环与 **V3MF v2 插件迁移**（当前默认 `preferV3mfGfxService = false`、`preferV3mfMapOverlayService = false`，保留本地受保护 DXGI / `CArrow`），尚待统一重绑 A01–A27 实机验收，详见[实测结果](docs/RESULTS.md)与[当前优先级](docs/STATUS.md)。
 
 | 场景 | 已验证范围 | 已知限制与待补验项 |
 |---|---|---|
@@ -148,7 +148,7 @@ Victoria 3\binaries\
 > **共存前置条件与当前限制**：
 > - **仅搭配 V3 Performance 标准玩家版**：Freight 与 V3 Performance 的 **`-TaskTiming` 性能剖析构建严格不兼容**（双方在 `0x036AF950` / `0x00CB3DD0` 存在重叠入口挂钩）。
 > - 主干 R305–R311 已与 V3 Performance `0.5.4` 完成[短程单机默认双开、切速与只读对照](docs/RESULTS.md#r305-经济修复与联合验证)；R312 进一步支持读取 `V3Performance\chain_dll.txt` 自定义链名。默认链会推迟 9 秒初始化图形界面，其他启动速度和长期经济效果待验证。仅需只读时，在 `freight.ini` 中设置 `economy_beta=0`、`economy_settle=0`。
-> - **版本与验收提示**：`proxy.cpp` 的 `GetFileVersionInfoByHandle` 64 位参数截断缺陷已在 `v0.1.1` 及之后版本修复并通过隔离加载器回归（含 `version_orig.dll` 改名加载测试），早期 `v0.1` 归档包仍含该缺陷，串联共存请使用 `v0.1.1`+；**当前已发布包（`v0.1.1`）尚未包含 R305–R315 及 V3MF v2 插件迁移改动**。未发布主干已完成 V3MF v2 两阶段启动、双后端服务适配、PE 能力门控与双包 CI（同时完整保留独立过渡版），实机插件联验与 A01–A27 统一重绑尚未完成；宿主侧协同追踪在 `NoFires/victoria3-performance-improvement` PR #33。试用前请备份 `binaries\` 与存档。详见[已有其他 version.dll](docs/TROUBLESHOOTING.md#已有其他-versiondll)。
+> - **版本与验收提示**：`proxy.cpp` 的 `GetFileVersionInfoByHandle` 64 位参数截断缺陷已在 `v0.1.1` 及之后版本修复并通过隔离加载器回归（含 `version_orig.dll` 改名加载测试），早期 `v0.1` 归档包仍含该缺陷，串联共存请使用 `v0.1.1`+；**当前已发布包（`v0.1.1`）尚未包含 R305–R315 及 V3MF v2 插件迁移改动**。未发布主干已完成 V3MF v2 两阶段启动、双后端服务适配（默认 `preferV3mfGfxService = false`、`preferV3mfMapOverlayService = false`，保留本地受保护 DXGI / `CArrow`）、PE 能力门控与双包 CI（同时完整保留独立过渡版），实机插件联验与 A01–A27 统一重绑尚未完成；宿主侧 PR #33/#38 已合入并发布 `v0.6.0`，`gfx.c` 主交换链过滤与静默设备重置修复追踪在 [PR #39](https://github.com/NoFires/victoria3-performance-improvement/pull/39)。试用前请备份 `binaries\` 与存档。详见[已有其他 version.dll](docs/TROUBLESHOOTING.md#已有其他-versiondll)。
 
 ### V3ModFramework (V3MF v2) 插件安装
 
@@ -156,7 +156,7 @@ Victoria 3\binaries\
 
 1. **下载与核对**：在发版页下载 `Victoria3-Logistics-System-<tag>-v3mf-plugin-win64-v3-1.15.3.zip` 与配套 **`SHA256SUMS-plugin.txt`**（与独立包的 `SHA256SUMS.txt` 独立，互不覆盖）。
 2. **解压与放置**：关闭游戏和启动器，将压缩包解压到游戏目录外，将 `V3Performance\plugins\v3_freight\` 复制到 `<Victoria 3>\binaries\V3Performance\plugins\v3_freight\`（包含 `v3_freight.dll`、`plugin.json`、`LICENSE`、`THIRD_PARTY_NOTICES.txt` 共 4 个文件；源码部署可运行 `powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -Plugin -GameRoot $game`）。下一期框架目录更名为 `V3ModFramework` 时，构建/部署/打包仅需传 `-FrameworkDirName V3ModFramework` / `--framework-dir V3ModFramework`，无需修改源码。
-3. **首次授权与旧数据迁移**：首次加载前在 V3MF 管理器中审核并授予插件声明的能力 `hook,gfx,config,content`。插件保留原版市场/州物流面板（含 GORA 1.4.9）与 `Insert` 调试 UI，通过双后端适配器优先接入 `v3mf.gfx.v1`/`v3mf.map_overlay.v1`/`v3mf.vfs.v1`/`v3mf.config.v1` 与 `v3perf.{session,gui,game}.v1`（缺失时自动降级为本地后端）；可编辑资源、日志、`freight.ini` 与 `state\` 均收敛在插件目录，首次启动只读无损迁移旧 `binaries\freight\` 中用户改过的文件（写 `.legacy_migrated`，不改动旧目录），并经 `.v3mf_config_seeded` 无损播种设置项而不覆盖老玩家已关闭的经济开关。
+3. **首次授权与旧数据迁移**：首次加载前在 V3MF 管理器中审核并授予插件声明的能力 `hook,gfx,config,content`。插件保留原版市场/州物流面板（含 GORA 1.4.9）与 `Insert` 调试 UI，通过双后端适配器优先接入 `v3mf.vfs.v1`/`v3mf.config.v1` 与 `v3perf.{session,gui,game}.v1`（`v3mf.gfx.v1`/`v3mf.map_overlay.v1` 当前默认关闭，待 `V3Performance` PR #39 发版与接线后再启用共享渲染，其余服务缺失时自动降级为本地后端）；可编辑资源、日志、`freight.ini` 与 `state\` 均收敛在插件目录，首次启动只读无损迁移旧 `binaries\freight\` 中用户改过的文件（写 `.legacy_migrated`，不改动旧目录），并经 `.v3mf_config_seeded` 无损播种设置项而不覆盖老玩家已关闭的经济开关。
 4. **当前实测边界**：公开发布包仍为 `v0.1.1`（尚未含插件包）；V3MF v2 插件包随后续 CI 标签发布，两阶段启动实机耗时、`MountData`/VFS 时序与 A01–A27 联验尚未完成，第二版成交价仍冻结。
 
 ### 启动与验证
@@ -278,7 +278,7 @@ economy_settle=1
 
 | 模块 | 职责与实现要点 | 对应文档 |
 |---|---|---|
-| **引导、V3MF v2 插件与 VFS 挂载** | 独立过渡版由 `version.dll` 转发 17 个导出加载 `freight\freight.dll`；V3MF v2 插件版通过两阶段启动（`early_init` → `V3MF_EVENT_MAIN_READY`）优先对接 `v3mf.vfs.v1` / `v3mf.config.v1` / `v3mf.gfx.v1` / `v3mf.map_overlay.v1` 与 `v3perf.{session,gui,game}.v1`（缺失自动降级本地后端），在 VFS 冻结前挂载箭头、着色器与原版 GUI | [架构与货流口径](docs/ARCHITECTURE.md) |
+| **引导、V3MF v2 插件与 VFS 挂载** | 独立过渡版由 `version.dll` 转发 17 个导出加载 `freight\freight.dll`；V3MF v2 插件版通过两阶段启动（`early_init` → `V3MF_EVENT_MAIN_READY`）优先对接 `v3mf.vfs.v1` / `v3mf.config.v1` 与 `v3perf.{session,gui,game}.v1`（`v3mf.gfx.v1` / `v3mf.map_overlay.v1` 默认关闭，待 PR #39 发版与接线，保持本地受保护 DXGI / `CArrow`），在 VFS 冻结前挂载箭头、着色器与原版 GUI | [架构与货流口径](docs/ARCHITECTURE.md) |
 | **国际贸易还原** | 读取原版逐州出口记录与原版所选航线（`1.15.3` 按交易方国家选路），保持 `1` 商品单位 = `100,000` 定点单位，不以静态图重算海路 | [架构与货流口径](docs/ARCHITECTURE.md) |
 | **国内货流与容量求解** | 同市场、同商品最小费用最大流分解国内货流（陆地/铁路/海运/内河与沿岸/港内接驳分费率）；容量层按非铁路净基建与可用运力拆分收发优先（P1）与过境（P2） | [经济设计](docs/ECONOMY_DESIGN.md) |
 | **接入度与五因拆解** | 计算双向物流接入度 `LA` 并守恒拆解为 `UpstreamShortage`、`Disconnected`、`SeaAccessCap`、`LandCapacityCap`、`TransitCapacityCap` 五项原因与双语提示 | [经济设计](docs/ECONOMY_DESIGN.md) |
@@ -297,10 +297,10 @@ CI 发布提供两套互补的 Windows x64 玩家包（校验单分开命名，�
 | `version.dll` | `488,784` B · `66f011d3…` | 系统 `version.dll` 代理引导，负责定位并加载同目录 `freight\freight.dll` 并写 `loader.log` |
 | `freight/freight.dll` | `9,977,679` B · `c4ed6bf6…` | 核心主体，内嵌 10 项 RCDATA 资源（箭头定义与着色器包、5 份基础地图数据、原生 GUI 片段与中英文本地化） |
 | `freight/LICENSE` | MITNC-1.1 全文 | 项目源码与发行许可协议 |
-| `freight/THIRD_PARTY_NOTICES.txt` | 第三方许可全文 | Dear ImGui、stb、ProggyClean、MinHook/HDE 与 MinGW-w64/GCC 运行时声明 |
+| `freight/THIRD_PARTY_NOTICES.txt` | 第三方许可全文 | Dear ImGui、stb、ProggyClean、MinHook/HDE、V3MF 头文件（`native/third_party/v3mf/`）与 MinGW-w64/GCC 运行时声明 |
 
 - **V3MF v2 插件包**（随后续标签发布）：`Victoria3-Logistics-System-<tag>-v3mf-plugin-win64-v3-1.15.3.zip` + `SHA256SUMS-plugin.txt`（解压复制到 `binaries\`，不含 `version.dll`，共 4 文件）：
-  - `V3Performance/plugins/v3_freight/v3_freight.dll`（动态加载图形系统库、通过 PR #33 能力门控与 10 项 RCDATA 校验）
+  - `V3Performance/plugins/v3_freight/v3_freight.dll`（动态加载图形系统库、通过 `v0.6.0` `gfx` 双清单能力门控与 10 项 RCDATA 校验）
   - `V3Performance/plugins/v3_freight/plugin.json`（`min_api_version: 2`、`early_init: true`、`require_build: true`、`capabilities: ["hook","gfx","config","content"]`）
   - `V3Performance/plugins/v3_freight/LICENSE` 与 `THIRD_PARTY_NOTICES.txt`
 
@@ -383,4 +383,4 @@ powershell -ExecutionPolicy Bypass -File tools\test_debug_default.ps1
 
 ## 许可协议
 
-本项目源码采用 **MIT + No Capture License（MITNC-1.1，`LicenseRef-MITNC-1.1`）**，详见 [LICENSE](LICENSE)（基于行为约束的源码可用协议，规定了「No Capture」使用条款，非 OSI 开源协议）。Dear ImGui、MinHook 与 MinGW-w64/GCC 运行时等第三方组件保留各自原有许可，全文见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)；派生数据、界面与着色器的发布检查见[贡献指南 · 发布检查](docs/CONTRIBUTING.md#发布检查)。
+本项目源码采用 **MIT + No Capture License（MITNC-1.1，`LicenseRef-MITNC-1.1`）**，详见 [LICENSE](LICENSE)（基于行为约束的源码可用协议，规定了「No Capture」使用条款，非 OSI 开源协议）。Dear ImGui、MinHook、V3MF 头文件（`native/third_party/v3mf/`）与 MinGW-w64/GCC 运行时等第三方组件保留各自原有许可，全文见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)；派生数据、界面与着色器的发布检查见[贡献指南 · 发布检查](docs/CONTRIBUTING.md#发布检查)。
