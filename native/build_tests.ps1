@@ -44,132 +44,329 @@ if ($env:CCACHE_DISABLE -ne '1') {
   }
 }
 if ($ccache) { Write-Host "Using ccache: $ccache" }
-function Invoke-Gpp {
-  if ($ccache -and ($args -contains '-c')) { & $ccache $gppExe @args }
-  else { & $gppExe @args }
+
+function Format-WindowsArg([string]$arg) {
+  if ($arg.Length -eq 0) { return '""' }
+  if ($arg -notmatch '[\s"]') { return $arg }
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.Append('"')
+  $bsCount = 0
+  foreach ($ch in $arg.ToCharArray()) {
+    if ($ch -eq '\') {
+      $bsCount++
+    } elseif ($ch -eq '"') {
+      if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount * 2); $bsCount = 0 }
+      [void]$sb.Append('\"')
+    } else {
+      if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount); $bsCount = 0 }
+      [void]$sb.Append($ch)
+    }
+  }
+  if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount * 2) }
+  [void]$sb.Append('"')
+  return $sb.ToString()
 }
-function Invoke-Gcc {
-  if ($ccache -and ($args -contains '-c')) { & $ccache $gccExe @args }
-  else { & $gccExe @args }
+
+function Invoke-ProcessJobs($jobs, [string]$phaseName) {
+  if ($jobs.Count -eq 0) { return }
+  $maxJobs = [Math]::Max(2, [Math]::Min(8, [Environment]::ProcessorCount))
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  Write-Host ("{0}: {1} jobs (parallel={2})..." -f $phaseName, $jobs.Count, $maxJobs)
+  $active = New-Object System.Collections.ArrayList
+  $failures = New-Object System.Collections.ArrayList
+  $nextIdx = 0
+  try {
+    while ($nextIdx -lt $jobs.Count -or $active.Count -gt 0) {
+      while ($nextIdx -lt $jobs.Count -and $active.Count -lt $maxJobs) {
+        $job = $jobs[$nextIdx]
+        $nextIdx++
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $job.Exe
+        $psi.Arguments = (($job.Args | ForEach-Object { Format-WindowsArg ([string]$_) }) -join ' ')
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $proc = New-Object System.Diagnostics.Process
+        $proc.StartInfo = $psi
+        if (-not $proc.Start()) {
+          $proc.Dispose()
+          throw "Failed to start $phaseName for $($job.Label)"
+        }
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        [void]$active.Add([pscustomobject]@{
+          Job     = $job
+          Proc    = $proc
+          OutTask = $outTask
+          ErrTask = $errTask
+        })
+      }
+      $completed = New-Object System.Collections.ArrayList
+      foreach ($item in $active) {
+        if ($item.Proc.HasExited) { [void]$completed.Add($item) }
+      }
+      if ($completed.Count -eq 0) {
+        Start-Sleep -Milliseconds 15
+        continue
+      }
+      foreach ($item in $completed) {
+        [void]$active.Remove($item)
+        try {
+          $item.Proc.WaitForExit()
+          $stdoutText = $item.OutTask.GetAwaiter().GetResult()
+          $stderrText = $item.ErrTask.GetAwaiter().GetResult()
+          $exitCode = $item.Proc.ExitCode
+          if ($stdoutText) { Write-Host $stdoutText.TrimEnd("`r", "`n") }
+          if ($stderrText) { Write-Host $stderrText.TrimEnd("`r", "`n") }
+          if ($exitCode -ne 0) {
+            Write-Host ("FAIL [{0}]: {1} (exit {2})" -f $phaseName, $item.Job.Label, $exitCode)
+            [void]$failures.Add("$($item.Job.Label) (exit $exitCode)")
+          }
+        } finally {
+          $item.Proc.Dispose()
+        }
+      }
+    }
+  } finally {
+    foreach ($item in $active) {
+      try {
+        if (-not $item.Proc.HasExited) { $item.Proc.Kill() }
+      } catch {}
+      $item.Proc.Dispose()
+    }
+  }
+  $sw.Stop()
+  if ($failures.Count -gt 0) {
+    throw ("{0} failed: {1}" -f $phaseName, ($failures -join '; '))
+  }
+  Write-Host ("{0}: done in {1:F2}s" -f $phaseName, $sw.Elapsed.TotalSeconds)
 }
+
 $testBuild = Join-Path $here 'build\tests'
 if ($Offline) { $testBuild = Join-Path $testBuild "offline-$Profile" }
 $profileFlags = @()
 if ($Profile -eq '1.15.3') { $profileFlags += '-DFREIGHT_PROFILE_1153' }
+$prefixMap = "-ffile-prefix-map=$root=."
 New-Item -ItemType Directory -Force $testBuild | Out-Null
+
 if (-not $CoreOnly) {
   & $gpuPython -B (Join-Path $root 'tools/test_recovery_core.py')
   if ($LASTEXITCODE -ne 0) { throw 'native discovery regression tests failed' }
-  Invoke-Gpp @profileFlags -std=c++20 -O2 -municode -static `
-    -o (Join-Path $testBuild 'harness.exe') (Join-Path $here 'test\harness.cpp') `
-    '-ld3d11' '-ldxgi' '-luser32' '-lgdi32'
-  if ($LASTEXITCODE -ne 0) { throw "harness build failed" }
-  Write-Host "Built $testBuild\harness.exe"
 }
+
+# Isolated object directories per flag bucket so no TU overwrites another bucket's .o.
+$objDirs = @{}
+foreach ($bucket in @('c0', 'a', 'b', 'c', 'c-uni', 'd', 'd-imgui', 'e', 'f', 'harness')) {
+  $dir = Join-Path $testBuild "obj-$bucket"
+  New-Item -ItemType Directory -Force $dir | Out-Null
+  $objDirs[$bucket] = $dir
+}
+
+$compileJobs = New-Object System.Collections.ArrayList
+$linkJobs = New-Object System.Collections.ArrayList
+$compiledMap = @{}
+
+function Add-CompileJob([string]$bucket, [string]$compiler, [string[]]$flags, [string]$srcRel, [string]$objName = '') {
+  $srcPath = Join-Path $here $srcRel
+  if (-not $objName) { $objName = [IO.Path]::GetFileNameWithoutExtension($srcRel) + '.o' }
+  $objPath = Join-Path $objDirs[$bucket] $objName
+  $key = "$bucket|$objName"
+  if ($compiledMap.ContainsKey($key)) { return $compiledMap[$key] }
+  $compiledMap[$key] = $objPath
+  $argsList = @()
+  if ($ccache) {
+    $exe = $ccache
+    $argsList += $compiler
+  } else {
+    $exe = $compiler
+  }
+  $argsList += $flags
+  $argsList += @($prefixMap, '-c', $srcPath, '-o', $objPath)
+  [void]$compileJobs.Add([pscustomobject]@{
+    Label = "[$bucket] $srcRel"
+    Exe   = $exe
+    Args  = $argsList
+  })
+  return $objPath
+}
+
+function Add-LinkJob([string]$exeName, [string[]]$objs, [string[]]$linkFlags) {
+  $outExe = Join-Path $testBuild $exeName
+  $argsList = @()
+  $argsList += $profileFlags
+  $argsList += @('-std=c++20', '-O2', '-static', '-o', $outExe)
+  $argsList += $objs
+  $argsList += $linkFlags
+  [void]$linkJobs.Add([pscustomobject]@{
+    Label = $exeName
+    Exe   = $gppExe
+    Args  = $argsList
+  })
+}
+
+# Exact per-bucket compile flag sets.
+$flagsC0     = @('-O2', '-D_WIN32_WINNT=0x0A00', "-I$here\third_party\minhook")
+$flagsA      = $profileFlags + @('-std=c++20', '-O2', "-I$here\src")
+$flagsB      = $flagsA + @('-DNOMINMAX')
+$flagsC      = $flagsB + @("-I$here\third_party\minhook\include")
+$flagsCUni   = $flagsC + @('-municode')
+$flagsD      = $flagsA + @('-DUNICODE', '-D_UNICODE', '-DNOMINMAX')
+$flagsDImgui = $flagsD + @("-I$here\third_party\imgui")
+$flagsE      = $flagsD + @("-I$here\third_party\v3mf", "-I$here\third_party\v3mf\sdk")
+$flagsF      = $flagsE + @('-DFREIGHT_ENABLE_V3MF_BRIDGE_CORE')
+$flagsHarness = $profileFlags + @('-std=c++20', '-O2', '-municode')
+$libsD       = @('-ladvapi32', '-lshell32', '-lole32', '-luuid')
+$libsDImgui  = $libsD + @('-ldwmapi')
+
+# Phase 1a: Bucket C0 (MinHook C sources, compiled once and reused).
 $desktopHooks = @()
 foreach ($source in @('buffer.c', 'hook.c', 'trampoline.c', 'hde/hde64.c')) {
-  $object = Join-Path $testBuild ('desktop_' + [IO.Path]::GetFileNameWithoutExtension($source) + '.o')
-  Invoke-Gcc -O2 -D_WIN32_WINNT=0x0A00 "-I$here\third_party\minhook" `
-    -c (Join-Path $here "third_party/minhook/src/$source") -o $object
-  if ($LASTEXITCODE -ne 0) { throw 'desktop test hook build failed' }
-  $desktopHooks += $object
+  $objName = 'desktop_' + [IO.Path]::GetFileNameWithoutExtension($source) + '.o'
+  $desktopHooks += (Add-CompileJob 'c0' $gccExe $flagsC0 "third_party/minhook/src/$source" $objName)
 }
+
+# Non-CoreOnly executables (built in the same parallel compile/link waves).
 if (-not $CoreOnly) {
-  Invoke-Gpp @profileFlags -std=c++20 -O2 -static -municode -DNOMINMAX `
-    "-I$here\src" "-I$here\third_party\minhook\include" `
-    -o (Join-Path $testBuild 'desktop_test_input_tests.exe') `
-    (Join-Path $here 'test/desktop_test_input_tests.cpp') @desktopHooks '-luser32'
-  if ($LASTEXITCODE -ne 0) { throw 'desktop input tests build failed' }
-  & (Join-Path $testBuild 'desktop_test_input_tests.exe')
-  if ($LASTEXITCODE -ne 0) { throw 'desktop input tests failed' }
+  $harnessObj = Add-CompileJob 'harness' $gppExe $flagsHarness 'test\harness.cpp'
+  Add-LinkJob 'harness.exe' @($harnessObj) @('-municode', '-ld3d11', '-ldxgi', '-luser32', '-lgdi32')
+
+  $deskObj = Add-CompileJob 'c-uni' $gppExe $flagsCUni 'test\desktop_test_input_tests.cpp'
+  Add-LinkJob 'desktop_test_input_tests.exe' (@($deskObj) + $desktopHooks) @('-municode', '-luser32')
 }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'readback_format_tests.exe') (Join-Path $here 'test/readback_format_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'readback format tests build failed' }
-& (Join-Path $testBuild 'readback_format_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'readback format tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DNOMINMAX "-I$here\src" "-I$here\third_party\minhook\include" `
-  -o (Join-Path $testBuild 'native_logistics_sort_tests.exe') (Join-Path $here 'test/native_logistics_sort_tests.cpp') @desktopHooks '-luser32'
-if ($LASTEXITCODE -ne 0) { throw 'native logistics sort tests build failed' }
-& (Join-Path $testBuild 'native_logistics_sort_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'native logistics sort tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'frame_timing_tests.exe') (Join-Path $here 'test\frame_timing_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'frame timing tests build failed' }
-& (Join-Path $testBuild 'frame_timing_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'frame timing tests failed' }
+
+# Phase 1b: Bucket A (25 single-TU tests).
+$bucketATests = @(
+  'readback_format_tests', 'frame_timing_tests', 'native_access_tests',
+  'native_port_approach_tests', 'native_snapshot_tests', 'native_vfs_tests',
+  'native_rail_tests', 'native_shipping_tests', 'native_domestic_tests',
+  'native_world_trade_tests', 'native_trade_routes_tests', 'native_trade_geometry_tests',
+  'native_splines_tests', 'native_sea_geography_tests', 'native_ports_tests',
+  'native_economy_tests', 'publish_key_tests', 'state_panel_tests',
+  'state_market_tests', 'goods_catalog_tests', 'market_panel_tests',
+  'arrow_geometry_tests', 'arrow_scope_tests', 'arrow_lease_tests',
+  'freight_quote_tests'
+)
+foreach ($name in $bucketATests) {
+  $obj = Add-CompileJob 'a' $gppExe $flagsA "test\$name.cpp"
+  Add-LinkJob "$name.exe" @($obj) @()
+}
+
+# Phase 1c: Bucket B (2 single-TU tests with -DNOMINMAX).
+foreach ($name in @('gui_variable_keys_tests', 'ribbon_cache_tests')) {
+  $obj = Add-CompileJob 'b' $gppExe $flagsB "test\$name.cpp"
+  Add-LinkJob "$name.exe" @($obj) @()
+}
+
+# Phase 1d: Bucket C (MinHook header + @desktopHooks -luser32).
+$sortObj = Add-CompileJob 'c' $gppExe $flagsC 'test\native_logistics_sort_tests.cpp'
+Add-LinkJob 'native_logistics_sort_tests.exe' (@($sortObj) + $desktopHooks) @('-luser32')
+
+# Phase 1e: Bucket D shared src/*.cpp (compiled ONCE each, reused across all multi-TU tests).
+$dSrcObjs = @{}
+foreach ($srcName in @('util', 'log', 'route_data', 'freight', 'freight_engine',
+                       'native_trade_view', 'freight_worker', 'logistics_ui',
+                       'logistics_session', 'dev_snapshot', 'preview_worker')) {
+  $dSrcObjs[$srcName] = Add-CompileJob 'd' $gppExe $flagsD "src\$srcName.cpp"
+}
+
+# Bucket D single-TU tests (5).
+foreach ($name in @('domestic_shadow_economy_tests', 'shadow_state_store_tests',
+                    'shadow_session_tests', 'native_economy_write_tests',
+                    'economy_controls_tests')) {
+  $obj = Add-CompileJob 'd' $gppExe $flagsD "test\$name.cpp"
+  Add-LinkJob "$name.exe" @($obj) @()
+}
+
+# Bucket D multi-TU tests (9).
+$dMultiSpecs = @(
+  @{ Name = 'spline_tests';             Srcs = @('route_data', 'util', 'log') },
+  @{ Name = 'freight_tests';            Srcs = @('freight', 'route_data', 'util', 'log') },
+  @{ Name = 'logistics_capacity_tests'; Srcs = @('dev_snapshot', 'freight', 'route_data', 'util', 'log') },
+  @{ Name = 'freight_engine_tests';     Srcs = @('freight_engine', 'native_trade_view', 'freight_worker', 'freight', 'route_data', 'util', 'log') },
+  @{ Name = 'logistics_session_tests';  Srcs = @('logistics_session', 'freight_worker', 'freight_engine', 'native_trade_view', 'freight', 'logistics_ui', 'route_data', 'util', 'log') },
+  @{ Name = 'native_trade_view_tests';  Srcs = @('native_trade_view', 'logistics_session', 'freight_worker', 'freight_engine', 'freight', 'logistics_ui', 'route_data', 'util', 'log') },
+  @{ Name = 'dev_snapshot_tests';       Srcs = @('dev_snapshot', 'logistics_session', 'freight_worker', 'freight_engine', 'native_trade_view', 'freight', 'logistics_ui', 'route_data', 'util', 'log') },
+  @{ Name = 'freight_scale_tests';      Srcs = @('dev_snapshot', 'freight_engine', 'native_trade_view', 'freight', 'route_data', 'util', 'log') },
+  @{ Name = 'preview_worker_tests';     Srcs = @('preview_worker', 'route_data', 'util', 'log') }
+)
+foreach ($spec in $dMultiSpecs) {
+  $obj = Add-CompileJob 'd' $gppExe $flagsD "test\$($spec.Name).cpp"
+  $objs = @($obj) + ($spec.Srcs | ForEach-Object { $dSrcObjs[$_] })
+  Add-LinkJob "$($spec.Name).exe" $objs $libsD
+}
+
+# Phase 1f: Bucket D+ImGui (logistics_ui_tests reuses Bucket D objects).
+$uiObjs = @(
+  (Add-CompileJob 'd-imgui' $gppExe $flagsDImgui 'test\logistics_ui_tests.cpp'),
+  $dSrcObjs['logistics_ui'],
+  (Add-CompileJob 'd-imgui' $gppExe $flagsDImgui 'src\logistics_panel.cpp'),
+  $dSrcObjs['freight'],
+  $dSrcObjs['route_data'],
+  $dSrcObjs['util'],
+  $dSrcObjs['log'],
+  (Add-CompileJob 'd-imgui' $gppExe $flagsDImgui 'third_party\imgui\imgui.cpp'),
+  (Add-CompileJob 'd-imgui' $gppExe $flagsDImgui 'third_party\imgui\imgui_draw.cpp'),
+  (Add-CompileJob 'd-imgui' $gppExe $flagsDImgui 'third_party\imgui\imgui_tables.cpp'),
+  (Add-CompileJob 'd-imgui' $gppExe $flagsDImgui 'third_party\imgui\imgui_widgets.cpp')
+)
+Add-LinkJob 'logistics_ui_tests.exe' $uiObjs $libsDImgui
+
+# Phase 1g: Bucket E (V3MF SDK headers).
+$cfgTestObj = Add-CompileJob 'e' $gppExe $flagsE 'test\v3mf_config_bridge_tests.cpp'
+$cfgSrcObj  = Add-CompileJob 'e' $gppExe $flagsE 'src\v3mf_config_bridge.cpp'
+Add-LinkJob 'v3mf_config_bridge_tests.exe' @($cfgTestObj, $cfgSrcObj) @()
+
+$gfxTestObj = Add-CompileJob 'e' $gppExe $flagsE 'test\gfx_host_adapter_tests.cpp'
+$gfxSrcObj  = Add-CompileJob 'e' $gppExe $flagsE 'src\gfx_host_adapter.cpp'
+Add-LinkJob 'gfx_host_adapter_tests.exe' @($gfxTestObj, $gfxSrcObj) @()
+
+$mapTestObj = Add-CompileJob 'e' $gppExe $flagsE 'test\map_overlay_adapter_tests.cpp'
+$mapSrcObj  = Add-CompileJob 'e' $gppExe $flagsE 'src\map_overlay_adapter.cpp'
+Add-LinkJob 'map_overlay_adapter_tests.exe' @($mapTestObj, $mapSrcObj) @()
+
+$migTestObj = Add-CompileJob 'e' $gppExe $flagsE 'test\editable_resources_migration_tests.cpp'
+Add-LinkJob 'editable_resources_migration_tests.exe' @($migTestObj, $dSrcObjs['util']) $libsD
+
+# Phase 1h: Bucket F (V3MF plugin bridge core; must compile separately with FREIGHT_ENABLE_V3MF_BRIDGE_CORE).
+$plugTestObj = Add-CompileJob 'f' $gppExe $flagsF 'test\v3mf_plugin_tests.cpp'
+$plugSrcObj  = Add-CompileJob 'f' $gppExe $flagsF 'src\v3mf_plugin.cpp'
+Add-LinkJob 'v3mf_plugin_tests.exe' @($plugTestObj, $plugSrcObj) @()
+
+# Execute Phase 1 (parallel compile with ccache) and Phase 2 (parallel link without ccache).
+Invoke-ProcessJobs $compileJobs 'Phase 1 compile'
+Invoke-ProcessJobs $linkJobs 'Phase 2 link'
+if (-not $CoreOnly) {
+  Write-Host "Built $testBuild\harness.exe"
+}
+
+# Phase 3: strictly sequential execution in the original order (zero temp-file/log/env races).
+function Run-TestExe([string]$name) {
+  & (Join-Path $testBuild "$name.exe")
+  if ($LASTEXITCODE -ne 0) { throw "$name failed" }
+}
+
+$runSw = [System.Diagnostics.Stopwatch]::StartNew()
+if (-not $CoreOnly) { Run-TestExe 'desktop_test_input_tests' }
+Run-TestExe 'readback_format_tests'
+Run-TestExe 'native_logistics_sort_tests'
+Run-TestExe 'frame_timing_tests'
 & $gpuPython (Join-Path $root 'tools/test_frame_timing.py')
 if ($LASTEXITCODE -ne 0) { throw 'frame timing parser tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DNOMINMAX "-I$here\src" `
-  -o (Join-Path $testBuild 'gui_variable_keys_tests.exe') (Join-Path $here 'test\gui_variable_keys_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'GUI variable key tests build failed' }
-& (Join-Path $testBuild 'gui_variable_keys_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'GUI variable key tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'native_access_tests.exe') (Join-Path $here 'test\native_access_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'native access tests build failed' }
-& (Join-Path $testBuild 'native_access_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'native access tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'native_port_approach_tests.exe') (Join-Path $here 'test\native_port_approach_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'native port approach tests build failed' }
-& (Join-Path $testBuild 'native_port_approach_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'native port approach tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'native_snapshot_tests.exe') (Join-Path $here 'test\native_snapshot_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'native snapshot tests build failed' }
-& (Join-Path $testBuild 'native_snapshot_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'native snapshot tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'native_vfs_tests.exe') (Join-Path $here 'test\native_vfs_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'native VFS tests build failed' }
-& (Join-Path $testBuild 'native_vfs_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'native VFS tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'native_rail_tests.exe') (Join-Path $here 'test\native_rail_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'native rail tests build failed' }
-& (Join-Path $testBuild 'native_rail_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'native rail tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'native_shipping_tests.exe') (Join-Path $here 'test\native_shipping_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'native shipping tests build failed' }
-& (Join-Path $testBuild 'native_shipping_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'native shipping tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'native_domestic_tests.exe') (Join-Path $here 'test\native_domestic_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'native domestic source tests build failed' }
-& (Join-Path $testBuild 'native_domestic_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'native domestic source tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'native_world_trade_tests.exe') (Join-Path $here 'test\native_world_trade_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'native world trade tests build failed' }
-& (Join-Path $testBuild 'native_world_trade_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'native world trade tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'native_trade_routes_tests.exe') (Join-Path $here 'test\native_trade_routes_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'native trade route tests build failed' }
-& (Join-Path $testBuild 'native_trade_routes_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'native trade route tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'native_trade_geometry_tests.exe') (Join-Path $here 'test\native_trade_geometry_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'native trade geometry tests build failed' }
-& (Join-Path $testBuild 'native_trade_geometry_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'native trade geometry tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'native_splines_tests.exe') (Join-Path $here 'test\native_splines_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'native spline tests build failed' }
-& (Join-Path $testBuild 'native_splines_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'native spline tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'native_sea_geography_tests.exe') (Join-Path $here 'test\native_sea_geography_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'native sea geography tests build failed' }
-& (Join-Path $testBuild 'native_sea_geography_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'native sea geography tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'native_ports_tests.exe') (Join-Path $here 'test\native_ports_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'native port tests build failed' }
-& (Join-Path $testBuild 'native_ports_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'native port tests failed' }
+Run-TestExe 'gui_variable_keys_tests'
+Run-TestExe 'native_access_tests'
+Run-TestExe 'native_port_approach_tests'
+Run-TestExe 'native_snapshot_tests'
+Run-TestExe 'native_vfs_tests'
+Run-TestExe 'native_rail_tests'
+Run-TestExe 'native_shipping_tests'
+Run-TestExe 'native_domestic_tests'
+Run-TestExe 'native_world_trade_tests'
+Run-TestExe 'native_trade_routes_tests'
+Run-TestExe 'native_trade_geometry_tests'
+Run-TestExe 'native_splines_tests'
+Run-TestExe 'native_sea_geography_tests'
+Run-TestExe 'native_ports_tests'
 if (-not $CoreOnly -and (!$Offline -or $Profile -eq '1.15.3')) {
   $exeArgs = @()
   if ($GameRoot) { $exeArgs = @('--exe', (Join-Path $GameRoot 'binaries\victoria3.exe')) }
@@ -180,212 +377,43 @@ if (-not $CoreOnly -and (!$Offline -or $Profile -eq '1.15.3')) {
 } elseif (-not $CoreOnly) {
   Write-Host "SKIP exact-build ABI for legacy $Profile offline fixtures"
 }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'native_economy_tests.exe') (Join-Path $here 'test\native_economy_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'native economy tests build failed' }
-& (Join-Path $testBuild 'native_economy_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'native economy tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'publish_key_tests.exe') (Join-Path $here 'test\publish_key_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'publish key tests build failed' }
-& (Join-Path $testBuild 'publish_key_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'publish key tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'state_panel_tests.exe') (Join-Path $here 'test\state_panel_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'state panel tests build failed' }
-& (Join-Path $testBuild 'state_panel_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'state panel tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'state_market_tests.exe') (Join-Path $here 'test\state_market_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'state market tests build failed' }
-& (Join-Path $testBuild 'state_market_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'state market tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'goods_catalog_tests.exe') (Join-Path $here 'test\goods_catalog_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'goods catalog tests build failed' }
-& (Join-Path $testBuild 'goods_catalog_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'goods catalog tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'market_panel_tests.exe') (Join-Path $here 'test\market_panel_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'market panel tests build failed' }
-& (Join-Path $testBuild 'market_panel_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'market panel tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'arrow_geometry_tests.exe') (Join-Path $here 'test\arrow_geometry_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw "arrow geometry tests build failed" }
-& (Join-Path $testBuild 'arrow_geometry_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw "arrow geometry tests failed" }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX `
-  "-I$here\src" -o (Join-Path $testBuild 'spline_tests.exe') `
-  (Join-Path $here 'test\spline_tests.cpp') (Join-Path $here 'src\route_data.cpp') `
-  (Join-Path $here 'src\util.cpp') (Join-Path $here 'src\log.cpp') '-ladvapi32' '-lshell32' '-lole32' '-luuid'
-if ($LASTEXITCODE -ne 0) { throw "native spline tests build failed" }
-& (Join-Path $testBuild 'spline_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw "native spline tests failed" }
+Run-TestExe 'native_economy_tests'
+Run-TestExe 'publish_key_tests'
+Run-TestExe 'state_panel_tests'
+Run-TestExe 'state_market_tests'
+Run-TestExe 'goods_catalog_tests'
+Run-TestExe 'market_panel_tests'
+Run-TestExe 'arrow_geometry_tests'
+Run-TestExe 'spline_tests'
 if (-not $CoreOnly) {
   & $gpuPython -B (Join-Path $root 'tools\test_splines.py')
   if ($LASTEXITCODE -ne 0) { throw 'spline source/link decoder tests failed' }
 }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'arrow_scope_tests.exe') (Join-Path $here 'test\arrow_scope_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw "arrow scope tests build failed" }
-& (Join-Path $testBuild 'arrow_scope_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw "arrow scope tests failed" }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'arrow_lease_tests.exe') (Join-Path $here 'test\arrow_lease_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'arrow lease tests build failed' }
-& (Join-Path $testBuild 'arrow_lease_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'arrow lease tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX "-I$here\src" `
-  -o (Join-Path $testBuild 'freight_tests.exe') (Join-Path $here 'test\freight_tests.cpp') `
-  (Join-Path $here 'src\freight.cpp') (Join-Path $here 'src\route_data.cpp') `
-  (Join-Path $here 'src\util.cpp') (Join-Path $here 'src\log.cpp') '-ladvapi32' '-lshell32' '-lole32' '-luuid'
-if ($LASTEXITCODE -ne 0) { throw "freight tests build failed" }
-& (Join-Path $testBuild 'freight_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw "freight tests failed" }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX "-I$here\src" `
-  -o (Join-Path $testBuild 'logistics_capacity_tests.exe') (Join-Path $here 'test\logistics_capacity_tests.cpp') `
-  (Join-Path $here 'src\dev_snapshot.cpp') (Join-Path $here 'src\freight.cpp') (Join-Path $here 'src\route_data.cpp') `
-  (Join-Path $here 'src\util.cpp') (Join-Path $here 'src\log.cpp') '-ladvapi32' '-lshell32' '-lole32' '-luuid'
-if ($LASTEXITCODE -ne 0) { throw "logistics capacity tests build failed" }
-& (Join-Path $testBuild 'logistics_capacity_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw "logistics capacity tests failed" }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static "-I$here\src" `
-  -o (Join-Path $testBuild 'freight_quote_tests.exe') (Join-Path $here 'test\freight_quote_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw "freight quote tests build failed" }
-& (Join-Path $testBuild 'freight_quote_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw "freight quote tests failed" }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX "-I$here\src" `
-  -o (Join-Path $testBuild 'domestic_shadow_economy_tests.exe') (Join-Path $here 'test\domestic_shadow_economy_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw "domestic shadow economy tests build failed" }
-& (Join-Path $testBuild 'domestic_shadow_economy_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw "domestic shadow economy tests failed" }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX "-I$here\src" `
-  -o (Join-Path $testBuild 'shadow_state_store_tests.exe') (Join-Path $here 'test\shadow_state_store_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw "shadow state store tests build failed" }
-& (Join-Path $testBuild 'shadow_state_store_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw "shadow state store tests failed" }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX "-I$here\src" `
-  -o (Join-Path $testBuild 'shadow_session_tests.exe') (Join-Path $here 'test\shadow_session_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw "shadow session tests build failed" }
-& (Join-Path $testBuild 'shadow_session_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw "shadow session tests failed" }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX "-I$here\src" `
-  -o (Join-Path $testBuild 'native_economy_write_tests.exe') (Join-Path $here 'test\native_economy_write_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw "native economy write tests build failed" }
-& (Join-Path $testBuild 'native_economy_write_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw "native economy write tests failed" }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX "-I$here\src" `
-  -o (Join-Path $testBuild 'economy_controls_tests.exe') (Join-Path $here 'test\economy_controls_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw "economy controls tests build failed" }
-& (Join-Path $testBuild 'economy_controls_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw "economy controls tests failed" }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX "-I$here\src" `
-  -o (Join-Path $testBuild 'freight_engine_tests.exe') (Join-Path $here 'test\freight_engine_tests.cpp') `
-  (Join-Path $here 'src\freight_engine.cpp') (Join-Path $here 'src\native_trade_view.cpp') (Join-Path $here 'src\freight_worker.cpp') `
-  (Join-Path $here 'src\freight.cpp') (Join-Path $here 'src\route_data.cpp') `
-  (Join-Path $here 'src\util.cpp') (Join-Path $here 'src\log.cpp') '-ladvapi32' '-lshell32' '-lole32' '-luuid'
-if ($LASTEXITCODE -ne 0) { throw "freight engine tests build failed" }
-& (Join-Path $testBuild 'freight_engine_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw "freight engine tests failed" }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX "-I$here\src" `
-  -o (Join-Path $testBuild 'logistics_session_tests.exe') (Join-Path $here 'test\logistics_session_tests.cpp') `
-  (Join-Path $here 'src\logistics_session.cpp') (Join-Path $here 'src\freight_worker.cpp') `
-  (Join-Path $here 'src\freight_engine.cpp') (Join-Path $here 'src\native_trade_view.cpp') (Join-Path $here 'src\freight.cpp') `
-  (Join-Path $here 'src\logistics_ui.cpp') (Join-Path $here 'src\route_data.cpp') `
-  (Join-Path $here 'src\util.cpp') (Join-Path $here 'src\log.cpp') '-ladvapi32' '-lshell32' '-lole32' '-luuid'
-if ($LASTEXITCODE -ne 0) { throw "logistics session tests build failed" }
-& (Join-Path $testBuild 'logistics_session_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw "logistics session tests failed" }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX "-I$here\src" `
-  -o (Join-Path $testBuild 'native_trade_view_tests.exe') (Join-Path $here 'test\native_trade_view_tests.cpp') `
-  (Join-Path $here 'src\native_trade_view.cpp') (Join-Path $here 'src\logistics_session.cpp') `
-  (Join-Path $here 'src\freight_worker.cpp') (Join-Path $here 'src\freight_engine.cpp') `
-  (Join-Path $here 'src\freight.cpp') (Join-Path $here 'src\logistics_ui.cpp') `
-  (Join-Path $here 'src\route_data.cpp') (Join-Path $here 'src\util.cpp') (Join-Path $here 'src\log.cpp') `
-  '-ladvapi32' '-lshell32' '-lole32' '-luuid'
-if ($LASTEXITCODE -ne 0) { throw 'native trade view tests build failed' }
-& (Join-Path $testBuild 'native_trade_view_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'native trade view tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX "-I$here\src" `
-  -o (Join-Path $testBuild 'dev_snapshot_tests.exe') (Join-Path $here 'test\dev_snapshot_tests.cpp') `
-  (Join-Path $here 'src\dev_snapshot.cpp') (Join-Path $here 'src\logistics_session.cpp') `
-  (Join-Path $here 'src\freight_worker.cpp') (Join-Path $here 'src\freight_engine.cpp') (Join-Path $here 'src\native_trade_view.cpp') `
-  (Join-Path $here 'src\freight.cpp') (Join-Path $here 'src\logistics_ui.cpp') `
-  (Join-Path $here 'src\route_data.cpp') (Join-Path $here 'src\util.cpp') (Join-Path $here 'src\log.cpp') `
-  '-ladvapi32' '-lshell32' '-lole32' '-luuid'
-if ($LASTEXITCODE -ne 0) { throw "dev snapshot tests build failed" }
-& (Join-Path $testBuild 'dev_snapshot_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw "dev snapshot tests failed" }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX "-I$here\src" `
-  -o (Join-Path $testBuild 'freight_scale_tests.exe') (Join-Path $here 'test\freight_scale_tests.cpp') `
-  (Join-Path $here 'src\dev_snapshot.cpp') (Join-Path $here 'src\freight_engine.cpp') (Join-Path $here 'src\native_trade_view.cpp') `
-  (Join-Path $here 'src\freight.cpp') (Join-Path $here 'src\route_data.cpp') `
-  (Join-Path $here 'src\util.cpp') (Join-Path $here 'src\log.cpp') `
-  '-ladvapi32' '-lshell32' '-lole32' '-luuid'
-if ($LASTEXITCODE -ne 0) { throw "freight scale tests build failed" }
-& (Join-Path $testBuild 'freight_scale_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw "freight scale tests failed" }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DNOMINMAX "-I$here\src" `
-  -o (Join-Path $testBuild 'ribbon_cache_tests.exe') (Join-Path $here 'test\ribbon_cache_tests.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'ribbon cache tests build failed' }
-& (Join-Path $testBuild 'ribbon_cache_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'ribbon cache tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX `
-  "-I$here\src" -o (Join-Path $testBuild 'preview_worker_tests.exe') `
-  (Join-Path $here 'test\preview_worker_tests.cpp') (Join-Path $here 'src\preview_worker.cpp') `
-  (Join-Path $here 'src\route_data.cpp') (Join-Path $here 'src\util.cpp') (Join-Path $here 'src\log.cpp') `
-  '-ladvapi32' '-lshell32' '-lole32' '-luuid'
-if ($LASTEXITCODE -ne 0) { throw 'preview worker tests build failed' }
-& (Join-Path $testBuild 'preview_worker_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'preview worker tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX `
-  "-I$here\src" "-I$here\third_party\imgui" -o (Join-Path $testBuild 'logistics_ui_tests.exe') `
-  (Join-Path $here 'test\logistics_ui_tests.cpp') (Join-Path $here 'src\logistics_ui.cpp') `
-  (Join-Path $here 'src\logistics_panel.cpp') (Join-Path $here 'src\freight.cpp') `
-  (Join-Path $here 'src\route_data.cpp') (Join-Path $here 'src\util.cpp') (Join-Path $here 'src\log.cpp') `
-  (Join-Path $here 'third_party\imgui\imgui.cpp') (Join-Path $here 'third_party\imgui\imgui_draw.cpp') `
-  (Join-Path $here 'third_party\imgui\imgui_tables.cpp') (Join-Path $here 'third_party\imgui\imgui_widgets.cpp') `
-  '-ladvapi32' '-lshell32' '-lole32' '-luuid' '-ldwmapi'
-if ($LASTEXITCODE -ne 0) { throw 'logistics UI tests build failed' }
-& (Join-Path $testBuild 'logistics_ui_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'logistics UI tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX `
-  -DFREIGHT_ENABLE_V3MF_BRIDGE_CORE "-I$here\src" "-I$here\third_party\v3mf" "-I$here\third_party\v3mf\sdk" `
-  -o (Join-Path $testBuild 'v3mf_plugin_tests.exe') `
-  (Join-Path $here 'test\v3mf_plugin_tests.cpp') (Join-Path $here 'src\v3mf_plugin.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'v3mf plugin tests build failed' }
-& (Join-Path $testBuild 'v3mf_plugin_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'v3mf plugin tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX `
-  "-I$here\src" "-I$here\third_party\v3mf" "-I$here\third_party\v3mf\sdk" `
-  -o (Join-Path $testBuild 'v3mf_config_bridge_tests.exe') `
-  (Join-Path $here 'test\v3mf_config_bridge_tests.cpp') (Join-Path $here 'src\v3mf_config_bridge.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'v3mf config bridge tests build failed' }
-& (Join-Path $testBuild 'v3mf_config_bridge_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'v3mf config bridge tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX `
-  "-I$here\src" "-I$here\third_party\v3mf" "-I$here\third_party\v3mf\sdk" `
-  -o (Join-Path $testBuild 'gfx_host_adapter_tests.exe') `
-  (Join-Path $here 'test\gfx_host_adapter_tests.cpp') (Join-Path $here 'src\gfx_host_adapter.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'gfx host adapter tests build failed' }
-& (Join-Path $testBuild 'gfx_host_adapter_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'gfx host adapter tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX `
-  "-I$here\src" "-I$here\third_party\v3mf" "-I$here\third_party\v3mf\sdk" `
-  -o (Join-Path $testBuild 'map_overlay_adapter_tests.exe') `
-  (Join-Path $here 'test\map_overlay_adapter_tests.cpp') (Join-Path $here 'src\map_overlay_adapter.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'map overlay adapter tests build failed' }
-& (Join-Path $testBuild 'map_overlay_adapter_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'map overlay adapter tests failed' }
-Invoke-Gpp @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX `
-  "-I$here\src" "-I$here\third_party\v3mf" "-I$here\third_party\v3mf\sdk" `
-  -o (Join-Path $testBuild 'editable_resources_migration_tests.exe') `
-  (Join-Path $here 'test\editable_resources_migration_tests.cpp') (Join-Path $here 'src\util.cpp') `
-  '-ladvapi32' '-lshell32' '-lole32' '-luuid'
-if ($LASTEXITCODE -ne 0) { throw 'editable resources migration tests build failed' }
-& (Join-Path $testBuild 'editable_resources_migration_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'editable resources migration tests failed' }
+Run-TestExe 'arrow_scope_tests'
+Run-TestExe 'arrow_lease_tests'
+Run-TestExe 'freight_tests'
+Run-TestExe 'logistics_capacity_tests'
+Run-TestExe 'freight_quote_tests'
+Run-TestExe 'domestic_shadow_economy_tests'
+Run-TestExe 'shadow_state_store_tests'
+Run-TestExe 'shadow_session_tests'
+Run-TestExe 'native_economy_write_tests'
+Run-TestExe 'economy_controls_tests'
+Run-TestExe 'freight_engine_tests'
+Run-TestExe 'logistics_session_tests'
+Run-TestExe 'native_trade_view_tests'
+Run-TestExe 'dev_snapshot_tests'
+Run-TestExe 'freight_scale_tests'
+Run-TestExe 'ribbon_cache_tests'
+Run-TestExe 'preview_worker_tests'
+Run-TestExe 'logistics_ui_tests'
+Run-TestExe 'v3mf_plugin_tests'
+Run-TestExe 'v3mf_config_bridge_tests'
+Run-TestExe 'gfx_host_adapter_tests'
+Run-TestExe 'map_overlay_adapter_tests'
+Run-TestExe 'editable_resources_migration_tests'
+$runSw.Stop()
+Write-Host ("Phase 3 run: done in {0:F2}s" -f $runSw.Elapsed.TotalSeconds)
 
 if ($CoreOnly) {
   Write-Host "PASS core C++ unit tests ($Profile)"

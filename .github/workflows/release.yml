@@ -79,7 +79,7 @@ jobs:
   win64_standalone:
     name: Win64 Standalone Build
     needs: docs
-    if: needs.docs.outputs.scope == 'all'
+    if: needs.docs.outputs.scope == 'all' || needs.docs.outputs.scope == 'standalone'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -176,7 +176,7 @@ jobs:
   win64_plugin:
     name: Win64 V3MF Plugin Build
     needs: docs
-    if: needs.docs.outputs.scope == 'all'
+    if: needs.docs.outputs.scope == 'all' || needs.docs.outputs.scope == 'plugin'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -279,7 +279,7 @@ jobs:
   win64_core_tests:
     name: Win64 Core C++ Tests
     needs: docs
-    if: needs.docs.outputs.scope == 'all'
+    if: needs.docs.outputs.scope == 'all' || needs.docs.outputs.scope == 'plugin' || needs.docs.outputs.scope == 'core_tests'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -347,7 +347,7 @@ jobs:
         run: |
           test "$DOCS" = success
           case "$SCOPE:$STANDALONE:$PLUGIN:$CORETESTS" in
-            all:success:success:success|python:skipped:skipped:skipped|docs:skipped:skipped:skipped) exit 0 ;;
+            all:success:success:success|plugin:skipped:success:success|standalone:success:skipped:skipped|core_tests:skipped:skipped:success|python:skipped:skipped:skipped|docs:skipped:skipped:skipped) exit 0 ;;
             *) echo "::error::Unexpected Win64 results $SCOPE:$STANDALONE:$PLUGIN:$CORETESTS"; exit 1 ;;
           esac
 
