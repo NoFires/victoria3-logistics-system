@@ -230,9 +230,9 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $tag = $env:GITHUB_REF_NAME
           }
-          $pluginArgs = @('-Plugin', '-Toolchain', $toolchain)
+          $pluginArgs = @{ Plugin = $true; Toolchain = $toolchain }
           if ($tag -and $tag -match '^v([0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9._-]+)?)$') {
-            $pluginArgs += @('-PluginVersion', $Matches[1])
+            $pluginArgs.PluginVersion = $Matches[1]
           }
           ./native/build.ps1 @pluginArgs
       - name: Verify embedded plugin resources
