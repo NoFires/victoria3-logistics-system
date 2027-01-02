@@ -73,7 +73,7 @@ inline LegacyMigrationReport MigrateLegacyResources(
   const bool legacyExists=std::filesystem::is_directory(legacy,ec);
   const auto marker=target/L".legacy_migrated";
   std::error_code markerEc;
-  if(legacyExists && std::filesystem::exists(marker,markerEc))return report;
+  if(std::filesystem::exists(marker,markerEc))return report;
   auto readFile=[](const std::filesystem::path& path,std::vector<uint8_t>& out){
     std::error_code fec;
     if(!std::filesystem::is_regular_file(path,fec))return false;
@@ -104,7 +104,13 @@ inline LegacyMigrationReport MigrateLegacyResources(
       break;
     }
   }
-  if(!legacyExists)return report;
+  if(!legacyExists){
+    if(report.iniMigrated){
+      const std::string tag="migrated\n";
+      WriteResourceFile(marker.wstring(),{tag.begin(),tag.end()});
+    }
+    return report;
+  }
 
   // 2. Editable assets/ and native-gui/ migration (never .defaults, never *.zip).
   for(const wchar_t* subdir:{L"assets",L"native-gui"}){

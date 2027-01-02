@@ -515,6 +515,24 @@ int main() {
           "V3ModFramework target second run respects .legacy_migrated marker");
     Check(!fs::exists(targetV2 / L"freight.ini"),
           "deleted freight.ini does not resurrect in V3ModFramework target");
+
+    // #220 P2-1: even after legacyRoot is removed, .legacy_migrated must block fallback ironroad.ini resurrection.
+    fs::remove_all(legacyV2, ec);
+    const auto repAfterLegacyGone = MigrateLegacyResources(
+        legacyV2.wstring(), targetV2.wstring(), {(fallbackDir / L"ironroad.ini").wstring()});
+    Check(!repAfterLegacyGone.iniMigrated && !fs::exists(targetV2 / L"freight.ini"),
+          "removed legacyRoot with .legacy_migrated marker blocks fallback ironroad.ini resurrection");
+    // Fresh target with no legacyRoot but a fallback ironroad.ini writes .legacy_migrated once.
+    const fs::path fbTarget = base / L"v2_case" / L"fallback_only_target";
+    const auto repFb1 = MigrateLegacyResources(
+        legacyV2.wstring(), fbTarget.wstring(), {(fallbackDir / L"ironroad.ini").wstring()});
+    Check(repFb1.iniMigrated && fs::exists(fbTarget / L".legacy_migrated"),
+          "fallback-only initial migration writes .legacy_migrated marker");
+    fs::remove(fbTarget / L"freight.ini");
+    const auto repFb2 = MigrateLegacyResources(
+        legacyV2.wstring(), fbTarget.wstring(), {(fallbackDir / L"ironroad.ini").wstring()});
+    Check(!repFb2.iniMigrated && !fs::exists(fbTarget / L"freight.ini"),
+          "fallback-only target does not resurrect deleted freight.ini after marker exists");
   }
 
   TestEmbeddedVfsPathAAndFallback();

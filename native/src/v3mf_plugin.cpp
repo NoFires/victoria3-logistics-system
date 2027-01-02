@@ -34,17 +34,29 @@ static_assert(std::is_same_v<decltype(V3PerfGameV1::invalidate_vfs_neg_cache), v
 
 namespace {
 
+// Pure POD slot so g_shadowPool[4] resides 100% in .bss (0 disk bytes under GCC 13).
+// Atomicity and Dekker ordering use __atomic_* builtins with __ATOMIC_SEQ_CST.
 struct ShadowSlot {
-  std::atomic<uint32_t> refs{0};
-  std::atomic<uint64_t> gen{0};
-  v3::v3mf_bridge::ShadowValSnapshotV1 snap{};
-  v3::v3mf_bridge::ShadowValEntryV1 entries[v3::v3mf_bridge::kShadowValMaxEntries]{};
+  uint32_t refs;
+  uint64_t gen;
+  v3::v3mf_bridge::ShadowValSnapshotV1 snap;
+  v3::v3mf_bridge::ShadowValEntryV1 entries[v3::v3mf_bridge::kShadowValMaxEntries];
 };
+static_assert(std::is_trivial_v<ShadowSlot> || std::is_trivially_default_constructible_v<ShadowSlot>,
+              "ShadowSlot must be trivially default-constructible so g_shadowPool stays in .bss");
 
 // Fixed immortal slot pool (never deleted while process lives; zero heap alloc on read).
-ShadowSlot g_shadowPool[v3::v3mf_bridge::kShadowValPoolSize]{};
-std::atomic<uint64_t> g_latestPacked{0}; // 0 = empty; else (gen << 8) | (slotIndex + 1)
-std::atomic<uint64_t> g_publishGen{0};
+// Under MinGW GCC 13 with -fdata-sections, zero-initialized anon-namespace arrays
+// otherwise emit .data$<sym> (1.5 MiB on disk); pin them explicitly to ALLOC-only .bss.
+#if defined(__GNUC__) && !defined(__clang__)
+#define V3MF_BRIDGE_BSS __attribute__((section(".bss")))
+#else
+#define V3MF_BRIDGE_BSS
+#endif
+V3MF_BRIDGE_BSS ShadowSlot g_shadowPool[v3::v3mf_bridge::kShadowValPoolSize];
+V3MF_BRIDGE_BSS uint64_t g_latestPacked; // 0 = empty; else (gen << 8) | (slotIndex + 1)
+V3MF_BRIDGE_BSS uint64_t g_publishGen;
+#undef V3MF_BRIDGE_BSS
 std::mutex g_publishMutex;
 
 std::atomic<bool> g_pluginMode{false};
@@ -88,31 +100,30 @@ bool IsValidSha256Hex64(const char* s) noexcept {
     if (c == '\0') return false;
     const bool digit = (c >= '0' && c <= '9');
     const bool hexLo = (c >= 'a' && c <= 'f');
-    const bool hexHi = (c >= 'A' && c <= 'F');
-    if (!digit && !hexLo && !hexHi) return false;
+    if (!digit && !hexLo) return false;
   }
   return s[64] == '\0';
 }
 
 const v3::v3mf_bridge::ShadowValSnapshotV1* AcquireLatestShadow(uint64_t expected_session_gen) {
   for (int attempt = 0; attempt < 16; ++attempt) {
-    const uint64_t packed = g_latestPacked.load(std::memory_order_seq_cst);
+    const uint64_t packed = __atomic_load_n(&g_latestPacked, __ATOMIC_SEQ_CST);
     if (packed == 0) return nullptr;
     const uint32_t slotIdx = uint32_t(packed & 0xFFu) - 1u;
     const uint64_t expectedGen = packed >> 8;
     if (slotIdx >= v3::v3mf_bridge::kShadowValPoolSize) return nullptr;
 
     ShadowSlot& slot = g_shadowPool[slotIdx];
-    slot.refs.fetch_add(1u, std::memory_order_seq_cst);
-    if (g_latestPacked.load(std::memory_order_seq_cst) == packed &&
-        slot.gen.load(std::memory_order_acquire) == expectedGen) {
+    __atomic_fetch_add(&slot.refs, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_latestPacked, __ATOMIC_SEQ_CST) == packed &&
+        __atomic_load_n(&slot.gen, __ATOMIC_SEQ_CST) == expectedGen) {
       if (expected_session_gen != 0 && slot.snap.session_gen != expected_session_gen) {
-        slot.refs.fetch_sub(1u, std::memory_order_seq_cst);
+        __atomic_fetch_sub(&slot.refs, 1u, __ATOMIC_SEQ_CST);
         return nullptr;
       }
       return &slot.snap;
     }
-    slot.refs.fetch_sub(1u, std::memory_order_seq_cst);
+    __atomic_fetch_sub(&slot.refs, 1u, __ATOMIC_SEQ_CST);
   }
   return nullptr;
 }
@@ -122,10 +133,10 @@ void ReleaseShadow(const v3::v3mf_bridge::ShadowValSnapshotV1* snap) {
   for (uint32_t i = 0; i < v3::v3mf_bridge::kShadowValPoolSize; ++i) {
     ShadowSlot& slot = g_shadowPool[i];
     if (snap == &slot.snap) {
-      uint32_t cur = slot.refs.load(std::memory_order_seq_cst);
+      uint32_t cur = __atomic_load_n(&slot.refs, __ATOMIC_SEQ_CST);
       while (cur > 0) {
-        if (slot.refs.compare_exchange_weak(
-                cur, cur - 1u, std::memory_order_seq_cst, std::memory_order_seq_cst)) {
+        if (__atomic_compare_exchange_n(&slot.refs, &cur, cur - 1u, true,
+                                          __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
           break;
         }
       }
@@ -581,8 +592,13 @@ bool QueryHostIsMultiplayer(bool* out_is_mp) {
   const V3PerfSessionV1* sess = g_sessionService.load(std::memory_order_acquire);
   if (!sess || !sess->is_singleplayer) return false;
   try {
-    const int sp = sess->is_singleplayer();
-    if (out_is_mp) *out_is_mp = (sp == 0);
+    bool isMp = (sess->is_singleplayer() == 0);
+    if (sess->mp_role && sess->mp_role() != 0u) isMp = true;
+    if (sess->mp_flag_alt) {
+      const uint8_t alt = sess->mp_flag_alt();
+      if (alt != 0u && alt != UINT8_MAX) isMp = true;
+    }
+    if (out_is_mp) *out_is_mp = isMp;
     return true;
   } catch (...) {
     return false;
@@ -620,13 +636,13 @@ void PublishShadowValuation(uint64_t tick_week, const ShadowValEntryV1* entries,
                             uint32_t count, uint32_t flags) {
   if (g_processExiting.load(std::memory_order_acquire)) return;
   std::lock_guard<std::mutex> lock(g_publishMutex);
-  const uint64_t curPacked = g_latestPacked.load(std::memory_order_seq_cst);
+  const uint64_t curPacked = __atomic_load_n(&g_latestPacked, __ATOMIC_SEQ_CST);
   const int curSlot = curPacked ? int(curPacked & 0xFFu) - 1 : -1;
 
   int chosen = -1;
   for (int i = 0; i < int(kShadowValPoolSize); ++i) {
     if (i == curSlot) continue;
-    if (g_shadowPool[i].refs.load(std::memory_order_seq_cst) == 0u) {
+    if (__atomic_load_n(&g_shadowPool[i].refs, __ATOMIC_SEQ_CST) == 0u) {
       chosen = i;
       break;
     }
@@ -643,7 +659,7 @@ void PublishShadowValuation(uint64_t tick_week, const ShadowValEntryV1* entries,
   }
 
   const uint64_t sessionGen = QueryHostSessionGen();
-  const uint64_t nextGen = (g_publishGen.fetch_add(1u, std::memory_order_relaxed) + 1u) &
+  const uint64_t nextGen = (__atomic_fetch_add(&g_publishGen, 1u, __ATOMIC_SEQ_CST) + 1u) &
                            0x00FFFFFFFFFFFFFFULL;
   slot.snap = ShadowValSnapshotV1{};
   slot.snap.struct_size = uint32_t(sizeof(ShadowValSnapshotV1));
@@ -655,13 +671,13 @@ void PublishShadowValuation(uint64_t tick_week, const ShadowValEntryV1* entries,
   slot.snap.entries = copyCount ? slot.entries : nullptr;
   slot.snap.opaque = &slot;
 
-  slot.gen.store(nextGen, std::memory_order_release);
-  g_latestPacked.store((nextGen << 8) | uint64_t(chosen + 1), std::memory_order_seq_cst);
+  __atomic_store_n(&slot.gen, nextGen, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&g_latestPacked, (nextGen << 8) | uint64_t(chosen + 1), __ATOMIC_SEQ_CST);
 }
 
 void ClearShadowValuation() {
   std::lock_guard<std::mutex> lock(g_publishMutex);
-  g_latestPacked.store(0, std::memory_order_seq_cst);
+  __atomic_store_n(&g_latestPacked, 0, __ATOMIC_SEQ_CST);
 }
 
 const ShadowValServiceV1* GetShadowValServiceV1() {
@@ -689,7 +705,7 @@ extern "C" __declspec(dllexport) const V3MF_PluginManifest v3mf_plugin_manifest 
     "v3_freight",
     FREIGHT_PLUGIN_VERSION,
     "NoFires",
-    "Domestic freight visualization and single-player logistics economy model",
+    "Victoria 3 Freight Logistics & Ironroad Native Plugin",
     FREIGHT_PLUGIN_GAME_BUILDS,
     nullptr,
     "hook,gfx,config,content",

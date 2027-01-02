@@ -25,35 +25,35 @@ inline constexpr const char* kPerfGameServiceName = "v3perf.game.v1";
 // Pure POD entry sorted ascending by (state_id, good_id).
 // Currency/ratios use 1e5 fixed-point; quantities use milli-orders (1e3).
 struct ShadowValEntryV1 {
-  uint32_t state_id = 0;
-  uint32_t good_id = 0;
-  uint32_t market_id = 0;
-  uint32_t flags = 0;
-  int64_t  origin_price_fixed = 0;
-  int64_t  landed_unit_price_fixed = 0;
-  int64_t  marginal_unit_freight_fixed = 0;
-  int64_t  delivered_milli = 0;
-  int64_t  unmet_source_milli = 0;
-  int64_t  unmet_transport_milli = 0;
-  int64_t  stock_milli = 0;
-  int64_t  stock_coverage_weeks_fixed = 0;
-  int64_t  effective_output_cap_fixed = 0;
-  int64_t  buyer_share_fixed = 0;
+  uint32_t state_id;
+  uint32_t good_id;
+  uint32_t market_id;
+  uint32_t flags;
+  int64_t  origin_price_fixed;
+  int64_t  landed_unit_price_fixed;
+  int64_t  marginal_unit_freight_fixed;
+  int64_t  delivered_milli;
+  int64_t  unmet_source_milli;
+  int64_t  unmet_transport_milli;
+  int64_t  stock_milli;
+  int64_t  stock_coverage_weeks_fixed;
+  int64_t  effective_output_cap_fixed;
+  int64_t  buyer_share_fixed;
 };
 
 struct ShadowValSnapshotV1 {
-  uint32_t struct_size = 0;
-  uint32_t abi_version = 0;
-  uint64_t session_gen = 0;
-  uint64_t native_world_ptr = 0;
-  uint64_t world_epoch = 0;
-  uint64_t game_hour = 0;
-  uint64_t week_index = 0;
-  uint64_t plan_digest = 0;
-  uint32_t global_flags = 0;
-  uint32_t entry_count = 0;
-  const ShadowValEntryV1* entries = nullptr;
-  void* opaque = nullptr;
+  uint32_t struct_size;
+  uint32_t abi_version;
+  uint64_t session_gen;
+  uint64_t native_world_ptr;
+  uint64_t world_epoch;
+  uint64_t game_hour;
+  uint64_t week_index;
+  uint64_t plan_digest;
+  uint32_t global_flags;
+  uint32_t entry_count;
+  const ShadowValEntryV1* entries;
+  void* opaque;
 };
 
 // Fixed-slot-pool lock-free read-only service table (no cross-DLL lookup callback).

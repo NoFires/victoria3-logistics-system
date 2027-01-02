@@ -171,9 +171,12 @@ struct GfxHostCallbacks {
   std::function<void()> onReleaseRtv;
   std::function<void()> onShutdownImGui;
   std::function<void(const GfxFrameContext&)> onNewFrameAndRender;
+  std::function<void(const GfxFrameContext&)> onHiddenMaintenance;
   std::function<void()> onHiddenTransition;
   std::function<void(const GfxFrameContext&)> onPresentPost;
-  std::function<void(const GfxWndProcEvent&)> onForwardImGuiInput;
+  std::function<bool(const GfxWndProcEvent&)> onForwardImGuiInput;
+  std::function<bool(const GfxFrameContext&)> isMainSwapChain;
+  std::function<void(void* swapChain, int32_t reasonHr)> onDeviceLost;
   std::function<bool()> queryWantCaptureMouse;
   std::function<bool()> queryWantCaptureKeyboard;
   std::function<void(bool visible)> onVisibilityChanged;
@@ -274,6 +277,7 @@ class LocalDxgiGfxAdapter final : public IGfxHostAdapter {
 
   const DynamicGfxLibraryStatus& LibraryStatus() const noexcept { return m_loader.Status(); }
   bool IsRtvReleased() const noexcept { return !m_rtvLive.load(std::memory_order_acquire); }
+  bool AcceptsFrame(const GfxFrameContext& frame) const noexcept;
   void* CurrentDevice() const noexcept { return m_device; }
   void* CurrentSwapChain() const noexcept { return m_swapChain; }
 

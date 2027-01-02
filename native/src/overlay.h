@@ -123,6 +123,8 @@ class Overlay {
   void EnsureDiagnosticArrowHooks();
   void InstallConfigBridge(const V3MF_API* api);
   void ApplyLiveConfigBridgeValues(const ConfigBridgeValues& updated);
+  void QueueLiveConfigBridgeValues(const ConfigBridgeValues& updated);
+  void DrainPendingConfigBridgeValues();
   void ScheduleConfigPushToHost();
   static void OnPluginsLoadedConfigEvent(const char* eventName, void* data, void* user);
   static void OnConfigChangedEvent(const char* eventName, void* data, void* user);
@@ -135,9 +137,11 @@ class Overlay {
                                                           HRESULT hr = S_OK) const noexcept;
   bool InitImGuiForFrame(const v3::gfx::GfxFrameContext& frame);
   void RenderOverlayFrame(const v3::gfx::GfxFrameContext& frame);
+  void RunMaintenanceOverlayFrame(const v3::gfx::GfxFrameContext& frame);
+  void RunPendingCapture();
   void OnPresentPostFrame(const v3::gfx::GfxFrameContext& frame);
   void OnHiddenOverlayTransition();
-  void ForwardHostWndProc(const v3::gfx::GfxWndProcEvent& ev);
+  bool ForwardHostWndProc(const v3::gfx::GfxWndProcEvent& ev);
   void DrawUi();
   void DrawPreviewControls();
   void DrawDiagnostics();
@@ -156,7 +160,7 @@ class Overlay {
   void EnsureBackbufferRtv(IDXGISwapChain* swap);
   void ReleaseBackbuffer();
   void ShutdownImGuiState();
-  void HandleDeviceLost(IDXGISwapChain* swap);
+  void HandleDeviceLost(IDXGISwapChain* swap, HRESULT reasonHr = DXGI_ERROR_DEVICE_REMOVED);
   void LogVideoMemory(const char* tag, IDXGISwapChain* swap);
   void DebugReadbackOnce();
   bool IsMainSwapchain(IDXGISwapChain* swap) const;
@@ -293,6 +297,9 @@ class Overlay {
   std::mutex m_configPushMutex;
   ConfigBridgeValues m_pendingConfigPush{};
   std::atomic<bool> m_configPushPending{false};
+  std::mutex m_pendingConfigBridgeMutex;
+  ConfigBridgeValues m_pendingConfigBridge{};
+  std::atomic<bool> m_pendingConfigBridgeDirty{false};
 
   // GUI variable probe state (read-only, debug only).
   uint64_t m_lastVarProbe = 0;
@@ -359,6 +366,8 @@ class Overlay {
   std::mutex m_marketSummaryMutex;
   std::string m_marketSummary;
   std::atomic<uint64_t> m_economyWorld{1};
+  std::atomic<uint64_t> m_lastHandledHostSessionGen{0};
+  std::atomic<uint64_t> m_lastDestroyRetiredWorldEpoch{0};
   uint64_t m_uiEconomyWorld=1; // UI thread only, last applied native epoch
   void ApplyEconomyWorld(uint64_t world,const char* why);
   std::atomic<uint64_t> m_economyRevision{0};

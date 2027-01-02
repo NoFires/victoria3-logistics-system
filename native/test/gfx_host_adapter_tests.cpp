@@ -466,7 +466,10 @@ void TestHotkeyAndInputCaptureArbitration() {
   cb.onInitDevice = [](const GfxFrameContext&) { return true; };
   cb.queryWantCaptureMouse = [&]() { return imguiWantsMouse; };
   cb.queryWantCaptureKeyboard = [&]() { return imguiWantsKeyboard; };
-  cb.onForwardImGuiInput = [&](const GfxWndProcEvent&) { ++forwardedEvents; };
+  cb.onForwardImGuiInput = [&](const GfxWndProcEvent&) {
+    ++forwardedEvents;
+    return false;
+  };
   cb.onVisibilityChanged = [&](bool v) {
     ++visibilityEvents;
     lastVisible = v;
@@ -1246,6 +1249,224 @@ void TestWave2PathAV3mfGfxLifecycleAndFallback() {
   }
 }
 
+void TestPr2Regressions() {
+  // 1. Hidden overlay still executes onHiddenMaintenance (clear/readback/capture)
+  //    while keeping ImGui NewFrame/RenderDrawData at 0.
+  {
+    MockLibraryEnv env;
+    GfxPoolSyncFlags poolSync;
+    int initCalls = 0, renderCalls = 0, maintenanceCalls = 0;
+
+    LocalDxgiGfxConfig cfg;
+    cfg.libraryLoaderOps = env.MakeOps();
+    cfg.initialVisible = false;
+    LocalDxgiGfxAdapter adapter(cfg);
+    GfxHostCallbacks cb;
+    cb.onInitDevice = [&](const GfxFrameContext&) {
+      ++initCalls;
+      return true;
+    };
+    cb.onNewFrameAndRender = [&](const GfxFrameContext&) { ++renderCalls; };
+    cb.onHiddenMaintenance = [&](const GfxFrameContext&) { ++maintenanceCalls; };
+    Require(adapter.Activate(cb, &poolSync), "PR2 hidden maintenance adapter activates");
+
+    GfxFrameContext frame{reinterpret_cast<void*>(0x1101), reinterpret_cast<void*>(0x1201),
+                          reinterpret_cast<void*>(0x1301), reinterpret_cast<void*>(0x1401),
+                          0, 1280, 720, 0};
+    for (int i = 0; i < 4; ++i) {
+      adapter.OnPresentPre(frame);
+      adapter.OnPresentPost(frame);
+    }
+    Require(initCalls == 1 && renderCalls == 0 && maintenanceCalls == 4 &&
+                adapter.Stats().hiddenFramesSkipped == 4,
+            "hidden frames run maintenance callbacks with zero ImGui rendering");
+  }
+
+  // 2. Isolated desktop DXGI_PRESENT_TEST initializes uninitialized device, invokes
+  //    onHiddenMaintenance, and skips UI geometry submission.
+  {
+    MockLibraryEnv env;
+    GfxPoolSyncFlags poolSync;
+    int initCalls = 0, renderCalls = 0, maintenanceCalls = 0;
+
+    LocalDxgiGfxConfig cfg;
+    cfg.libraryLoaderOps = env.MakeOps();
+    cfg.initialVisible = true;
+    LocalDxgiGfxAdapter adapter(cfg);
+    GfxHostCallbacks cb;
+    cb.onInitDevice = [&](const GfxFrameContext&) {
+      ++initCalls;
+      return true;
+    };
+    cb.onNewFrameAndRender = [&](const GfxFrameContext&) { ++renderCalls; };
+    cb.onHiddenMaintenance = [&](const GfxFrameContext&) { ++maintenanceCalls; };
+    Require(adapter.Activate(cb, &poolSync), "PR2 DXGI_PRESENT_TEST adapter activates");
+
+    GfxFrameContext testFrame{reinterpret_cast<void*>(0x2101), reinterpret_cast<void*>(0x2201),
+                              reinterpret_cast<void*>(0x2301), reinterpret_cast<void*>(0x2401),
+                              kDxgiPresentTest, 1280, 720, 0};
+    adapter.OnPresentPre(testFrame);
+    adapter.OnPresentPost(testFrame);
+    Require(initCalls == 1 && adapter.DeviceState() == GfxDeviceState::Ready &&
+                poolSync.deviceReadyForPool.load(),
+            "DXGI_PRESENT_TEST initializes device on isolated desktop");
+    Require(renderCalls == 0 && maintenanceCalls == 1 &&
+                adapter.Stats().presentTestSkipped == 1,
+            "DXGI_PRESENT_TEST runs maintenance callback while skipping UI rendering");
+  }
+
+  // 3. OnWndProc forwards host messages unconditionally (even when not Ready) and
+  //    consumes them (result->consumed == 1) without passing to game WndProc.
+  {
+    FakeV3mfGfxHost host;
+    host.Bind();
+    MockLibraryEnv env;
+    GfxPoolSyncFlags poolSync;
+    int forwardedCalls = 0;
+    int captureQueries = 0;
+
+    GfxHostFactoryOptions opt;
+    opt.preferV3mfGfxService = true;
+    opt.hasGfxCapability = true;
+    opt.v3mfGfxService = &host.table;
+    opt.localConfig.libraryLoaderOps = env.MakeOps();
+    ResilientGfxHostAdapter facade(opt);
+    GfxHostCallbacks cb;
+    cb.onInitDevice = [](const GfxFrameContext&) { return true; };
+    cb.onForwardImGuiInput = [&](const GfxWndProcEvent& ev) {
+      ++forwardedCalls;
+      return ev.msg == 0x8051u;  // WM_APP + 0x51
+    };
+    cb.queryWantCaptureMouse = [&]() {
+      ++captureQueries;
+      return true;
+    };
+    Require(facade.Activate(cb, &poolSync), "PR2 Path-A WndProc facade activates");
+
+    // Uninitialized state.
+    V3MF_GfxInputResult r1{};
+    host.wndprocFn(reinterpret_cast<void*>(0x3401), 0x8051u, 0, 0, &r1, host.wndprocUser);
+    Require(forwardedCalls == 1 && r1.consumed == 1 && captureQueries == 0,
+            "Path-A WndProc forwards & consumes WM_APP+0x51 while Uninitialized");
+
+    // Initialize -> Resizing state.
+    host.DispatchPresent(reinterpret_cast<void*>(0x3101), reinterpret_cast<void*>(0x3201),
+                         reinterpret_cast<void*>(0x3301), reinterpret_cast<void*>(0x3401), 0, 0, 1);
+    host.resizeFn(1280, 720, 1, host.resizeUser);
+    V3MF_GfxInputResult r2{};
+    host.wndprocFn(reinterpret_cast<void*>(0x3401), 0x8051u, 0, 0, &r2, host.wndprocUser);
+    Require(facade.DeviceState() == GfxDeviceState::Resizing && forwardedCalls == 2 &&
+                r2.consumed == 1,
+            "Path-A WndProc forwards & consumes WM_APP+0x51 while Resizing");
+
+    // DeviceLost state.
+    host.deviceFn(1, host.deviceUser);
+    V3MF_GfxInputResult r3{};
+    host.wndprocFn(reinterpret_cast<void*>(0x3401), 0x8051u, 0, 0, &r3, host.wndprocUser);
+    Require(facade.DeviceState() == GfxDeviceState::DeviceLost && forwardedCalls == 3 &&
+                r3.consumed == 1,
+            "Path-A WndProc forwards & consumes WM_APP+0x51 while DeviceLost");
+
+    facade.Deactivate();
+    host.Unbind();
+  }
+
+  // 4. Single-point ResizeBuffers & PresentPost device loss: auxiliary swap chain
+  //    never triggers main onDeviceLost; main swap chain triggers it exactly once.
+  {
+    MockLibraryEnv env;
+    GfxPoolSyncFlags poolSync;
+    int lostCount = 0;
+    void* lastLostSwap = nullptr;
+    int32_t lastLostHr = 0;
+    void* mainSwap = reinterpret_cast<void*>(0x4101);
+    void* auxSwap = reinterpret_cast<void*>(0x4102);
+
+    LocalDxgiGfxConfig cfg;
+    cfg.libraryLoaderOps = env.MakeOps();
+    cfg.initialVisible = false;
+    LocalDxgiGfxAdapter adapter(cfg);
+    GfxHostCallbacks cb;
+    cb.onInitDevice = [](const GfxFrameContext&) { return true; };
+    cb.onDeviceLost = [&](void* sc, int32_t hr) {
+      ++lostCount;
+      lastLostSwap = sc;
+      lastLostHr = hr;
+    };
+    Require(adapter.Activate(cb, &poolSync), "PR2 single-point DeviceLost adapter activates");
+
+    GfxFrameContext mainFrame{mainSwap, reinterpret_cast<void*>(0x4201),
+                              reinterpret_cast<void*>(0x4301), reinterpret_cast<void*>(0x4401),
+                              0, 1920, 1080, 0};
+    adapter.OnPresentPre(mainFrame);
+    Require(adapter.DeviceState() == GfxDeviceState::Ready, "main swap chain initialized");
+
+    // Auxiliary swap chain ResizeBuffers failure -> 0 lost callbacks.
+    GfxResizeContext auxResize{auxSwap, 2, 320, 240, 0, 0, kDxgiErrorDeviceRemoved};
+    adapter.OnResizeBefore(auxResize);
+    adapter.OnResizeAfter(auxResize);
+    Require(lostCount == 0 && adapter.DeviceState() == GfxDeviceState::Ready &&
+                poolSync.deviceReadyForPool.load(),
+            "auxiliary swap chain ResizeBuffers error does not trigger main DeviceLost");
+
+    // Auxiliary swap chain PresentPost failure -> 0 lost callbacks.
+    GfxFrameContext auxFrame{auxSwap, reinterpret_cast<void*>(0x4202),
+                             reinterpret_cast<void*>(0x4302), reinterpret_cast<void*>(0x4402),
+                             0, 320, 240, kDxgiErrorDeviceRemoved};
+    adapter.OnPresentPost(auxFrame);
+    Require(lostCount == 0 && adapter.DeviceState() == GfxDeviceState::Ready,
+            "auxiliary swap chain PresentPost error does not trigger main DeviceLost");
+
+    // Main swap chain ResizeBuffers failure -> exactly 1 lost callback.
+    GfxResizeContext mainResize{mainSwap, 2, 1920, 1080, 0, 0, kDxgiErrorDeviceReset};
+    adapter.OnResizeBefore(mainResize);
+    adapter.OnResizeAfter(mainResize);
+    Require(lostCount == 1 && lastLostSwap == mainSwap && lastLostHr == kDxgiErrorDeviceReset &&
+                adapter.DeviceState() == GfxDeviceState::DeviceLost &&
+                !poolSync.deviceReadyForPool.load(),
+            "main swap chain ResizeBuffers failure triggers onDeviceLost exactly once");
+  }
+
+  // 5. Path-A V3mfGfxHostAdapter rejects non-main swap chains on Present PRE & POST.
+  {
+    FakeV3mfGfxHost host;
+    host.Bind();
+    MockLibraryEnv env;
+    GfxPoolSyncFlags poolSync;
+    void* mainSwap = reinterpret_cast<void*>(0x5101);
+    void* auxSwap = reinterpret_cast<void*>(0x5102);
+    int initCalls = 0;
+
+    GfxHostFactoryOptions opt;
+    opt.preferV3mfGfxService = true;
+    opt.hasGfxCapability = true;
+    opt.v3mfGfxService = &host.table;
+    opt.localConfig.libraryLoaderOps = env.MakeOps();
+    ResilientGfxHostAdapter facade(opt);
+    GfxHostCallbacks cb;
+    cb.onInitDevice = [&](const GfxFrameContext&) {
+      ++initCalls;
+      return true;
+    };
+    cb.isMainSwapChain = [&](const GfxFrameContext& f) { return f.swapChain == mainSwap; };
+    Require(facade.Activate(cb, &poolSync), "PR2 Path-A swapchain filter facade activates");
+
+    host.DispatchPresent(auxSwap, reinterpret_cast<void*>(0x5202), reinterpret_cast<void*>(0x5302),
+                         reinterpret_cast<void*>(0x5402), 0, kDxgiErrorDeviceRemoved, 1);
+    Require(initCalls == 0 && facade.Stats().presentPreCalls == 0 &&
+                facade.Stats().presentPostCalls == 0,
+            "Path-A rejects non-main swap chain on Present PRE and POST");
+
+    host.DispatchPresent(mainSwap, reinterpret_cast<void*>(0x5201), reinterpret_cast<void*>(0x5301),
+                         reinterpret_cast<void*>(0x5401), 0, 0, 2);
+    Require(initCalls == 1 && facade.Stats().presentPreCalls == 1 &&
+                facade.Stats().presentPostCalls == 1,
+            "Path-A accepts main swap chain normally");
+    facade.Deactivate();
+    host.Unbind();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1257,6 +1478,7 @@ int main() {
   TestServiceAbsenceAndRuntimeRevocationFallback();
   TestConcurrentServiceRevocationStress();
   TestWave2PathAV3mfGfxLifecycleAndFallback();
+  TestPr2Regressions();
   std::puts("PASS: gfx_host_adapter dynamic System32 loading, resize order/non-fatal recovery, DeviceLost->Rebuild, same-device reset, hidden zero-frame, hotkey/capture arbitration, Wave-2 Path-A v3mf.gfx.v1 lifecycle/revocation fallback, and concurrency stress");
   return 0;
 }

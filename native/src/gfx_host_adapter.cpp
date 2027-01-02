@@ -279,13 +279,15 @@ bool LocalDxgiGfxAdapter::InitializeDevice(const GfxFrameContext& frame) noexcep
   return true;
 }
 
+bool LocalDxgiGfxAdapter::AcceptsFrame(const GfxFrameContext& frame) const noexcept {
+  if (!IsActive()) return false;
+  if (!m_callbacks.isMainSwapChain) return true;
+  return InvokeBoolNoThrow(m_callbacks.isMainSwapChain, false, frame);
+}
+
 void LocalDxgiGfxAdapter::OnPresentPre(const GfxFrameContext& frame) noexcept {
   if (!IsActive()) return;
   m_stats.presentPreCalls.fetch_add(1, std::memory_order_relaxed);
-  if (frame.IsPresentTest()) {
-    m_stats.presentTestSkipped.fetch_add(1, std::memory_order_relaxed);
-    return;
-  }
 
   const GfxDeviceState state = DeviceState();
   if (state == GfxDeviceState::Resizing || state == GfxDeviceState::ShutDown) {
@@ -334,6 +336,14 @@ void LocalDxgiGfxAdapter::OnPresentPre(const GfxFrameContext& frame) noexcept {
     return;
   }
 
+  if (frame.IsPresentTest()) {
+    // Isolated desktops may only emit DXGI_PRESENT_TEST: allow device init and
+    // maintenance (clear test / readback / capture) while skipping ImGui draw.
+    m_stats.presentTestSkipped.fetch_add(1, std::memory_order_relaxed);
+    InvokeNoThrow(m_callbacks.onHiddenMaintenance, frame);
+    return;
+  }
+
   if (!m_visible.load(std::memory_order_acquire)) {
     bool triggerTransition = false;
     {
@@ -346,6 +356,7 @@ void LocalDxgiGfxAdapter::OnPresentPre(const GfxFrameContext& frame) noexcept {
     if (triggerTransition) {
       InvokeNoThrow(m_callbacks.onHiddenTransition);
     }
+    InvokeNoThrow(m_callbacks.onHiddenMaintenance, frame);
     m_stats.hiddenFramesSkipped.fetch_add(1, std::memory_order_relaxed);
     return;
   }
@@ -358,6 +369,8 @@ void LocalDxgiGfxAdapter::OnPresentPre(const GfxFrameContext& frame) noexcept {
     m_rtvLive.store(true, std::memory_order_release);
     InvokeNoThrow(m_callbacks.onNewFrameAndRender, frame);
     m_stats.renderedFrames.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    InvokeNoThrow(m_callbacks.onHiddenMaintenance, frame);
   }
 }
 
@@ -370,7 +383,9 @@ void LocalDxgiGfxAdapter::OnPresentPost(const GfxFrameContext& frame) noexcept {
       std::lock_guard<std::mutex> lock(m_stateMutex);
       currentSwap = m_swapChain;
     }
-    OnDeviceLost(frame.swapChain ? frame.swapChain : currentSwap, frame.presentResult);
+    if (frame.swapChain == nullptr || currentSwap == nullptr || frame.swapChain == currentSwap) {
+      OnDeviceLost(frame.swapChain ? frame.swapChain : currentSwap, frame.presentResult);
+    }
   }
   InvokeNoThrow(m_callbacks.onPresentPost, frame);
 }
@@ -414,8 +429,6 @@ void LocalDxgiGfxAdapter::OnResizeAfter(const GfxResizeContext& resize) noexcept
 }
 
 void LocalDxgiGfxAdapter::OnDeviceLost(void* swapChain, int32_t reasonHr) noexcept {
-  (void)swapChain;
-  (void)reasonHr;
   if (!IsActive()) return;
 
   {
@@ -441,6 +454,7 @@ void LocalDxgiGfxAdapter::OnDeviceLost(void* swapChain, int32_t reasonHr) noexce
   }
   m_deviceState.store(GfxDeviceState::DeviceLost, std::memory_order_release);
   m_stats.deviceLostCount.fetch_add(1, std::memory_order_relaxed);
+  InvokeNoThrow(m_callbacks.onDeviceLost, swapChain, reasonHr);
 }
 
 bool LocalDxgiGfxAdapter::OnDeviceReset(const GfxFrameContext& newFrame) noexcept {
@@ -516,9 +530,12 @@ GfxWndProcResult LocalDxgiGfxAdapter::OnWndProc(const GfxWndProcEvent& ev) noexc
   GfxWndProcResult result{};
   if (!IsActive()) return result;
 
-  if (m_imguiInitialized.load(std::memory_order_acquire) &&
-      DeviceState() == GfxDeviceState::Ready) {
-    InvokeNoThrow(m_callbacks.onForwardImGuiInput, ev);
+  // Always forward host messages unconditionally (panel timers, WM_APP publish,
+  // desktop_test commands) regardless of ImGui/device state; consume if handled.
+  if (InvokeBoolNoThrow(m_callbacks.onForwardImGuiInput, false, ev)) {
+    result.handled = true;
+    result.lresult = 0;
+    return result;
   }
 
   if (m_config.handleHotkeyInWndProc && ev.msg == kWmKeyDown &&
@@ -850,7 +867,9 @@ class V3mfGfxHostAdapter final : public IGfxHostAdapter {
       if (!frame || !user || frame->struct_size < sizeof(V3MF_GfxFrame)) return;
       auto* self = static_cast<V3mfGfxHostAdapter*>(user);
       if (frame->phase != V3MF_GFX_PHASE_PRE) return;
-      self->OnPresentPre(TranslateFrame(*frame));
+      const GfxFrameContext ctx = TranslateFrame(*frame);
+      if (!self->m_core.AcceptsFrame(ctx)) return;
+      self->OnPresentPre(ctx);
     } catch (...) {
     }
   }
@@ -860,7 +879,9 @@ class V3mfGfxHostAdapter final : public IGfxHostAdapter {
       if (!frame || !user || frame->struct_size < sizeof(V3MF_GfxFrame)) return;
       auto* self = static_cast<V3mfGfxHostAdapter*>(user);
       if (frame->phase != V3MF_GFX_PHASE_POST) return;
-      self->OnPresentPost(TranslateFrame(*frame));
+      const GfxFrameContext ctx = TranslateFrame(*frame);
+      if (!self->m_core.AcceptsFrame(ctx)) return;
+      self->OnPresentPost(ctx);
     } catch (...) {
     }
   }

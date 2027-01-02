@@ -68,9 +68,11 @@ uint64_t MockGuiDirtyEpoch() { return g_guiEpoch; }
 
 uint64_t g_mockSessionGen = 42u;
 int g_mockSingleplayer = 1;
+uint8_t g_mockMpRole = 0u;
+uint8_t g_mockMpFlagAlt = 0u;
 uint64_t MockSessionGen() { return g_mockSessionGen; }
-uint8_t MockMpRole() { return g_mockSingleplayer ? 0u : 1u; }
-uint8_t MockMpFlagAlt() { return 0u; }
+uint8_t MockMpRole() { return g_mockMpRole != 0u ? g_mockMpRole : (g_mockSingleplayer ? 0u : 1u); }
+uint8_t MockMpFlagAlt() { return g_mockMpFlagAlt; }
 int MockIsSingleplayer() { return g_mockSingleplayer; }
 
 int g_vfsNegCacheInvalidations = 0;
@@ -366,9 +368,23 @@ void TestHostServicesVfsNegCacheAndRemoval() {
 
   bool isMp = true;
   g_mockSingleplayer = 1;
+  g_mockMpRole = 0u;
+  g_mockMpFlagAlt = 0u;
   CHECK(v3::v3mf_bridge::QueryHostIsMultiplayer(&isMp) && !isMp);
   CHECK(!v3::v3mf_bridge::IsHostBlockedByMultiplayer());
   CHECK(v3::v3mf_bridge::QueryHostSessionGen() == 42u);
+
+  // Depth-defense cross-checks: UINT8_MAX means unavailable; nonzero role/alt trips MP even if sp==1.
+  g_mockMpFlagAlt = UINT8_MAX;
+  CHECK(v3::v3mf_bridge::QueryHostIsMultiplayer(&isMp) && !isMp);
+  g_mockMpFlagAlt = 1u;
+  CHECK(v3::v3mf_bridge::QueryHostIsMultiplayer(&isMp) && isMp);
+  CHECK(v3::v3mf_bridge::IsHostBlockedByMultiplayer());
+  g_mockMpFlagAlt = 0u;
+  g_mockMpRole = 2u;
+  CHECK(v3::v3mf_bridge::QueryHostIsMultiplayer(&isMp) && isMp);
+  CHECK(v3::v3mf_bridge::IsHostBlockedByMultiplayer());
+  g_mockMpRole = 0u;
 
   g_mockSingleplayer = 0;
   CHECK(v3::v3mf_bridge::QueryHostIsMultiplayer(&isMp) && isMp);
@@ -425,6 +441,30 @@ void TestTwoPhaseLifecycleAndFailureRollback() {
   CHECK(g_hookLog.earlyCalls == 1 && g_hookLog.overlayCalls == 0);
   CHECK(g_hookLog.lastDeferRouteData == true);
   CHECK(g_hookLog.lastPrecomputedSha == host.exeSha256);
+
+  // Uppercase SHA-256 hex must be rejected (consistent with game.cpp lowercase format).
+  {
+    ResetBridgeStateForTest();
+    g_hookLog = {};
+    MockTwoPhaseHost upperHost{};
+    upperHost.earlyPhase = 1;
+    upperHost.exeSha256 = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef";
+    V3MF_API upperApi = upperHost.MakeApi();
+    CHECK(RunPluginLoadWithHooksForTest(&upperApi, MakeLifecycleHooks()) == V3MF_OK);
+    CHECK(g_hookLog.lastPrecomputedSha.empty());
+    // Restore clean host state for subsequent two-phase checks.
+    ResetBridgeStateForTest();
+    g_hookLog = {};
+    host.subs.clear();
+    host.registeredServices.clear();
+    host.unregisteredServices.clear();
+    host.callOrder.clear();
+    api = host.MakeApi();
+    SetSessionResetCallback(&TestSessionResetCb);
+    SetServiceRemovedCallback(&TestServiceRemovedCb);
+    SetProcessExitCallback(&TestProcessExitCb);
+    CHECK(RunPluginLoadWithHooksForTest(&api, MakeLifecycleHooks()) == V3MF_OK);
+  }
   CHECK(!IsMainPhaseInitializedForTest());
   CHECK(!IsShadowServiceRegisteredForTest());
 

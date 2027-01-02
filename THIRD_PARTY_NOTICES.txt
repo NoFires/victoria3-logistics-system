@@ -1308,8 +1308,16 @@ Public License instead of this License.  But first, please read
 <http://www.gnu.org/philosophy/why-not-lgpl.html>.
 
 
-V3ModFramework headers (vendored in native/third_party/v3mf/)
---------------------------------------------------------------
+V3ModFramework v0.6.0 (V3MF_API_VERSION = 2) headers (vendored in native/third_party/v3mf/)
+--------------------------------------------------------------------------------------------
+20 upstream public headers copied verbatim (LF-normalized):
+  v3mf.h, v3mf.hpp, v3mf_anchor.h, v3mf_config.h, v3mf_data.h, v3mf_gfx.h,
+  v3mf_gui.h, v3mf_gui_vars.h, v3mf_ini.h, v3mf_map_overlay.h, v3mf_memory.h,
+  v3mf_objects.h, v3mf_performance.h, v3mf_safe.h, v3mf_script.h, v3mf_sdk.h,
+  v3mf_services.h, v3mf_task.h, v3mf_testkit.h, v3mf_vfs.h
+Plus 2 local compatibility shims:
+  native/third_party/v3mf/include/v3mf.h, native/third_party/v3mf/sdk/README.txt
+
 MIT License
 
 Copyright (c) 2026 V3ModFramework Contributors

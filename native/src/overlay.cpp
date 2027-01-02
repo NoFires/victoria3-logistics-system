@@ -1273,7 +1273,7 @@ void Overlay::OnPluginsLoadedConfigEvent(const char*, void*, void* user) {
     const bool wasPendingSeed = self->m_configBridge.IsPendingSeed();
     if (!self->m_configBridge.OnPluginsLoaded(self->m_configBridgeValues)) return;
     if (!wasPendingSeed && self->m_configBridge.IsSeeded()) {
-      self->ApplyLiveConfigBridgeValues(self->m_configBridgeValues);
+      self->QueueLiveConfigBridgeValues(self->m_configBridgeValues);
     }
   } catch (...) {
   }
@@ -1319,6 +1319,24 @@ void Overlay::ScheduleConfigPushToHost() {
   }
 }
 
+void Overlay::QueueLiveConfigBridgeValues(const ConfigBridgeValues& updated) {
+  {
+    std::lock_guard<std::mutex> lock(m_pendingConfigBridgeMutex);
+    m_pendingConfigBridge = updated;
+  }
+  m_pendingConfigBridgeDirty.store(true, std::memory_order_release);
+}
+
+void Overlay::DrainPendingConfigBridgeValues() {
+  if (!m_pendingConfigBridgeDirty.exchange(false, std::memory_order_acq_rel)) return;
+  ConfigBridgeValues updated{};
+  {
+    std::lock_guard<std::mutex> lock(m_pendingConfigBridgeMutex);
+    updated = m_pendingConfigBridge;
+  }
+  ApplyLiveConfigBridgeValues(updated);
+}
+
 void Overlay::ApplyLiveConfigBridgeValues(const ConfigBridgeValues& updated) {
   const bool prevNativeEnabled = m_settings.nativeEnabled;
   const int prevRouteMode = m_settings.routeMode;
@@ -1349,7 +1367,7 @@ void Overlay::InstallConfigBridge(const V3MF_API* api) {
   const std::wstring pluginDir = DirectoryOf(m_settingsPath);
   m_configBridgeValues = ConfigBridgeValues::FromSettings(m_settings);
   m_configBridge.SetLiveChangeCallback(
-      [this](const ConfigBridgeValues& updated) { ApplyLiveConfigBridgeValues(updated); });
+      [this](const ConfigBridgeValues& updated) { QueueLiveConfigBridgeValues(updated); });
   if (!m_configBridge.DefineOptions(api, pluginDir, m_configBridgeValues)) {
     return;
   }
@@ -1591,6 +1609,35 @@ void Overlay::RollbackMainPhase() noexcept {
 void Overlay::OnHostSessionReset(uint64_t sessionGen, uint32_t reason) noexcept {
   // Never join worker threads here; only advance epoch and invalidate owned state.
   try {
+    if (sessionGen != 0) {
+      uint64_t prevGen = m_lastHandledHostSessionGen.load(std::memory_order_acquire);
+      while (sessionGen > prevGen) {
+        if (m_lastHandledHostSessionGen.compare_exchange_weak(
+                prevGen, sessionGen, std::memory_order_acq_rel)) {
+          break;
+        }
+      }
+      if (sessionGen <= prevGen) {
+        V3_INFO("host session reset deduplicated: gen=%llu prev=%llu reason=0x%x",
+                (unsigned long long)sessionGen, (unsigned long long)prevGen, unsigned(reason));
+        return;
+      }
+    }
+    if (reason == 'I' || reason == 'l') {
+      m_lastDestroyRetiredWorldEpoch.store(0, std::memory_order_release);
+      V3_INFO("host session lifecycle event acknowledged without invalidating active world: gen=%llu reason=0x%x",
+              (unsigned long long)sessionGen, unsigned(reason));
+      return;
+    }
+    const uint64_t destroyEpoch =
+        m_lastDestroyRetiredWorldEpoch.exchange(0, std::memory_order_acq_rel);
+    const uint64_t currentWorld = m_economyWorld.load(std::memory_order_acquire);
+    if (destroyEpoch != 0 && currentWorld >= destroyEpoch) {
+      V3_INFO("host session reset skipped (already retired by DestroyNativeWorld): gen=%llu reason=0x%x destroy_epoch=%llu current_world=%llu",
+              (unsigned long long)sessionGen, unsigned(reason),
+              (unsigned long long)destroyEpoch, (unsigned long long)currentWorld);
+      return;
+    }
     const uint64_t nextWorld = m_economyWorld.fetch_add(1, std::memory_order_acq_rel) + 1;
     m_snapshotMailbox.Retire();
     m_economyClock.Reset();
@@ -2028,12 +2075,13 @@ bool Overlay::Install(std::string* error) {
     V3_WARN("native profile not ready; arrow hooks disabled");
   }
 
-  // Wire ResilientGfxHostAdapter (Path A v3mf.gfx.v1 preferred in plugin mode,
-  // automatic fallback to LocalDxgiGfxAdapter on absence or runtime service removal).
+  // Wire ResilientGfxHostAdapter. Default preferV3mfGfxService=false (Path B local DXGI)
+  // matching preferV3mfMapOverlayService=false until V3MF host primary-swapchain filtering
+  // and silent device reset fixes (PR #39) are released.
   v3::gfx::GfxHostFactoryOptions gfxOpts{};
   const void* hostGfxSvc = nullptr;
   const bool pluginMode = v3::v3mf_bridge::IsHostPluginMode();
-  gfxOpts.preferV3mfGfxService = pluginMode;
+  gfxOpts.preferV3mfGfxService = false;
   gfxOpts.hasGfxCapability = pluginMode;
   if (pluginMode && IsValidGfxServiceTable(hostApi, &hostGfxSvc)) {
     gfxOpts.v3mfGfxService = hostGfxSvc;
@@ -2054,12 +2102,22 @@ bool Overlay::Install(std::string* error) {
   gfxCb.onNewFrameAndRender = [this](const v3::gfx::GfxFrameContext& frame) {
     RenderOverlayFrame(frame);
   };
+  gfxCb.onHiddenMaintenance = [this](const v3::gfx::GfxFrameContext& frame) {
+    RunMaintenanceOverlayFrame(frame);
+  };
   gfxCb.onHiddenTransition = [this]() { OnHiddenOverlayTransition(); };
   gfxCb.onPresentPost = [this](const v3::gfx::GfxFrameContext& frame) {
     OnPresentPostFrame(frame);
   };
   gfxCb.onForwardImGuiInput = [this](const v3::gfx::GfxWndProcEvent& ev) {
-    ForwardHostWndProc(ev);
+    return ForwardHostWndProc(ev);
+  };
+  gfxCb.isMainSwapChain = [this](const v3::gfx::GfxFrameContext& frame) {
+    auto* swap = static_cast<IDXGISwapChain*>(frame.swapChain);
+    return swap && ((m_imguiReady && swap == m_swap) || IsMainSwapchain(swap));
+  };
+  gfxCb.onDeviceLost = [this](void* swapChain, int32_t reasonHr) {
+    HandleDeviceLost(static_cast<IDXGISwapChain*>(swapChain), static_cast<HRESULT>(reasonHr));
   };
   gfxCb.queryWantCaptureMouse = [this]() {
     return m_imguiReady && ImGui::GetCurrentContext() && ImGui::GetIO().WantCaptureMouse;
@@ -2077,13 +2135,34 @@ bool Overlay::Install(std::string* error) {
   gfxCb.onBackendFallback = [this](const char* reason) {
     m_useSharedGfxHost.store(false, std::memory_order_release);
     if (m_mapOverlayAdapter) m_mapOverlayAdapter->OnDeviceLost();
-    V3_WARN("graphics host adapter fell back to local-dxgi: %s", reason ? reason : "unknown");
-    if (m_installCompleted.load(std::memory_order_acquire) &&
-        !m_localDxgiHooksInstalled.load(std::memory_order_acquire)) {
-      std::string fbErr;
-      if (!InstallLocalDxgiHooks(&fbErr)) {
-        V3_ERR("runtime fallback local DXGI hook install failed: %s", fbErr.c_str());
+    const bool runtimeFallback = m_installCompleted.load(std::memory_order_acquire);
+    V3_WARN("graphics host adapter fell back to local-dxgi: %s%s",
+            reason ? reason : "unknown",
+            runtimeFallback ? " (runtime service removal)" : "");
+    if (!runtimeFallback || m_localDxgiHooksInstalled.load(std::memory_order_acquire)) {
+      return;
+    }
+    const bool skipProbe = reason && (std::strstr(reason, "revoked") != nullptr ||
+                                      std::strstr(reason, "removed") != nullptr ||
+                                      std::strstr(reason, "conflict") != nullptr);
+    if (skipProbe) {
+      V3_WARN("skipping runtime local DXGI probe inside SERVICE_REMOVED/conflict fallback");
+      return;
+    }
+    const V3MF_API* api = v3::v3mf_bridge::GetHostApi();
+    if (api && V3MF_HAS(api, query_hook) && m_dxgiPresentTarget) {
+      V3MF_HookInfo info{};
+      info.struct_size = sizeof(info);
+      if (api->query_hook(m_dxgiPresentTarget, &info) == V3MF_OK &&
+          info.kind == V3MF_HOOK_RAW && info.state != 0) {
+        V3_WARN("host holds exclusive raw hook on DXGI Present (%p); skipping local DXGI install",
+                m_dxgiPresentTarget);
+        return;
       }
+    }
+    std::string fbErr;
+    if (!InstallLocalDxgiHooks(&fbErr)) {
+      V3_ERR("runtime fallback local DXGI hook install failed: %s", fbErr.c_str());
     }
   };
 
@@ -2501,9 +2580,6 @@ void Overlay::ResizeBuffersSafePost(V3MF_HookCall* call) {
     rz.flags = static_cast<uint32_t>(call->args[5]);
     rz.resizeResult = static_cast<int32_t>(hr);
     o.m_gfxAdapter->OnResizeAfter(rz);
-    if (v3::gfx::IsDeviceLostResult(static_cast<int32_t>(hr))) {
-      o.HandleDeviceLost(reinterpret_cast<IDXGISwapChain*>(call->args[0]));
-    }
   } catch (...) {
   }
 }
@@ -2755,9 +2831,6 @@ HRESULT WINAPI Overlay::ResizeBuffersThunk(IDXGISwapChain* self, UINT bufferCoun
   const HRESULT hr = orig ? orig(self, bufferCount, width, height, format, flags) : E_FAIL;
   rz.resizeResult = static_cast<int32_t>(hr);
   if (o.m_gfxAdapter) o.m_gfxAdapter->OnResizeAfter(rz);
-  if (v3::gfx::IsDeviceLostResult(static_cast<int32_t>(hr))) {
-    o.HandleDeviceLost(self);
-  }
   return hr;
 }
 
@@ -2856,10 +2929,10 @@ void Overlay::ShutdownImGuiState() {
   m_gfxPoolSync.needUiResync.store(true, std::memory_order_release);
 }
 
-void Overlay::HandleDeviceLost(IDXGISwapChain* swap) {
+void Overlay::HandleDeviceLost(IDXGISwapChain* swap, HRESULT reasonHr) {
   if (!m_deviceLostLogged) {
     m_deviceLostLogged = true;
-    const HRESULT reason = m_device ? m_device->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED;
+    const HRESULT reason = m_device ? m_device->GetDeviceRemovedReason() : reasonHr;
     V3_WARN("DXGI device lost/reset (reason=0x%08lx, swap=%p); retiring old native pool", (unsigned long)reason, swap);
   }
   ReleaseBackbuffer();
@@ -3070,7 +3143,37 @@ void Overlay::DebugReadbackOnce() {
   bb->Release();
 }
 
+void Overlay::RunPendingCapture() {
+  if (m_readbackWanted && !m_readbackDone) {
+    m_readbackDone = true;
+    DebugReadbackOnce();
+  }
+  if (desktop_test::TakeCapture() || m_captureFrameRequested) {
+    m_captureFrameRequested = false;
+    DebugReadbackOnce();
+  }
+}
+
+void Overlay::RunMaintenanceOverlayFrame(const v3::gfx::GfxFrameContext& frame) {
+  DrainPendingConfigBridgeValues();
+  auto* swap = static_cast<IDXGISwapChain*>(frame.swapChain);
+  if (!m_imguiReady || !swap || !m_context) return;
+  if (swap != m_swap) m_swap = swap;
+
+  if (m_clearTest) {
+    EnsureBackbufferRtv(swap);
+    if (!m_rtv) return;
+    const float magenta[4] = {1.0f, 0.0f, 1.0f, 1.0f};
+    m_context->OMSetRenderTargets(1, &m_rtv, nullptr);
+    m_context->ClearRenderTargetView(m_rtv, magenta);
+    return;
+  }
+
+  RunPendingCapture();
+}
+
 void Overlay::RenderOverlayFrame(const v3::gfx::GfxFrameContext& frame) {
+  DrainPendingConfigBridgeValues();
   auto* swap = static_cast<IDXGISwapChain*>(frame.swapChain);
   if (!m_imguiReady || !swap || !m_context) return;
   if (swap != m_swap) m_swap = swap;
@@ -3117,14 +3220,7 @@ void Overlay::RenderOverlayFrame(const v3::gfx::GfxFrameContext& frame) {
     }
   }
 
-  if (m_readbackWanted && !m_readbackDone) {
-    m_readbackDone = true;
-    DebugReadbackOnce();
-  }
-  if (desktop_test::TakeCapture() || m_captureFrameRequested) {
-    m_captureFrameRequested = false;
-    DebugReadbackOnce();
-  }
+  RunPendingCapture();
 }
 
 void Overlay::OnHiddenOverlayTransition() {
@@ -3141,9 +3237,6 @@ void Overlay::OnHiddenOverlayTransition() {
 
 void Overlay::OnPresentPostFrame(const v3::gfx::GfxFrameContext& frame) {
   auto* swap = static_cast<IDXGISwapChain*>(frame.swapChain);
-  if (v3::gfx::IsDeviceLostResult(frame.presentResult)) {
-    HandleDeviceLost(swap);
-  }
   if (m_presentLog < 6) {
     ++m_presentLog;
     ImDrawData* dd = ImGui::GetCurrentContext() ? ImGui::GetDrawData() : nullptr;
@@ -3151,7 +3244,9 @@ void Overlay::OnPresentPostFrame(const v3::gfx::GfxFrameContext& frame) {
     V3_INFO("present #%u hr=0x%08lx imgui=%d vtx=%d", m_presentLog, (unsigned long)frame.presentResult,
             (int)m_imguiReady, vtx);
   }
-  if (!m_imguiReady || frame.IsPresentTest()) return;
+  // Allow isolated desktop DXGI_PRESENT_TEST to run lifecycle ticks, post-load write
+  // scheduling, and auto-capture (RecordFrameTiming itself skips DXGI_PRESENT_TEST).
+  if (!m_imguiReady) return;
 
   if (m_useSharedGfxHost.load(std::memory_order_acquire) && m_frameTiming) {
     RecordFrameTiming(swap ? swap : m_swap, frame.presentFlags);
@@ -3200,26 +3295,27 @@ void Overlay::OnPresentPostFrame(const v3::gfx::GfxFrameContext& frame) {
   LogFlush(false);
 }
 
-void Overlay::ForwardHostWndProc(const v3::gfx::GfxWndProcEvent& ev) {
+bool Overlay::ForwardHostWndProc(const v3::gfx::GfxWndProcEvent& ev) {
   auto hwnd = static_cast<HWND>(ev.hwnd);
   if (m_useSharedGfxHost.load(std::memory_order_acquire)) {
-    if (desktop_test::Message(hwnd, ev.msg, ev.wparam, ev.lparam)) return;
+    if (desktop_test::Message(hwnd, ev.msg, ev.wparam, ev.lparam)) return true;
     if (ev.msg == WM_APP + 0x51) {
       OnUiThreadPublish();
-      return;
+      return true;
     }
     if (ev.msg == WM_TIMER && ev.wparam == 0x4952) {
       PollHideFlows();
-      return;
+      return true;
     }
     if (ev.msg == WM_TIMER && ev.wparam == 0x4953) {
       PollNativeMarketPanel();
-      return;
+      return true;
     }
   }
-  if (m_imguiReady) {
+  if (m_imguiReady && ImGui::GetCurrentContext()) {
     ImGui_ImplWin32_WndProcHandler(hwnd, ev.msg, ev.wparam, ev.lparam);
   }
+  return false;
 }
 
 bool Overlay::PickState(const char* label, int* value, const char* filterId) {
@@ -3784,6 +3880,7 @@ void Overlay::HandleDestroyNativeWorld(void* nativeWorld) noexcept {
   try {
     const auto world = m_snapshotMailbox.RetireWorld(reinterpret_cast<uint64_t>(nativeWorld), m_economyWorld);
     if (world) {
+      m_lastDestroyRetiredWorldEpoch.store(world, std::memory_order_release);
       m_economyClock.Reset();
       m_economyWrites.Clear();
       ResetCaptureSidecarState();
@@ -3797,6 +3894,7 @@ void Overlay::HandleDestroyNativeWorld(void* nativeWorld) noexcept {
     }
   } catch (...) {
     const uint64_t world = ++m_economyWorld;
+    m_lastDestroyRetiredWorldEpoch.store(world, std::memory_order_release);
     m_snapshotMailbox.Retire();
     m_economyClock.Reset();
     m_economyWrites.Clear();
