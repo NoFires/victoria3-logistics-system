@@ -413,14 +413,23 @@ class LocalMapOverlayAdapter final : public IMapOverlayAdapter {
 
 // Path-A shared map overlay options backed by native/third_party/v3mf/v3mf_map_overlay.h.
 struct MapOverlayFactoryOptions {
-  // Default false until the V3MF host wires a live engine CArrow backend into
-  // v3mf.map_overlay.v1 (current host runtime ships has_backend == 0, so defaulting
-  // to Path-A would shadow LocalMapOverlayAdapter's live 8,192-slot engine renderer).
-  // Enable explicitly once a live host backend exists or in Path-A tests.
+  // Default false: verified against V3MF PR #39 (c4b329e) that production
+  // host_core.c never calls v3mf_map_overlay_set_backend (g_mo.has_backend == 0,
+  // synthetic tokens only, no live Victoria 3 1.15.3 CArrowObject renderer).
+  // Keeping false guarantees live gameplay uses LocalMapOverlayAdapter's real
+  // 8,192-slot engine pool; enable explicitly only in Path-A tests or once a
+  // live host CArrow backend ships.
   bool preferV3mfMapOverlayService = false;
   bool hasGfxCapability = false;
   const void* v3mfMapOverlayService = nullptr;  // const V3MF_MapOverlay* when present
   uint32_t v3mfViewId = 1u;
+  // PR #39 couples v3mf.gfx.v1 device-lost handling directly to
+  // v3mf_map_overlay_on_device_lost() via gfx.c::device_lost_hook. When both
+  // Path-A adapters run together on a future live CArrow backend, set true so
+  // V3mfMapOverlayAdapter skips calling svc->notify_device_lost() a second time
+  // (preventing double overlay generation increments) while still performing
+  // local reset/stats sync idempotently.
+  bool hostGfxCouplesMapOverlayLost = false;
   LocalMapOverlayConfig localConfig{};
   // Optional injection hook for custom shared-overlay test harnesses.
   std::function<std::unique_ptr<IMapOverlayAdapter>(const MapOverlayFactoryOptions&)>

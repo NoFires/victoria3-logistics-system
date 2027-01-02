@@ -195,6 +195,7 @@ struct GfxHostStats {
   uint64_t resizeAfterCalls = 0;
   uint64_t deviceLostCount = 0;
   uint64_t deviceResetCount = 0;
+  uint64_t hostDeviceResetReadyCount = 0;
   uint64_t deadDeviceRejectedCount = 0;
   uint64_t hotkeyToggleCount = 0;
   uint64_t mouseCapturedCount = 0;
@@ -278,6 +279,14 @@ class LocalDxgiGfxAdapter final : public IGfxHostAdapter {
   const DynamicGfxLibraryStatus& LibraryStatus() const noexcept { return m_loader.Status(); }
   bool IsRtvReleased() const noexcept { return !m_rtvLive.load(std::memory_order_acquire); }
   bool AcceptsFrame(const GfxFrameContext& frame) const noexcept;
+  // Clears stale dead-device address entries once the shared host signals device
+  // rebuild completion (device_reset is_lost == 0), so a fresh healthy COM device
+  // reusing a previously lost address can initialize while live isDeviceRemoved()
+  // still rejects genuinely removed devices.
+  void OnHostDeviceRebuilt() noexcept;
+  // Queries live device health (isDeviceRemoved) after ResizeBuffers in paths
+  // where the host does not forward ResizeBuffers HRESULT, avoiding a 1-frame lag.
+  void ProbeCurrentDeviceHealth() noexcept;
   void* CurrentDevice() const noexcept { return m_device; }
   void* CurrentSwapChain() const noexcept { return m_swapChain; }
 
@@ -293,6 +302,7 @@ class LocalDxgiGfxAdapter final : public IGfxHostAdapter {
     std::atomic<uint64_t> resizeAfterCalls{0};
     std::atomic<uint64_t> deviceLostCount{0};
     std::atomic<uint64_t> deviceResetCount{0};
+    std::atomic<uint64_t> hostDeviceResetReadyCount{0};
     std::atomic<uint64_t> deadDeviceRejectedCount{0};
     std::atomic<uint64_t> hotkeyToggleCount{0};
     std::atomic<uint64_t> mouseCapturedCount{0};

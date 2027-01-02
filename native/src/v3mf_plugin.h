@@ -21,6 +21,9 @@ inline constexpr const char* kShadowValServiceName = "freight.shadow_valuation.v
 inline constexpr const char* kPerfGuiServiceName = "v3perf.gui.v1";
 inline constexpr const char* kPerfSessionServiceName = "v3perf.session.v1";
 inline constexpr const char* kPerfGameServiceName = "v3perf.game.v1";
+inline constexpr const char* kGuiVarsServiceName = "v3mf.gui_vars.v1";
+inline constexpr const char* kMemoryServiceName = "v3mf.memory.v1";
+inline constexpr const char* kDiagCommandName = "freight";
 
 // Pure POD entry sorted ascending by (state_id, good_id).
 // Currency/ratios use 1e5 fixed-point; quantities use milli-orders (1e3).
@@ -64,9 +67,30 @@ struct ShadowValServiceV1 {
   void (*release)(const ShadowValSnapshotV1* snap) = nullptr;
 };
 
+struct HostProcessMemoryStats {
+  uint32_t page_fault_count = 0;
+  uint64_t private_bytes = 0;
+  uint64_t working_set_bytes = 0;
+  uint64_t peak_working_set_bytes = 0;
+  uint64_t pagefile_bytes = 0;
+};
+
+struct ShadowValPublishMeta {
+  uint64_t native_world_ptr = 0;
+  uint64_t world_epoch = 0;
+  uint64_t game_hour = 0;
+  uint64_t week_index = 0;
+  uint64_t plan_digest = 0;
+};
+
 using SessionResetCallback = void (*)(uint64_t session_gen, uint32_t reason);
 using ServiceRemovedCallback = void (*)(const char* service_name);
 using ProcessExitCallback = void (*)(int32_t exit_code);
+using ConfigReloadCallback = void (*)();
+using DiagCommandFormatter = std::string (*)(const char* args);
+using PluginsLoadedCallback = void (*)(const V3MF_API* api);
+using MainFrameCallback = void (*)(void* user);
+using HostLogMirrorBridgeFn = void (*)(int v3mf_level, const char* msg);
 
 inline bool LookupShadowValEntry(const ShadowValSnapshotV1* snap,
                                  uint32_t state_id, uint32_t good_id,
@@ -103,10 +127,19 @@ std::wstring PluginRootDir();
 bool QueryHostIsMultiplayer(bool* out_is_mp);
 bool IsHostBlockedByMultiplayer();
 uint64_t QueryHostSessionGen();
+bool QueryHostProcessMemory(HostProcessMemoryStats* out);
 void SetSessionResetCallback(SessionResetCallback cb);
 void SetServiceRemovedCallback(ServiceRemovedCallback cb);
 void SetProcessExitCallback(ProcessExitCallback cb);
+void SetConfigReloadCallback(ConfigReloadCallback cb);
+void SetDiagCommandFormatter(DiagCommandFormatter cb);
+void SetPluginsLoadedCallback(PluginsLoadedCallback cb);
+bool RegisterMainFrameCallback(MainFrameCallback fn, void* user);
+bool UnregisterMainFrameCallback(MainFrameCallback fn, void* user);
 void PublishShadowValuation(uint64_t tick_week, const ShadowValEntryV1* entries,
+                            uint32_t count, uint32_t flags);
+void PublishShadowValuation(const ShadowValPublishMeta& meta,
+                            const ShadowValEntryV1* entries,
                             uint32_t count, uint32_t flags);
 void ClearShadowValuation();
 const ShadowValServiceV1* GetShadowValServiceV1();
@@ -120,6 +153,7 @@ struct LifecycleTestHooks {
   void (*rollback_main_phase)() = nullptr;
   void (*on_vfs_service_removed)(const char* service_name) = nullptr;
   void (*flush_log)() = nullptr;
+  void (*set_host_log_mirror)(HostLogMirrorBridgeFn fn) = nullptr;
 };
 
 std::wstring NormalizePluginDirUtf8(const char* dirUtf8);
@@ -127,9 +161,14 @@ void ResetBridgeStateForTest();
 void ProbeHostServicesForTest(const V3MF_API* api);
 void DispatchServiceRemovedForTest(const char* service_name);
 void DispatchSessionResetForTest(const V3SessionResetEventV1* ev);
+void DispatchPluginsLoadedForTest(const V3MF_API* api);
+void DispatchConfigReloadForTest(const char* target_id);
+void DispatchDiagCommandForTest(const char* args);
+void DispatchMainPhaseRollbackForTest(const V3MF_API* api);
 void DispatchProcessExitForTest(const V3MF_API* api, int32_t exit_code, bool service_registered);
 int RunPluginLoadWithHooksForTest(const V3MF_API* api, const LifecycleTestHooks& hooks);
 bool IsShadowServiceRegisteredForTest();
+bool IsDiagCommandRegisteredForTest();
 bool IsMainPhaseInitializedForTest();
 
 #else
@@ -146,10 +185,18 @@ inline bool QueryHostIsMultiplayer(bool* out_is_mp) {
 }
 inline bool IsHostBlockedByMultiplayer() { return false; }
 inline uint64_t QueryHostSessionGen() { return 0; }
+inline bool QueryHostProcessMemory(HostProcessMemoryStats*) { return false; }
 inline void SetSessionResetCallback(SessionResetCallback) {}
 inline void SetServiceRemovedCallback(ServiceRemovedCallback) {}
 inline void SetProcessExitCallback(ProcessExitCallback) {}
+inline void SetConfigReloadCallback(ConfigReloadCallback) {}
+inline void SetDiagCommandFormatter(DiagCommandFormatter) {}
+inline void SetPluginsLoadedCallback(PluginsLoadedCallback) {}
+inline bool RegisterMainFrameCallback(MainFrameCallback, void*) { return false; }
+inline bool UnregisterMainFrameCallback(MainFrameCallback, void*) { return false; }
 inline void PublishShadowValuation(uint64_t, const ShadowValEntryV1*, uint32_t, uint32_t) {}
+inline void PublishShadowValuation(const ShadowValPublishMeta&, const ShadowValEntryV1*,
+                                   uint32_t, uint32_t) {}
 inline void ClearShadowValuation() {}
 inline const ShadowValServiceV1* GetShadowValServiceV1() { return nullptr; }
 

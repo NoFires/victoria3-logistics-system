@@ -103,10 +103,10 @@ def render(
     en_plugin = ""
     if plugin_archive is not None:
         zh_plugin = (
-            f"\n\n**V3ModFramework (V3MF v2) 插件包**：若已安装内置 V3MF v2 宿主的 **V3 Performance**，推荐改用插件包 `{plugin_archive}` 并用 `SHA256SUMS-plugin.txt` 核对；解压到游戏目录外后，将 `V3Performance/plugins/v3_freight/` 复制到 `<Victoria 3>/binaries/V3Performance/plugins/v3_freight/`（无需 `version.dll`，首次加载须在 V3MF 管理器中审核并授予 `hook,gfx,config,content` 权限，旧 `binaries/freight/` 中用户改过的配置与资源会只读无损迁移），详见[插件安装说明]({base}/README.md#v3modframework-v3mf-v2-插件安装)。"
+            f"\n\n**V3ModFramework (V3MF v2) 插件包**：若已安装内置 V3MF v2 宿主的 **V3 Performance**，推荐改用插件包 `{plugin_archive}` 并用 `SHA256SUMS-plugin.txt` 核对；解压到游戏目录外后，将 `V3Performance/plugins/v3_freight/` 复制到 `<Victoria 3>/binaries/V3Performance/plugins/v3_freight/`（无需 `version.dll`，首次加载须在 V3MF 管理器中审核并授予 `hook,gfx,config,content,gui` 权限，旧 `binaries/freight/` 中用户改过的配置与资源会只读无损迁移），详见[插件安装说明]({base}/README.md#v3modframework-v3mf-v2-插件安装)。"
         )
         en_plugin = (
-            f"\n\n**V3ModFramework (V3MF v2) Plugin Bundle**: If you run **V3 Performance** with the bundled V3MF v2 host, download `{plugin_archive}` and verify it against `SHA256SUMS-plugin.txt`, extract outside the game folder, and copy `V3Performance/plugins/v3_freight/` into `<Victoria 3>/binaries/V3Performance/plugins/v3_freight/` (no `version.dll` required; approve capabilities `hook,gfx,config,content` in the V3MF manager on first load; user-edited files from legacy `binaries/freight/` migrate read-only on first run). See the [plugin installation guide]({base}/README.en.md#v3modframework-v3mf-v2-plugin-installation)."
+            f"\n\n**V3ModFramework (V3MF v2) Plugin Bundle**: If you run **V3 Performance** with the bundled V3MF v2 host, download `{plugin_archive}` and verify it against `SHA256SUMS-plugin.txt`, extract outside the game folder, and copy `V3Performance/plugins/v3_freight/` into `<Victoria 3>/binaries/V3Performance/plugins/v3_freight/` (no `version.dll` required; approve capabilities `hook,gfx,config,content,gui` in the V3MF manager on first load; user-edited files from legacy `binaries/freight/` migrate read-only on first run). See the [plugin installation guide]({base}/README.en.md#v3modframework-v3mf-v2-plugin-installation)."
         )
 
     return f"""[中文安装指南]({base}/README.md#安装与卸载) · [English installation guide]({base}/README.en.md#installation-and-uninstallation)

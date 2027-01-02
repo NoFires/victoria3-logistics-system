@@ -28,7 +28,8 @@ BUILD_COUPLED_PYTHON = frozenset({
 })
 
 # Only v3mf_plugin.cpp is exclusive to -Plugin (+ v3mf_plugin_tests.cpp).
-# v3mf_plugin.h and third_party/v3mf/* are included by standalone freight.dll and MUST stay 'all'.
+# v3mf_plugin.h, third_party/v3mf/*, v3mf_panel_adapter.{h,cpp} (shared by both standalone
+# and -Plugin builds), and standalone/model headers MUST NOT be added here and MUST stay 'all'.
 PLUGIN_ONLY_SOURCE = b"native/src/v3mf_plugin.cpp"
 # Only proxy.cpp is exclusive to standalone version.dll (unused by -Plugin and build_tests.ps1).
 STANDALONE_ONLY_SOURCE = b"native/src/proxy.cpp"
