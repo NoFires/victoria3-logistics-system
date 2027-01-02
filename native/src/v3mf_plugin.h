@@ -3,6 +3,7 @@
 #include <string>
 
 struct V3MF_API;
+struct V3SessionResetEventV1;
 
 namespace v3::v3mf_bridge {
 
@@ -19,6 +20,7 @@ inline constexpr uint32_t kShadowValFlagStale     = (1u << 4);
 inline constexpr const char* kShadowValServiceName = "freight.shadow_valuation.v1";
 inline constexpr const char* kPerfGuiServiceName = "v3perf.gui.v1";
 inline constexpr const char* kPerfSessionServiceName = "v3perf.session.v1";
+inline constexpr const char* kPerfGameServiceName = "v3perf.game.v1";
 
 // Pure POD entry sorted ascending by (state_id, good_id).
 // Currency/ratios use 1e5 fixed-point; quantities use milli-orders (1e3).
@@ -62,6 +64,10 @@ struct ShadowValServiceV1 {
   void (*release)(const ShadowValSnapshotV1* snap) = nullptr;
 };
 
+using SessionResetCallback = void (*)(uint64_t session_gen, uint32_t reason);
+using ServiceRemovedCallback = void (*)(const char* service_name);
+using ProcessExitCallback = void (*)(int32_t exit_code);
+
 inline bool LookupShadowValEntry(const ShadowValSnapshotV1* snap,
                                  uint32_t state_id, uint32_t good_id,
                                  ShadowValEntryV1* out_entry) {
@@ -89,27 +95,60 @@ inline bool LookupShadowValEntry(const ShadowValSnapshotV1* snap,
 #if defined(FREIGHT_V3MF_PLUGIN) || defined(FREIGHT_ENABLE_V3MF_BRIDGE_CORE)
 
 void NotifyGuiDirty();
+void InvalidateVfsNegCache();
 bool IsHostPluginMode();
+bool IsProcessExiting();
+const V3MF_API* GetHostApi();
 std::wstring PluginRootDir();
 bool QueryHostIsMultiplayer(bool* out_is_mp);
+bool IsHostBlockedByMultiplayer();
+uint64_t QueryHostSessionGen();
+void SetSessionResetCallback(SessionResetCallback cb);
+void SetServiceRemovedCallback(ServiceRemovedCallback cb);
+void SetProcessExitCallback(ProcessExitCallback cb);
 void PublishShadowValuation(uint64_t tick_week, const ShadowValEntryV1* entries,
                             uint32_t count, uint32_t flags);
 void ClearShadowValuation();
 const ShadowValServiceV1* GetShadowValServiceV1();
 
 // Helpers exposed for unit testing without pulling in overlay/dllmain.
+struct LifecycleTestHooks {
+  bool (*init_early)(const std::wstring& root_dir, const char* precomputed_exe_sha256,
+                     bool defer_route_data, std::string* error) = nullptr;
+  bool (*init_overlay)(std::string* error) = nullptr;
+  void (*rollback_early)() = nullptr;
+  void (*rollback_main_phase)() = nullptr;
+  void (*on_vfs_service_removed)(const char* service_name) = nullptr;
+  void (*flush_log)() = nullptr;
+};
+
 std::wstring NormalizePluginDirUtf8(const char* dirUtf8);
+void ResetBridgeStateForTest();
 void ProbeHostServicesForTest(const V3MF_API* api);
+void DispatchServiceRemovedForTest(const char* service_name);
+void DispatchSessionResetForTest(const V3SessionResetEventV1* ev);
+void DispatchProcessExitForTest(const V3MF_API* api, int32_t exit_code, bool service_registered);
+int RunPluginLoadWithHooksForTest(const V3MF_API* api, const LifecycleTestHooks& hooks);
+bool IsShadowServiceRegisteredForTest();
+bool IsMainPhaseInitializedForTest();
 
 #else
 
 inline void NotifyGuiDirty() {}
+inline void InvalidateVfsNegCache() {}
 inline bool IsHostPluginMode() { return false; }
+inline bool IsProcessExiting() { return false; }
+inline const V3MF_API* GetHostApi() { return nullptr; }
 inline std::wstring PluginRootDir() { return {}; }
 inline bool QueryHostIsMultiplayer(bool* out_is_mp) {
   if (out_is_mp) *out_is_mp = false;
   return false;
 }
+inline bool IsHostBlockedByMultiplayer() { return false; }
+inline uint64_t QueryHostSessionGen() { return 0; }
+inline void SetSessionResetCallback(SessionResetCallback) {}
+inline void SetServiceRemovedCallback(ServiceRemovedCallback) {}
+inline void SetProcessExitCallback(ProcessExitCallback) {}
 inline void PublishShadowValuation(uint64_t, const ShadowValEntryV1*, uint32_t, uint32_t) {}
 inline void ClearShadowValuation() {}
 inline const ShadowValServiceV1* GetShadowValServiceV1() { return nullptr; }

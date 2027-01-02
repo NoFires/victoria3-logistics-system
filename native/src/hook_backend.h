@@ -6,7 +6,11 @@
 #if defined(FREIGHT_V3MF_PLUGIN) || defined(FREIGHT_ENABLE_V3MF_BRIDGE_CORE)
 #include "../third_party/v3mf/v3mf.h"
 #else
+extern "C" {
 struct V3MF_API;
+struct V3MF_HookCall;
+typedef void (*v3mf_hook_fn)(V3MF_HookCall*);
+}
 #include "MinHook.h"
 #endif
 
@@ -16,6 +20,34 @@ enum class Kind {
   Raw,
   Safe
 };
+
+inline const char* StatusName(int rc) {
+#if defined(FREIGHT_V3MF_PLUGIN) || defined(FREIGHT_ENABLE_V3MF_BRIDGE_CORE)
+  switch (rc) {
+    case V3MF_OK: return "V3MF_OK";
+    case V3MF_EHOOK_CONFLICT: return "V3MF_EHOOK_CONFLICT";
+    case V3MF_EQUOTA: return "V3MF_EQUOTA";
+    case V3MF_EPERM: return "V3MF_EPERM";
+    case V3MF_EBUSY: return "V3MF_EBUSY";
+    case V3MF_ENOTFOUND: return "V3MF_ENOTFOUND";
+    case V3MF_EEXIST: return "V3MF_EEXIST";
+    case V3MF_EARG: return "V3MF_EARG";
+    default: return "V3MF_UNKNOWN";
+  }
+#else
+  switch (rc) {
+    case 0: return "V3MF_OK";
+    case 100: return "V3MF_EHOOK_CONFLICT";
+    case -6: return "V3MF_EQUOTA";
+    case -4: return "V3MF_EPERM";
+    case -5: return "V3MF_EBUSY";
+    case -3: return "V3MF_ENOTFOUND";
+    case -2: return "V3MF_EEXIST";
+    case -1: return "V3MF_EARG";
+    default: return "V3MF_UNKNOWN";
+  }
+#endif
+}
 
 namespace detail {
 
@@ -55,6 +87,14 @@ inline bool IsPluginMode() {
 #endif
 }
 
+inline bool IsV3mfBackend() {
+#if defined(FREIGHT_V3MF_PLUGIN) || defined(FREIGHT_ENABLE_V3MF_BRIDGE_CORE)
+  return GetV3mfApi() != nullptr;
+#else
+  return false;
+#endif
+}
+
 inline bool Initialize(std::string* error = nullptr) {
 #if defined(FREIGHT_V3MF_PLUGIN) || defined(FREIGHT_ENABLE_V3MF_BRIDGE_CORE)
   const V3MF_API* api = GetV3mfApi();
@@ -89,12 +129,50 @@ inline bool Initialize(std::string* error = nullptr) {
 #endif
 }
 
+// Installs a V3MF multi-subscriber safe hook with pre and/or post callbacks.
+// Requires active V3MF backend and api->hook_safe; at least one of pre/post must be non-null.
+inline bool InstallSafe(const char* name, void* target,
+                        v3mf_hook_fn pre, v3mf_hook_fn post, void* user,
+                        std::string* error = nullptr) {
+  if (!target || (!pre && !post)) {
+    detail::SetErr(error, std::string("invalid safe hook target/callbacks for ") + detail::SafeName(name));
+    return false;
+  }
+#if defined(FREIGHT_V3MF_PLUGIN) || defined(FREIGHT_ENABLE_V3MF_BRIDGE_CORE)
+  const V3MF_API* api = GetV3mfApi();
+  if (!api) {
+    detail::SetErr(error, std::string("V3MF_API unavailable for ") + detail::SafeName(name));
+    return false;
+  }
+  if (!V3MF_HAS(api, hook_safe)) {
+    detail::SetErr(error, std::string("V3MF_API missing hook_safe for ") + detail::SafeName(name));
+    return false;
+  }
+  const int rc = api->hook_safe(target, pre, post, user);
+  if (rc != V3MF_OK) {
+    detail::SetErr(error, std::string("hook_safe failed for ") + detail::SafeName(name) +
+                              " (" + StatusName(rc) + ", rc=" + std::to_string(rc) + ")");
+    return false;
+  }
+  if (error) error->clear();
+  return true;
+#else
+  (void)user;
+  detail::SetErr(error, std::string("InstallSafe requires V3MF backend for ") + detail::SafeName(name));
+  return false;
+#endif
+}
+
 // Installs and enables a single target hook.
 // Never invokes MH_EnableHook(MH_ALL_HOOKS) or MH_RemoveHook.
+// Static persistent-slot contract for Kind::Raw (and outOriginal != nullptr):
+// - In production hot paths, outOriginal must point to a process-lifetime static/global
+//   slot (never a stack local or destructible member) and detours must read it via
+//   acquire-load because V3MF unhook retains the trampoline for in-flight callers.
 // In V3MF plugin mode:
 // - Kind::Raw dispatches to api->hook_raw(target, detour, outOriginal).
-// - Kind::Safe dispatches to api->hook_safe(target, detour, nullptr, nullptr) when
-//   outOriginal == nullptr (true v3mf_hook_fn callback), or safely falls back to
+// - Kind::Safe dispatches to InstallSafe(name, target, pre=detour, post=nullptr, user=nullptr)
+//   when outOriginal == nullptr (true v3mf_hook_fn callback), or safely falls back to
 //   api->hook_raw(target, detour, outOriginal) when outOriginal != nullptr so raw
 //   trampoline detours never suffer a V3MF_HookCall ABI mismatch.
 inline bool Install(const char* name, void* target, void* detour,
@@ -104,24 +182,13 @@ inline bool Install(const char* name, void* target, void* detour,
     return false;
   }
 #if defined(FREIGHT_V3MF_PLUGIN) || defined(FREIGHT_ENABLE_V3MF_BRIDGE_CORE)
+  if (kind == Kind::Safe && outOriginal == nullptr) {
+    return InstallSafe(name, target, reinterpret_cast<v3mf_hook_fn>(detour), nullptr, nullptr, error);
+  }
   const V3MF_API* api = GetV3mfApi();
   if (!api) {
     detail::SetErr(error, std::string("V3MF_API unavailable for ") + detail::SafeName(name));
     return false;
-  }
-  if (kind == Kind::Safe && outOriginal == nullptr) {
-    if (!V3MF_HAS(api, hook_safe)) {
-      detail::SetErr(error, std::string("V3MF_API missing hook_safe for ") + detail::SafeName(name));
-      return false;
-    }
-    const int rc = api->hook_safe(target, reinterpret_cast<v3mf_hook_fn>(detour), nullptr, nullptr);
-    if (rc != V3MF_OK) {
-      detail::SetErr(error, std::string("hook_safe failed for ") + detail::SafeName(name) +
-                                " (rc=" + std::to_string(rc) + ")");
-      return false;
-    }
-    if (error) error->clear();
-    return true;
   }
   if (!V3MF_HAS(api, hook_raw)) {
     detail::SetErr(error, std::string("V3MF_API missing hook_raw for ") + detail::SafeName(name));
@@ -130,7 +197,7 @@ inline bool Install(const char* name, void* target, void* detour,
   const int rc = api->hook_raw(target, detour, outOriginal);
   if (rc != V3MF_OK) {
     detail::SetErr(error, std::string("hook_raw failed for ") + detail::SafeName(name) +
-                              " (rc=" + std::to_string(rc) + ")");
+                              " (" + StatusName(rc) + ", rc=" + std::to_string(rc) + ")");
     return false;
   }
   if (error) error->clear();
@@ -168,7 +235,8 @@ inline bool Disable(void* target, std::string* error = nullptr) {
   }
   const int rc = api->unhook(target);
   if (rc != V3MF_OK) {
-    detail::SetErr(error, "unhook failed (rc=" + std::to_string(rc) + ")");
+    detail::SetErr(error, std::string("unhook failed (") + StatusName(rc) +
+                              ", rc=" + std::to_string(rc) + ")");
     return false;
   }
   if (error) error->clear();
@@ -190,7 +258,7 @@ inline bool Enable(void* target, std::string* error = nullptr) {
     return false;
   }
 #if defined(FREIGHT_V3MF_PLUGIN) || defined(FREIGHT_ENABLE_V3MF_BRIDGE_CORE)
-  detail::SetErr(error, "re-enable not supported by V3MF API v1");
+  detail::SetErr(error, "V3MF has no separate re-enable API; call Install()/InstallSafe() to reuse retained trampoline");
   return false;
 #else
   const MH_STATUS st = MH_EnableHook(target);

@@ -1,9 +1,174 @@
+import os
 from pathlib import Path
 import re
 from native_gui import braces, block, patch_market, patch_state, patch_logistics_fragment, localization_files
 
-GAME = Path('C:/Program Files (x86)/Steam/steamapps/common/Victoria 3/game')
-raw = (GAME / 'gui/market_panel.gui').read_bytes()
+ROOT = Path(__file__).resolve().parents[1]
+GAME = Path(os.environ.get('V3_GAME_ROOT', 'C:/Program Files (x86)/Steam/steamapps/common/Victoria 3')) / 'game'
+MARKET_GUI = GAME / 'gui/market_panel.gui'
+STATE_GUI = GAME / 'gui/states_panel.gui'
+HAS_GAME_FILES = MARKET_GUI.is_file() and STATE_GUI.is_file()
+
+braces('a = { text = "} # {" # ignored {\n child = {} }')
+fragment = (ROOT / 'native/assets/ironroad_logistics.gui').read_text(encoding='utf-8')
+braces(fragment)
+assert 'on_start' not in fragment, '1.13.11 widget rejects on_start callback'
+assert fragment.count('goods_entry_button = {') == 1
+assert fragment.count('onmousehierarchyenter =') == 1
+assert fragment.count('onmousehierarchyleave =') == 1
+assert "GetVariableSystem.Get('ironroad_hover_context_v1')" in fragment
+assert fragment.count("Concatenate('ironroad_market_hover_', Goods.GetKey)") == 2
+assert "GetVariableSystem.Get('ironroad_demand_v1')" in fragment, 'domestic model must expose its Freight demand ledger'
+assert 'text = "IRONROAD_ORDERS_LEDGER"' in fragment
+assert 'text = "IRONROAD_FREIGHT_LEDGER"' in fragment
+assert "EqualTo_string(GetVariableSystem.Get('ironroad_map_status_v1'), 'map-retired-state-v1')" in fragment
+assert 'text = "IRONROAD_MAP_RETIRED"' in fragment
+assert 'Target / allocated / unmet:' not in fragment
+assert 'Freight demand / fulfilled / unmet (model units):' not in fragment
+assert 'IRONROAD_FREIGHT_WORK' in fragment and 'IRONROAD_FREIGHT_SHARE' in fragment
+assert "Concatenate('ironroad_good_work_', Goods.GetKey)" in fragment
+assert "Concatenate('ironroad_good_share_', Goods.GetKey)" in fragment
+assert 'tooltip = "IRONROAD_GOOD_DEMAND_TOOLTIP"' in fragment
+assert 'tooltip = "IRONROAD_STATE_DEMAND_TOOLTIP"' in fragment
+assert "Market.Sort('ironroad_work')" in fragment and "Market.Sort('ironroad_share')" in fragment
+assert fragment.count('__IRONROAD_NATIVE_MARKET_PRICE__') == 1
+assert 'Freight (order-cost)' not in fragment
+assert 'Market.AccessMarketGoods( MarketPanel.GetFilters )' in fragment
+assert 'State.GetIDString' in fragment and 'ironroad_state_rows_id_v1' in fragment
+assert "Concatenate('ironroad_state_work_', Concatenate(State.GetIDString, Concatenate('_', Goods.GetKey)))" in fragment
+assert "GetVariableSystem.Get('ironroad_state_context_v1')" in fragment
+for name in ('good', 'direction', 'transport'):
+    assert f"ironroad_state_{name}_v1" in fragment
+for value in ('imports', 'exports', 'land', 'sea'):
+    assert f"'), ':{value}'))]" in fragment
+assert 'IRONROAD_STATE_FILTER_TOOLTIP' in fragment and 'IRONROAD_STATE_GOOD_TOOLTIP' in fragment
+assert "ironroad_access_v1" in fragment and "ironroad_state_access_v1" in fragment
+
+# Live 1.13.11 rejects `margin_right` on icon widgets:
+#   pdx_gui_widget.cpp - Property 'margin_right'(815) not handled
+#   pdx_gui_factory.cpp - Error setting properties for '' (icon)
+# Insets must use position/size only, so keep the property out of the fragment.
+for match in re.finditer(r'\bicon\s*=\s*\{', fragment):
+    assert 'margin_right' not in fragment[match.end():braces(fragment)[match.end()-1]], 'unsupported icon margin'
+
+labels = []
+for match in re.finditer(r'\btextbox\s*=\s*\{', fragment):
+    body = fragment[match.start():braces(fragment)[match.end()-1]+1]
+    if 'parentanchor = center' in body and 'text = "IRONROAD_' in body:
+        labels.append(body)
+        assert 'size = { 100% 100% }' in body and 'align = center' in body, 'button labels need a bounded centered text box'
+        assert 'alwaystransparent = yes' in body, 'full button label cannot capture its parent click'
+assert len(labels) == 16
+for name in ('state', 'market'):
+    assert f"ironroad_{name}_color_v1" in fragment
+assert fragment.count('ironroad_flow_legend = {}') == 2
+assert "GetVariableSystem.Toggle('ironroad_legend_open_v1')" in fragment
+assert "Concatenate(':', Goods.GetKey)" in fragment, 'selection indicator uses the native good key, never row order'
+
+# Offline localization checks (including all 10 V3MF config options + 3 route_mode choices).
+EXPECTED_V3MF_CFG_KEYS = (
+    'V3_FREIGHT_CFG_NATIVE_ENABLED',
+    'V3_FREIGHT_CFG_ECONOMY_BETA',
+    'V3_FREIGHT_CFG_ECONOMY_SETTLE',
+    'V3_FREIGHT_CFG_ECONOMY_K1',
+    'V3_FREIGHT_CFG_ECONOMY_CTRANS',
+    'V3_FREIGHT_CFG_ECONOMY_IMPACT_MIN',
+    'V3_FREIGHT_CFG_ECONOMY_MAX_LA_STEP',
+    'V3_FREIGHT_CFG_ROUTE_MODE',
+    'V3_FREIGHT_CFG_ROUTE_MODE_CHORD',
+    'V3_FREIGHT_CFG_ROUTE_MODE_PROVINCE',
+    'V3_FREIGHT_CFG_ROUTE_MODE_AUTHORED',
+    'V3_FREIGHT_CFG_NATIVE_VARS',
+    'V3_FREIGHT_CFG_AUTO_TEST',
+)
+
+loc_files = localization_files()
+assert set(loc_files) == {
+    'localization/english/ironroad_l_english.yml',
+    'localization/simp_chinese/ironroad_l_simp_chinese.yml',
+}
+
+width_source = (ROOT / 'native/src/flow_width.h').read_text(encoding='utf-8')
+thresholds = [float(n) for n in re.search(r'kFlowWidthThresholds\{\{([^}]+)', width_source)[1].split(',')]
+widths = [float(n.strip().rstrip('f')) for n in re.search(r'kFlowWidths\{\{([^}]+)', width_source)[1].split(',')]
+legend_start, legend_end = block(fragment, r'type\s+ironroad_flow_legend\s*=\s*flowcontainer\s*\{')
+legend = fragment[legend_start:legend_end+1]
+bars = re.findall(r'size = \{ 40 (\d+) \}', legend)
+assert [int(n) for n in bars] == [4*w for w in widths]
+assert 8*64+7*2 <= 530
+
+parsed_keys_by_lang = {}
+for loc_path, content in loc_files.items():
+    assert content.startswith(b'\xef\xbb\xbf')
+    text = content.decode('utf-8-sig')
+    is_english = text.startswith('l_english:')
+    assert is_english or text.startswith('l_simp_chinese:')
+    assert re.search(r'IRONROAD_GOOD_DEMAND_TOOLTIP:0 "[^\n]*ironroad_good_demand_', text)
+    assert re.search(r'IRONROAD_STATE_DEMAND_TOOLTIP:0 "[^\n]*ironroad_state_demand_[^\n]*State.GetIDString', text)
+    assert text.count('IRONROAD_GOOD_DEMAND_TOOLTIP:0') == 1
+    assert text.count('IRONROAD_STATE_DEMAND_TOOLTIP:0') == 1
+    for scope in ('GOOD', 'STATE'):
+        tip = next(line for line in text.splitlines() if line.startswith(f' IRONROAD_{scope}_DEMAND_TOOLTIP:'))
+        good = "Goods.GetKey" if scope == 'GOOD' else "Concatenate(State.GetIDString, Concatenate('_', Goods.GetKey))"
+        assert f"[GetVariableSystem.Get(Concatenate('ironroad_{scope.lower()}_quote_', {good}))]" in tip
+        expected_labels = (('Domestic estimate', 'no payment', 'Delivered', 'seller net', 'unit freight', 'quoted lots')
+                           if is_english else ('国内估算', '未扣款', '到手价', '卖方净价', '单位运费', '报价笔数'))
+        assert all(label in tip for label in expected_labels)
+    for band in range(8):
+        line = next(line for line in text.splitlines() if line.startswith(f' IRONROAD_WIDTH_{band}:'))
+        expected = ([0, thresholds[0]] if band == 0 else [thresholds[-1]] if band == 7 else [thresholds[band-1], thresholds[band]])
+        for threshold in expected:
+            assert re.search(rf'(?<!\d){threshold:g}(?!\d)', line), (band, line)
+    for key in ('LEGEND_STATE', 'LEGEND_MARKET', 'LEGEND_GOODS', 'LEGEND_NATIVE', 'WIDTH_TOOLTIP',
+                'LOGISTICS_ACCESS', 'MARKET_ACCESS_TOOLTIP', 'STATE_ACCESS_TOOLTIP'):
+        assert f' IRONROAD_{key}:' in text
+    suffix = '_en_v1' if is_english else '_v1'
+    for scope, prefix in [('MARKET', 'ironroad_'), ('STATE', 'ironroad_state_')]:
+        expression = f"[GetVariableSystem.Get('{prefix}access_tip{suffix}')]"
+        assert f' IRONROAD_{scope}_ACCESS_TOOLTIP:0 "{expression}"' in text
+
+    # Parse every key in the localization file and verify zero duplicates and exact V3_FREIGHT_CFG_* coverage.
+    entries = {}
+    for line in text.splitlines()[1:]:
+        match = re.match(r'^ ([A-Za-z0-9_.-]+):0 "(.*)"$', line)
+        assert match, f'malformed localization line in {loc_path}: {line!r}'
+        key, value = match.group(1), match.group(2)
+        assert key not in entries, f'duplicate localization key {key} in {loc_path}'
+        assert value.strip(), f'empty localization value for {key} in {loc_path}'
+        entries[key] = value
+    parsed_keys_by_lang[loc_path] = set(entries)
+
+    cfg_found = {k for k in entries if k.startswith('V3_FREIGHT_CFG_')}
+    assert cfg_found == set(EXPECTED_V3MF_CFG_KEYS), (loc_path, sorted(cfg_found), sorted(EXPECTED_V3MF_CFG_KEYS))
+    assert not any(k.startswith('IRONROAD_V3_FREIGHT_CFG_') for k in entries), 'V3_FREIGHT_CFG_* keys must not carry IRONROAD_ prefix'
+    for key in EXPECTED_V3MF_CFG_KEYS:
+        val = entries[key]
+        assert len(key) <= 95, f'V3MF config.c label token length limit exceeded: {key}'
+        if is_english:
+            assert any('a' <= ch.lower() <= 'z' for ch in val), (key, val)
+        else:
+            assert any('\u4e00' <= ch <= '\u9fff' for ch in val), (key, val)
+    # V2 transaction-price switches remain frozen and must never appear in V3_FREIGHT_CFG_*.
+    assert not any('V2' in k or 'TRANSACTION' in k or 'SHADOW_SETTLE' in k for k in cfg_found)
+
+assert len(set(frozenset(v) for v in parsed_keys_by_lang.values())) == 1, 'english and simp_chinese localization key sets must be symmetric'
+assert ' IRONROAD_COLOR_GOODS:0 "Single good"' in loc_files['localization/english/ironroad_l_english.yml'].decode('utf-8-sig')
+
+# Cross-check exact 100% agreement between C++ v3mf_config_bridge.h and tools/native_gui.py.
+bridge_header = (ROOT / 'native/src/v3mf_config_bridge.h').read_text(encoding='utf-8')
+bridge_cfg_keys = set(re.findall(r'"(V3_FREIGHT_CFG_[A-Z0-9_]+)"', bridge_header))
+assert bridge_cfg_keys == set(EXPECTED_V3MF_CFG_KEYS), (
+    'v3mf_config_bridge.h V3_FREIGHT_CFG_* keys must match tools/native_gui.py 100%',
+    sorted(bridge_cfg_keys),
+    sorted(EXPECTED_V3MF_CFG_KEYS),
+)
+print('PASS: offline fragment checks, formal colour/width legend, symmetric bilingual localization and 13 V3_FREIGHT_CFG_* keys match v3mf_config_bridge.h')
+
+if not HAS_GAME_FILES:
+    print(f'SKIP: installed game GUI files not present at {GAME} (set V3_GAME_ROOT to run vanilla market/states patch and layout assertions)')
+    raise SystemExit(0)
+
+raw = MARKET_GUI.read_bytes()
 patched = patch_market(raw)
 assert patched.count("InformationPanel.SelectTab('ironroad_logistics')") == 1
 assert patched.count('ironroad_market_logistics_content = {') == 1
@@ -41,56 +206,12 @@ for name, start in control_starts.items():
     opening = original.index('{', start)
     assert original[start:pairs[opening]+1] in patched, f'native {name} controls must be preserved'
 assert "[Or(InformationPanel.IsTabSelected('ironroad_logistics'), Or(InformationPanel.IsTabSelected('default'), InformationPanel.IsTabSelected('world_market_trade')))]" in patched
-braces('a = { text = "} # {" # ignored {\n child = {} }')
 try:
     patch_market(raw + b'\n# changed installation')
 except ValueError as error:
     assert 'differs from verified' in str(error)
 else:
     raise AssertionError('unknown GUI version must fail closed')
-fragment = (Path(__file__).resolve().parents[1] / 'native/assets/ironroad_logistics.gui').read_text()
-braces(fragment)
-assert 'on_start' not in fragment, '1.13.11 widget rejects on_start callback'
-assert fragment.count('goods_entry_button = {') == 1
-assert fragment.count('onmousehierarchyenter =') == 1
-assert fragment.count('onmousehierarchyleave =') == 1
-assert "GetVariableSystem.Get('ironroad_hover_context_v1')" in fragment
-assert fragment.count("Concatenate('ironroad_market_hover_', Goods.GetKey)") == 2
-assert "GetVariableSystem.Get('ironroad_demand_v1')" in fragment, 'domestic model must expose its Freight demand ledger'
-assert 'text = "IRONROAD_ORDERS_LEDGER"' in fragment
-assert 'text = "IRONROAD_FREIGHT_LEDGER"' in fragment
-assert "GetVariableSystem.Get('ironroad_demand_v1')" in fragment
-assert "EqualTo_string(GetVariableSystem.Get('ironroad_map_status_v1'), 'map-retired-state-v1')" in fragment
-assert 'text = "IRONROAD_MAP_RETIRED"' in fragment
-assert 'Target / allocated / unmet:' not in fragment
-assert 'Freight demand / fulfilled / unmet (model units):' not in fragment
-assert 'IRONROAD_FREIGHT_WORK' in fragment and 'IRONROAD_FREIGHT_SHARE' in fragment
-assert "Concatenate('ironroad_good_work_', Goods.GetKey)" in fragment
-assert "Concatenate('ironroad_good_share_', Goods.GetKey)" in fragment
-assert 'tooltip = "IRONROAD_GOOD_DEMAND_TOOLTIP"' in fragment
-assert 'tooltip = "IRONROAD_STATE_DEMAND_TOOLTIP"' in fragment
-for content in localization_files().values():
-    assert content.startswith(b'\xef\xbb\xbf')
-    text = content.decode('utf-8-sig')
-    assert re.search(r'IRONROAD_GOOD_DEMAND_TOOLTIP:0 "[^\n]*ironroad_good_demand_', text)
-    assert re.search(r'IRONROAD_STATE_DEMAND_TOOLTIP:0 "[^\n]*ironroad_state_demand_[^\n]*State.GetIDString', text)
-    assert text.count('IRONROAD_GOOD_DEMAND_TOOLTIP:0') == 1
-    assert text.count('IRONROAD_STATE_DEMAND_TOOLTIP:0') == 1
-    for scope in ('GOOD', 'STATE'):
-        tip = next(line for line in text.splitlines() if line.startswith(f' IRONROAD_{scope}_DEMAND_TOOLTIP:'))
-        good = "Goods.GetKey" if scope == 'GOOD' else "Concatenate(State.GetIDString, Concatenate('_', Goods.GetKey))"
-        assert f"[GetVariableSystem.Get(Concatenate('ironroad_{scope.lower()}_quote_', {good}))]" in tip
-        labels = (('Domestic estimate', 'no payment', 'Delivered', 'seller net', 'unit freight', 'quoted lots')
-                  if text.startswith('l_english:') else ('国内估算', '未扣款', '到手价', '卖方净价', '单位运费', '报价笔数'))
-        assert all(label in tip for label in labels)
-assert "Market.Sort('ironroad_work')" in fragment and "Market.Sort('ironroad_share')" in fragment
-assert fragment.count('__IRONROAD_NATIVE_MARKET_PRICE__') == 1
-# Live 1.13.11 rejects `margin_right` on icon widgets:
-#   pdx_gui_widget.cpp - Property 'margin_right'(815) not handled
-#   pdx_gui_factory.cpp - Error setting properties for '' (icon)
-# Insets must use position/size only, so keep the property out of the fragment.
-for match in re.finditer(r'\bicon\s*=\s*\{', fragment):
-    assert 'margin_right' not in fragment[match.end():braces(fragment)[match.end()-1]], 'unsupported icon margin'
 resolved = patch_logistics_fragment(raw, fragment)
 row_start, row_end = block(original, r'type\s+goods_entry_button\s*=\s*flowcontainer\s*\{')
 price_start, price_end = block(original, r'block\s+"last_column"\s*\{', row_start, row_end)
@@ -105,11 +226,10 @@ for source, template in [(raw+b'changed', fragment), (raw, fragment.replace('__I
         pass
     else:
         raise AssertionError('unknown source or missing/duplicate price placeholder must be rejected')
-assert 'Freight (order-cost)' not in fragment
-assert 'Market.AccessMarketGoods( MarketPanel.GetFilters )' in fragment
-assert 'InformationPanelBar.OpenGoodsPanel' in (GAME / 'gui/market_panel.gui').read_text()
+assert 'InformationPanelBar.OpenGoodsPanel' in MARKET_GUI.read_text(encoding='utf-8-sig')
 print('PASS: native GUI patch anchors, balanced blocks, original tabs/filter bindings, built-in goods navigation and unknown-version rejection')
-state_raw = (GAME / 'gui/states_panel.gui').read_bytes()
+
+state_raw = STATE_GUI.read_bytes()
 state_original = state_raw.decode('utf-8-sig')
 state_patched = patch_state(state_raw)
 braces(state_patched)
@@ -135,29 +255,8 @@ for bad in (state_raw+b'changed', raw):
         pass
     else:
         raise AssertionError('unknown state GUI or market GUI must be rejected')
-assert 'State.GetIDString' in fragment and 'ironroad_state_rows_id_v1' in fragment
-assert "Concatenate('ironroad_state_work_', Concatenate(State.GetIDString, Concatenate('_', Goods.GetKey)))" in fragment
 assert "StatesPanel.Sort('ironroad_work')" in state_patched
 assert 'IRONROAD_STATE_WORK_TOOLTIP' in state_patched
-assert "GetVariableSystem.Get('ironroad_state_context_v1')" in fragment
-for name in ('good', 'direction', 'transport'):
-    assert f"ironroad_state_{name}_v1" in fragment
-for value in ('imports', 'exports', 'land', 'sea'):
-    assert f"'), ':{value}'))]" in fragment
-assert 'IRONROAD_STATE_FILTER_TOOLTIP' in fragment and 'IRONROAD_STATE_GOOD_TOOLTIP' in fragment
-labels = []
-for match in re.finditer(r'\btextbox\s*=\s*\{', fragment):
-    body = fragment[match.start():braces(fragment)[match.end()-1]+1]
-    if 'parentanchor = center' in body and 'text = "IRONROAD_' in body:
-        labels.append(body)
-        assert 'size = { 100% 100% }' in body and 'align = center' in body, 'button labels need a bounded centered text box'
-        assert 'alwaystransparent = yes' in body, 'full button label cannot capture its parent click'
-assert len(labels) == 16
-for name in ('state', 'market'):
-    assert f"ironroad_{name}_color_v1" in fragment
-assert fragment.count('ironroad_flow_legend = {}') == 2
-assert "GetVariableSystem.Toggle('ironroad_legend_open_v1')" in fragment
-assert "Concatenate(':', Goods.GetKey)" in fragment, 'selection indicator uses the native good key, never row order'
 print('PASS: state Freight column, original lifecycle/sort/price/action bindings, untouched other panels and unknown-version rejection')
 
 # Screenshot regressions: inherited goods icons consume 55px; child bars and
@@ -248,31 +347,3 @@ for text, value_key, bound in [(fragment, "ironroad_good_work_", 95),
         assert 'parentanchor = center' in cell and 'autoresize = yes' in cell, value_key+' glyphs must be centred'
         assert f'maximumsize = {{ {bound} ' in cell, value_key+' must stay inside its column'
 print('PASS: screenshot layout bounds, state header/cell alignment, market goods header and centered balance cells')
-
-# The formal legend must describe the exact production width bands, not example
-# screenshot values. Visual samples are four times the world-style width ratio.
-width_source = (Path(__file__).resolve().parents[1] / 'native/src/flow_width.h').read_text(encoding='utf-8')
-thresholds = [float(n) for n in re.search(r'kFlowWidthThresholds\{\{([^}]+)', width_source)[1].split(',')]
-widths = [float(n.strip().rstrip('f')) for n in re.search(r'kFlowWidths\{\{([^}]+)', width_source)[1].split(',')]
-legend_start, legend_end = block(fragment, r'type\s+ironroad_flow_legend\s*=\s*flowcontainer\s*\{')
-legend = fragment[legend_start:legend_end+1]
-bars = re.findall(r'size = \{ 40 (\d+) \}', legend)
-assert [int(n) for n in bars] == [4*w for w in widths]
-assert 8*64+7*2 <= 530
-for content in localization_files().values():
-    text = content.decode('utf-8-sig')
-    for band in range(8):
-        line = next(line for line in text.splitlines() if line.startswith(f' IRONROAD_WIDTH_{band}:'))
-        expected = ([0, thresholds[0]] if band == 0 else [thresholds[-1]] if band == 7 else [thresholds[band-1], thresholds[band]])
-        for threshold in expected:
-            assert re.search(rf'(?<!\d){threshold:g}(?!\d)', line), (band, line)
-    for key in ('LEGEND_STATE', 'LEGEND_MARKET', 'LEGEND_GOODS', 'LEGEND_NATIVE', 'WIDTH_TOOLTIP',
-                'LOGISTICS_ACCESS', 'MARKET_ACCESS_TOOLTIP', 'STATE_ACCESS_TOOLTIP'):
-        assert f' IRONROAD_{key}:' in text
-    suffix = '_en_v1' if text.startswith('l_english:') else '_v1'
-    for scope, prefix in [('MARKET', 'ironroad_'), ('STATE', 'ironroad_state_')]:
-        expression = f"[GetVariableSystem.Get('{prefix}access_tip{suffix}')]"
-        assert f' IRONROAD_{scope}_ACCESS_TOOLTIP:0 "{expression}"' in text
-assert ' IRONROAD_COLOR_GOODS:0 "Single good"' in localization_files()['localization/english/ironroad_l_english.yml'].decode('utf-8-sig')
-assert "ironroad_access_v1" in fragment and "ironroad_state_access_v1" in fragment
-print('PASS: formal colour modes, selected-good indicator and bilingual eight-band legend match production width thresholds/ratios')

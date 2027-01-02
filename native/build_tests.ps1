@@ -329,14 +329,36 @@ if ($LASTEXITCODE -ne 0) { throw 'logistics UI tests build failed' }
 & (Join-Path $testBuild 'logistics_ui_tests.exe')
 if ($LASTEXITCODE -ne 0) { throw 'logistics UI tests failed' }
 & (Join-Path $tools 'g++.exe') @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX `
-  -DFREIGHT_ENABLE_V3MF_BRIDGE_CORE "-I$here\src" "-I$here\third_party\v3mf" `
+  -DFREIGHT_ENABLE_V3MF_BRIDGE_CORE "-I$here\src" "-I$here\third_party\v3mf" "-I$here\third_party\v3mf\sdk" `
   -o (Join-Path $testBuild 'v3mf_plugin_tests.exe') `
   (Join-Path $here 'test\v3mf_plugin_tests.cpp') (Join-Path $here 'src\v3mf_plugin.cpp')
 if ($LASTEXITCODE -ne 0) { throw 'v3mf plugin tests build failed' }
 & (Join-Path $testBuild 'v3mf_plugin_tests.exe')
 if ($LASTEXITCODE -ne 0) { throw 'v3mf plugin tests failed' }
 & (Join-Path $tools 'g++.exe') @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX `
-  "-I$here\src" -o (Join-Path $testBuild 'editable_resources_migration_tests.exe') `
+  "-I$here\src" "-I$here\third_party\v3mf" "-I$here\third_party\v3mf\sdk" `
+  -o (Join-Path $testBuild 'v3mf_config_bridge_tests.exe') `
+  (Join-Path $here 'test\v3mf_config_bridge_tests.cpp') (Join-Path $here 'src\v3mf_config_bridge.cpp')
+if ($LASTEXITCODE -ne 0) { throw 'v3mf config bridge tests build failed' }
+& (Join-Path $testBuild 'v3mf_config_bridge_tests.exe')
+if ($LASTEXITCODE -ne 0) { throw 'v3mf config bridge tests failed' }
+& (Join-Path $tools 'g++.exe') @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX `
+  "-I$here\src" "-I$here\third_party\v3mf" "-I$here\third_party\v3mf\sdk" `
+  -o (Join-Path $testBuild 'gfx_host_adapter_tests.exe') `
+  (Join-Path $here 'test\gfx_host_adapter_tests.cpp') (Join-Path $here 'src\gfx_host_adapter.cpp')
+if ($LASTEXITCODE -ne 0) { throw 'gfx host adapter tests build failed' }
+& (Join-Path $testBuild 'gfx_host_adapter_tests.exe')
+if ($LASTEXITCODE -ne 0) { throw 'gfx host adapter tests failed' }
+& (Join-Path $tools 'g++.exe') @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX `
+  "-I$here\src" "-I$here\third_party\v3mf" "-I$here\third_party\v3mf\sdk" `
+  -o (Join-Path $testBuild 'map_overlay_adapter_tests.exe') `
+  (Join-Path $here 'test\map_overlay_adapter_tests.cpp') (Join-Path $here 'src\map_overlay_adapter.cpp')
+if ($LASTEXITCODE -ne 0) { throw 'map overlay adapter tests build failed' }
+& (Join-Path $testBuild 'map_overlay_adapter_tests.exe')
+if ($LASTEXITCODE -ne 0) { throw 'map overlay adapter tests failed' }
+& (Join-Path $tools 'g++.exe') @profileFlags -std=c++20 -O2 -static -DUNICODE -D_UNICODE -DNOMINMAX `
+  "-I$here\src" "-I$here\third_party\v3mf" "-I$here\third_party\v3mf\sdk" `
+  -o (Join-Path $testBuild 'editable_resources_migration_tests.exe') `
   (Join-Path $here 'test\editable_resources_migration_tests.cpp') (Join-Path $here 'src\util.cpp') `
   '-ladvapi32' '-lshell32' '-lole32' '-luuid'
 if ($LASTEXITCODE -ne 0) { throw 'editable resources migration tests build failed' }
@@ -353,7 +375,7 @@ if ($GameRoot) { $flowArgs += @('--game-root', $GameRoot) }
 & $gpuPython -B (Join-Path $root "tools\test_flow_gpu.py") @flowArgs
 if ($LASTEXITCODE -ne 0) { throw 'flow shader GPU tests failed' }
 
-foreach ($test in @('test_flow_shader.py', 'test_helpers.py', 'test_native_gui.py')) {
+foreach ($test in @('test_flow_shader.py', 'test_helpers.py', 'test_native_gui.py', 'test_release_packaging.py')) {
   & $gpuPython -B (Join-Path $root "tools\$test")
   if ($LASTEXITCODE -ne 0) { throw "Offline Python test failed: $test" }
 }

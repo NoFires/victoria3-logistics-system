@@ -1,5 +1,6 @@
 #include "game.h"
 #include "arrow_scope.h"
+#include "hook_backend.h"
 #include "log.h"
 #include "offsets.h"
 #include "util.h"
@@ -9,6 +10,45 @@
 
 namespace v3 {
 namespace {
+
+bool IsValidLowerHexSha256(const char* s) {
+  if (!s) return false;
+  for (size_t i = 0; i < 64; ++i) {
+    const char c = s[i];
+    if (c == '\0') return false;
+    const bool isDigit = (c >= '0' && c <= '9');
+    const bool isLowerHex = (c >= 'a' && c <= 'f');
+    if (!isDigit && !isLowerHex) return false;
+  }
+  return s[64] == '\0';
+}
+
+#if defined(FREIGHT_V3MF_PLUGIN) || defined(FREIGHT_ENABLE_V3MF_BRIDGE_CORE)
+const char* HookKindName(uint32_t kind) {
+  switch (kind) {
+    case V3MF_HOOK_TASK: return "V3MF_HOOK_TASK";
+    case V3MF_HOOK_SAFE: return "V3MF_HOOK_SAFE";
+    case V3MF_HOOK_RAW: return "V3MF_HOOK_RAW";
+    case V3MF_HOOK_PATCH: return "V3MF_HOOK_PATCH";
+    default: return "UNKNOWN";
+  }
+}
+
+const char* HookStateName(uint32_t state) {
+  switch (state) {
+    case V3MF_HOOK_PREPARED: return "V3MF_HOOK_PREPARED";
+    case V3MF_HOOK_ACTIVE: return "V3MF_HOOK_ACTIVE";
+    case V3MF_HOOK_RETAINED: return "V3MF_HOOK_RETAINED";
+    default: return "UNKNOWN";
+  }
+}
+
+bool IsValidRegisteredHookState(uint32_t state) {
+  return state == V3MF_HOOK_ACTIVE ||
+         state == V3MF_HOOK_PREPARED ||
+         state == V3MF_HOOK_RETAINED;
+}
+#endif
 
 // MSVC std::string layout (x64, 32-byte object): inline buffer/pointer at +0,
 // size at +0x10, capacity at +0x18. The game's name lookup reads exactly these
@@ -65,7 +105,13 @@ Game& Game::Instance() {
   return g;
 }
 
-bool Game::Initialize(const std::wstring& exePath, std::string* error) {
+bool Game::Initialize(const std::wstring& exePath, std::string* error,
+                      const char* precomputedSha256) {
+  m_ready = false;
+  m_accessScopeEndConflict = false;
+  m_error.clear();
+  m_hash.clear();
+
   HMODULE exe = GetModuleHandleW(nullptr);
   if (!exe) {
     m_error = "no main module";
@@ -74,12 +120,27 @@ bool Game::Initialize(const std::wstring& exePath, std::string* error) {
   }
   m_base = (uint8_t*)exe;
 
-  std::string hashErr;
-  m_hash = Sha256File(exePath, &hashErr);
+  bool usedPrecomputedHash = false;
+  if (precomputedSha256 && precomputedSha256[0] != '\0') {
+    if (IsValidLowerHexSha256(precomputedSha256)) {
+      m_hash = precomputedSha256;
+      usedPrecomputedHash = true;
+    } else if (hooks::IsV3mfBackend()) {
+      m_error = "invalid precomputed executable sha256";
+      if (error) *error = m_error;
+      return false;
+    } else {
+      V3_WARN("ignoring malformed precomputed exe sha256 in standalone mode; falling back to disk hash");
+    }
+  }
   if (m_hash.empty()) {
-    m_error = "cannot hash executable: " + hashErr;
-    if (error) *error = m_error;
-    return false;
+    std::string hashErr;
+    m_hash = Sha256File(exePath, &hashErr);
+    if (m_hash.empty()) {
+      m_error = "cannot hash executable: " + hashErr;
+      if (error) *error = m_error;
+      return false;
+    }
   }
   if (m_hash != kExpectedExeSha256) {
     m_error = "unsupported Victoria 3 build (exe sha256 " + m_hash.substr(0, 16) + "...)";
@@ -98,11 +159,90 @@ bool Game::Initialize(const std::wstring& exePath, std::string* error) {
   }
 
   for (const Sig& s : kSigs) {
-    if (std::memcmp(m_base + s.rva, s.bytes, sizeof(s.bytes)) != 0) {
-      m_error = std::string("entry-point signature mismatch: ") + s.name;
+    const void* entry = m_base + s.rva;
+    if (std::memcmp(entry, s.bytes, sizeof(s.bytes)) == 0) {
+#if defined(FREIGHT_V3MF_PLUGIN) || defined(FREIGHT_ENABLE_V3MF_BRIDGE_CORE)
+      if (s.rva == kRvaAccessScopeEnd && hooks::IsV3mfBackend()) {
+        const V3MF_API* api = hooks::GetV3mfApi();
+        if (api && V3MF_HAS(api, query_hook)) {
+          V3MF_HookInfo info{};
+          info.struct_size = uint32_t(sizeof(V3MF_HookInfo));
+          const int rc = api->query_hook(entry, &info);
+          if (rc == V3MF_OK &&
+              info.struct_size >= sizeof(V3MF_HookInfo) &&
+              info.target == entry &&
+              IsValidRegisteredHookState(info.state) &&
+              (info.kind == V3MF_HOOK_TASK || info.kind == V3MF_HOOK_RAW)) {
+            m_accessScopeEndConflict = true;
+            V3_WARN("entry-point %s (rva=0x%x) is pre-claimed in V3MF (kind=%s state=%s writers=%u); "
+                    "flagging access-scope-end conflict for capture/economy degradation",
+                    s.name, s.rva, HookKindName(info.kind), HookStateName(info.state), info.writers);
+          }
+        }
+      }
+#endif
+      continue;
+    }
+
+#if defined(FREIGHT_V3MF_PLUGIN) || defined(FREIGHT_ENABLE_V3MF_BRIDGE_CORE)
+    if (hooks::IsV3mfBackend()) {
+      const V3MF_API* api = hooks::GetV3mfApi();
+      if (!api || !V3MF_HAS(api, query_hook)) {
+        m_error = std::string("entry-point signature mismatch: ") + s.name +
+                  " (V3MF query_hook unavailable)";
+        if (error) *error = m_error;
+        return false;
+      }
+      V3MF_HookInfo info{};
+      info.struct_size = uint32_t(sizeof(V3MF_HookInfo));
+      const int rc = api->query_hook(entry, &info);
+      const bool registered = (rc == V3MF_OK &&
+                               info.struct_size >= sizeof(V3MF_HookInfo) &&
+                               info.target == entry &&
+                               IsValidRegisteredHookState(info.state));
+      if (!registered) {
+        m_error = std::string("entry-point signature mismatch: ") + s.name +
+                  " (unregistered modification, " + hooks::StatusName(rc) +
+                  ", rc=" + std::to_string(rc) + ")";
+        if (error) *error = m_error;
+        return false;
+      }
+      if (s.rva == kRvaAccessScopeEnd) {
+        if (info.kind == V3MF_HOOK_SAFE) {
+          V3_INFO("entry-point %s (rva=0x%x) verified via V3MF registry (kind=%s state=%s writers=%u)",
+                  s.name, s.rva, HookKindName(info.kind), HookStateName(info.state), info.writers);
+          continue;
+        }
+        if (info.kind == V3MF_HOOK_TASK || info.kind == V3MF_HOOK_RAW) {
+          m_accessScopeEndConflict = true;
+          V3_WARN("entry-point %s (rva=0x%x) is exclusively owned in V3MF (kind=%s state=%s writers=%u); "
+                  "flagging access-scope-end conflict for capture/economy degradation",
+                  s.name, s.rva, HookKindName(info.kind), HookStateName(info.state), info.writers);
+          continue;
+        }
+      } else {
+        if (info.kind == V3MF_HOOK_SAFE || info.kind == V3MF_HOOK_TASK) {
+          V3_INFO("entry-point %s (rva=0x%x) verified via V3MF registry (kind=%s state=%s writers=%u)",
+                  s.name, s.rva, HookKindName(info.kind), HookStateName(info.state), info.writers);
+          continue;
+        }
+        if (info.kind == V3MF_HOOK_RAW) {
+          V3_WARN("entry-point %s (rva=0x%x) verified as registered V3MF raw hook (state=%s writers=%u); "
+                  "accepted under verified exe sha256",
+                  s.name, s.rva, HookStateName(info.state), info.writers);
+          continue;
+        }
+      }
+      m_error = std::string("entry-point signature mismatch: ") + s.name +
+                " (disallowed V3MF hook kind=" + HookKindName(info.kind) + ")";
       if (error) *error = m_error;
       return false;
     }
+#endif
+
+    m_error = std::string("entry-point signature mismatch: ") + s.name;
+    if (error) *error = m_error;
+    return false;
   }
 
   m_allocator = m_base + kRvaAllocator;
@@ -114,7 +254,9 @@ bool Game::Initialize(const std::wstring& exePath, std::string* error) {
   }
 
   m_ready = true;
-  V3_INFO("native profile ready: Victoria 3 %s sha256=%s", kGameVersion, m_hash.c_str());
+  V3_INFO("native profile ready: Victoria 3 %s sha256=%s (source=%s access_scope_end_conflict=%d)",
+          kGameVersion, m_hash.c_str(), usedPrecomputedHash ? "host_precomputed" : "disk",
+          int(m_accessScopeEndConflict));
   return true;
 }
 

@@ -53,11 +53,19 @@ def _is_default_off(tag: str, zh_body: str, en_body: str | None) -> bool:
     return ("经济写入默认关闭" in combined or "economy writes default to off" in combined)
 
 
-def render(tag: str, archive: str, repo: str, root: Path | None = None) -> str:
+def render(
+    tag: str,
+    archive: str,
+    repo: str,
+    root: Path | None = None,
+    plugin_archive: str | None = None,
+) -> str:
     if not TAG_RE.fullmatch(tag):
         raise ValueError(f"Unexpected release tag: {tag}")
     if not ARCHIVE_RE.fullmatch(archive):
         raise ValueError(f"Unexpected release archive name: {archive}")
+    if plugin_archive is not None and not ARCHIVE_RE.fullmatch(plugin_archive):
+        raise ValueError(f"Unexpected plugin release archive name: {plugin_archive}")
     if not REPO_RE.fullmatch(repo):
         raise ValueError(f"Unexpected repository name: {repo}")
     repo_root = (root or ROOT).resolve()
@@ -91,11 +99,21 @@ def render(tag: str, archive: str, repo: str, root: Path | None = None) -> str:
         else f"\n\n### English\n\n_No matching `{tag}` entry found in [docs/en/CHANGELOG.md]({base}/docs/en/CHANGELOG.md); see the Chinese notes above._"
     )
 
+    zh_plugin = ""
+    en_plugin = ""
+    if plugin_archive is not None:
+        zh_plugin = (
+            f"\n\n**V3ModFramework (V3MF v2) 插件包**：若已安装内置 V3MF v2 宿主的 **V3 Performance**，推荐改用插件包 `{plugin_archive}` 并用 `SHA256SUMS-plugin.txt` 核对；解压到游戏目录外后，将 `V3Performance/plugins/v3_freight/` 复制到 `<Victoria 3>/binaries/V3Performance/plugins/v3_freight/`（无需 `version.dll`，首次加载须在 V3MF 管理器中审核并授予 `hook,gfx,config,content` 权限，旧 `binaries/freight/` 中用户改过的配置与资源会只读无损迁移），详见[插件安装说明]({base}/README.md#v3modframework-v3mf-v2-插件安装)。"
+        )
+        en_plugin = (
+            f"\n\n**V3ModFramework (V3MF v2) Plugin Bundle**: If you run **V3 Performance** with the bundled V3MF v2 host, download `{plugin_archive}` and verify it against `SHA256SUMS-plugin.txt`, extract outside the game folder, and copy `V3Performance/plugins/v3_freight/` into `<Victoria 3>/binaries/V3Performance/plugins/v3_freight/` (no `version.dll` required; approve capabilities `hook,gfx,config,content` in the V3MF manager on first load; user-edited files from legacy `binaries/freight/` migrate read-only on first run). See the [plugin installation guide]({base}/README.en.md#v3modframework-v3mf-v2-plugin-installation)."
+        )
+
     return f"""[中文安装指南]({base}/README.md#安装与卸载) · [English installation guide]({base}/README.en.md#installation-and-uninstallation)
 
-先关闭游戏和启动器。用同一版本的 `SHA256SUMS.txt` 核对 `{archive}`，解压到游戏目录外，再将 `version.dll` 和整个 `freight/` 文件夹直接复制到 `<Victoria 3>/binaries/`，像平时一样启动游戏即可（{zh_econ}）。若 `binaries/` 中已安装 **V3 Performance**，请勿覆盖：将本包的 `version.dll` 改名为 `version_orig.dll`（或写入 `V3Performance/chain_dll.txt`），与 `freight/` 一起复制到 `binaries/` 并通过 `V3Performance/Play.exe` 启动，详见[共存说明]({base}/README.md#与-v3-performance-共存链式转发)。
+先关闭游戏和启动器。**独立过渡包**：用同一版本的 `SHA256SUMS.txt` 核对 `{archive}`，解压到游戏目录外，再将 `version.dll` 和整个 `freight/` 文件夹直接复制到 `<Victoria 3>/binaries/`，像平时一样启动游戏即可（{zh_econ}）。若 `binaries/` 中已安装旧版 **V3 Performance**，请勿覆盖：将本包的 `version.dll` 改名为 `version_orig.dll`（或写入 `V3Performance/chain_dll.txt`），与 `freight/` 一起复制到 `binaries/` 并通过 `V3Performance/Play.exe` 启动，详见[共存说明]({base}/README.md#与-v3-performance-共存链式转发)。{zh_plugin}
 
-Close the game and launcher. Verify `{archive}` against `SHA256SUMS.txt`, extract outside the game folder, then copy `version.dll` and the entire `freight/` folder into `<Victoria 3>/binaries/` and launch normally ({en_econ}). If **V3 Performance** is already installed, do not overwrite its `version.dll`: rename this package's `version.dll` to `version_orig.dll` (or list a custom filename in `V3Performance/chain_dll.txt`), copy it alongside `freight/` into `binaries/`, and launch via `V3Performance/Play.exe` ([coexistence guide]({base}/README.en.md#coexisting-with-v3-performance-chain-forwarding)).
+Close the game and launcher. **Standalone Transitional Package**: Verify `{archive}` against `SHA256SUMS.txt`, extract outside the game folder, then copy `version.dll` and the entire `freight/` folder into `<Victoria 3>/binaries/` and launch normally ({en_econ}). If an older **V3 Performance** build is already installed, do not overwrite its `version.dll`: rename this package's `version.dll` to `version_orig.dll` (or list a custom filename in `V3Performance/chain_dll.txt`), copy it alongside `freight/` into `binaries/`, and launch via `V3Performance/Play.exe` ([coexistence guide]({base}/README.en.md#coexisting-with-v3-performance-chain-forwarding)).{en_plugin}
 
 ## {tag}
 
@@ -113,10 +131,15 @@ def main() -> int:
     parser.add_argument("archive")
     parser.add_argument("repo")
     parser.add_argument("output", type=Path)
+    parser.add_argument(
+        "--plugin-archive",
+        default=None,
+        help="Optional V3ModFramework plugin release archive filename",
+    )
     args = parser.parse_args()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("w", encoding="utf-8", newline="\n") as fh:
-        fh.write(render(args.tag, args.archive, args.repo))
+        fh.write(render(args.tag, args.archive, args.repo, plugin_archive=args.plugin_archive))
     return 0
 
 

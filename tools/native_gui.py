@@ -312,7 +312,46 @@ def localization_files():
                                          '500 ≤ q < 2000', '2000 ≤ q < 5000', '5000 ≤ q < 20000', 'q ≥ 20000']):
             keys += [f'WIDTH_{band}']
             translations += [f'Band {band+1}: {interval} goods units.' if language == 'english' else f'第{band+1}档：{interval}，单位为商品数量。']
-        content = 'l_' + language + ':\n' + ''.join(f' IRONROAD_{key}:0 "{value}"\n' for key, value in zip(keys, translations))
+        # V3MF v3mf.config.v1 player-facing settings labels (exact keys matching v3mf_config_bridge.{h,cpp}).
+        # Keep v2 transaction-price switches frozen and absent from this menu.
+        cfg_entries = (
+            [
+                ('V3_FREIGHT_CFG_NATIVE_ENABLED', 'Enable native freight visualization'),
+                ('V3_FREIGHT_CFG_ECONOMY_BETA', 'Logistics price impact strength (beta)'),
+                ('V3_FREIGHT_CFG_ECONOMY_SETTLE', 'Enable local transportation settlement'),
+                ('V3_FREIGHT_CFG_ECONOMY_K1', 'Freight capacity sensitivity (k1)'),
+                ('V3_FREIGHT_CFG_ECONOMY_CTRANS', 'Transportation cost per freight unit'),
+                ('V3_FREIGHT_CFG_ECONOMY_IMPACT_MIN', 'Minimum price impact floor'),
+                ('V3_FREIGHT_CFG_ECONOMY_MAX_LA_STEP', 'Maximum weekly logistics access step'),
+                ('V3_FREIGHT_CFG_ROUTE_MODE', 'Map route geometry mode'),
+                ('V3_FREIGHT_CFG_ROUTE_MODE_CHORD', 'Direct chord'),
+                ('V3_FREIGHT_CFG_ROUTE_MODE_PROVINCE', 'Province approximation'),
+                ('V3_FREIGHT_CFG_ROUTE_MODE_AUTHORED', 'Authored rail/sea splines'),
+                ('V3_FREIGHT_CFG_NATIVE_VARS', 'Publish native market/state GUI variables (restart)'),
+                ('V3_FREIGHT_CFG_AUTO_TEST', 'Run startup self-test preview (restart)'),
+            ]
+            if language == 'english'
+            else [
+                ('V3_FREIGHT_CFG_NATIVE_ENABLED', '启用原生货运路线可视化'),
+                ('V3_FREIGHT_CFG_ECONOMY_BETA', '物流价格影响强度（beta）'),
+                ('V3_FREIGHT_CFG_ECONOMY_SETTLE', '启用本地运力需求结算'),
+                ('V3_FREIGHT_CFG_ECONOMY_K1', '货运运力敏感度系数（k1）'),
+                ('V3_FREIGHT_CFG_ECONOMY_CTRANS', '单位货运消耗的本地运力'),
+                ('V3_FREIGHT_CFG_ECONOMY_IMPACT_MIN', '价格影响保底下限'),
+                ('V3_FREIGHT_CFG_ECONOMY_MAX_LA_STEP', '每周物流接入度最大步长'),
+                ('V3_FREIGHT_CFG_ROUTE_MODE', '地图货运路线几何模式'),
+                ('V3_FREIGHT_CFG_ROUTE_MODE_CHORD', '直线连接'),
+                ('V3_FREIGHT_CFG_ROUTE_MODE_PROVINCE', '省份折线近似'),
+                ('V3_FREIGHT_CFG_ROUTE_MODE_AUTHORED', '原版样条路线'),
+                ('V3_FREIGHT_CFG_NATIVE_VARS', '发布原生市场／州界面变量（需重启）'),
+                ('V3_FREIGHT_CFG_AUTO_TEST', '启动时运行自检预览（需重启）'),
+            ]
+        )
+        content = (
+            'l_' + language + ':\n'
+            + ''.join(f' IRONROAD_{key}:0 "{value}"\n' for key, value in zip(keys, translations))
+            + ''.join(f' {key}:0 "{value}"\n' for key, value in cfg_entries)
+        )
         files[f'localization/{language}/ironroad_l_{language}.yml'] = content.encode('utf-8-sig')
     return files
 

@@ -36,9 +36,9 @@ Victoria 3 Logistics System adds a **Logistics** view directly inside the vanill
 - **Width tiers and legend**: Ribbon width uses eight absolute bands over positive segment quantities (`10 / 50 / 200 / 500 / 2,000 / 5,000 / 20,000`, relative widths `0.5` to `6`). Zero quantities and unmet demand never widen ribbons. Single-good mode uses deterministic per-good colors, and net direction controls arrowheads (equal bidirectional flows omit one-way markers).
 - **Geometry and units**: When a sea route lacks a verifiable port shore-end, only orientable segments are drawn (no fabricated straight lines) while preserving known quantities. `MU` measures built railway length (excluding unbuilt railway splines), and `--` indicates unavailable data. See [docs/en/ARCHITECTURE.md](docs/en/ARCHITECTURE.md).
 
-### Verified Scope and Known Limitations (`v0.1.1` public release · R312 `main`)
+### Verified Scope and Known Limitations (`v0.1.1` public release · R315 / V3MF v2 `main`)
 
-The latest public release is [`v0.1.1`](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1.1) (`b4fa29d`); R305–R312 remain unreleased on `main`. The table summarizes `v0.1` (R301) baseline live checks alongside R304–R312 progress and open gates. See [docs/en/RESULTS.md](docs/en/RESULTS.md) and [docs/en/STATUS.md](docs/en/STATUS.md) (full experiment notes in [docs/RESULTS.md](docs/RESULTS.md)).
+The latest public release is [`v0.1.1`](https://github.com/NoFires/victoria3-logistics-system/releases/tag/v0.1.1) (`b4fa29d`); R305–R315 and the V3MF v2 plugin migration remain unreleased on `main`. The table summarizes `v0.1` (R301) baseline live checks alongside R304–R315 progress and open gates. See [docs/en/RESULTS.md](docs/en/RESULTS.md) and [docs/en/STATUS.md](docs/en/STATUS.md) (full experiment notes in [docs/RESULTS.md](docs/RESULTS.md)).
 
 | Area | Verified on `v0.1` | Known limitations & open items |
 |---|---|---|
@@ -72,7 +72,8 @@ Open `<Victoria 3>\binaries\` (Steam Library → right-click Victoria 3 → **Ma
 |---|---|---|
 | Fresh install, no `version.dll` present | Extract and copy per [Installation Steps](#installation-steps) | Copies `version.dll` and `freight\` directly—no scripts required |
 | Existing Freight install | Remove old `version.dll` and `freight\freight.dll`, then copy the new release | Preserves `freight.ini`, logs, and user-edited resources |
-| Existing **V3 Performance** | Chain via V3 Performance's built-in forwarder | Follow [Coexisting with V3 Performance (Chain Forwarding)](#coexisting-with-v3-performance-chain-forwarding)—never overwrite directly |
+| Existing **V3 Performance (bundled V3MF v2 host)** | Copy the V3MF v2 plugin bundle into `plugins/v3_freight/` | Follow [V3ModFramework (V3MF v2) Plugin Installation](#v3modframework-v3mf-v2-plugin-installation)—no `version.dll` required |
+| Existing legacy **V3 Performance** (pre-V3MF v2) | Chain via V3 Performance's built-in forwarder | Follow [Coexisting with V3 Performance (Chain Forwarding)](#coexisting-with-v3-performance-chain-forwarding)—never overwrite directly |
 | Existing third-party `version.dll` | **Do not overwrite; identify and back up first** | See [docs/en/TROUBLESHOOTING.md](docs/en/TROUBLESHOOTING.md#existing-versiondll) |
 
 ### Installation Steps
@@ -146,7 +147,16 @@ Victoria 3\binaries\
 > **Prerequisites and current caveats**:
 > - **Standard V3 Performance player builds only**: Freight is **strictly incompatible with V3 Performance `-TaskTiming` profiling builds** (overlapping RVA hooks at `0x036AF950` and `0x00CB3DD0`).
 > - Unreleased R305–R311 builds completed [short single-player comparisons](docs/en/RESULTS.md#r305-economy-and-chain-testing) with V3 Performance `0.5.4` (17-export forwarding; default chain delays graphics initialization by 9 seconds on the bootstrap thread). R312 `main` detects custom filenames from `V3Performance\chain_dll.txt`. Startup on other machines, Workshop combinations, and long-term effects remain unverified. For read-only visualization, set `economy_beta=0` and `economy_settle=0` in `freight.ini`.
-> - **Version status**: The `GetFileVersionInfoByHandle` 64-bit parameter-truncation bug in `proxy.cpp` is fixed in `v0.1.1`+ and covered by isolated loader tests (including renamed `version_orig.dll` loading); archived `v0.1` predates the fix, so use `v0.1.1`+ for chaining. Public `v0.1.1` predates R305–R315. R315 adds preliminary V3ModFramework plugin builds (`native/build.ps1 -Plugin` / `tools/package_release.py --plugin`) preserving both UIs, self-contained editable resources, and one-time read-only migration from legacy `binaries\freight\` (`.legacy_migrated`); host-side two-stage startup and three-step directory convergence (`V3Performance` → clean legacy `V3ModFramework` → final mod-framework rename) are tracked in `NoFires/victoria3-performance-improvement` Draft PR #33, while the standalone transitional build stays supported. Back up `binaries\` and saves first. See [docs/en/TROUBLESHOOTING.md](docs/en/TROUBLESHOOTING.md#existing-versiondll).
+> - **Version status**: The `GetFileVersionInfoByHandle` 64-bit parameter-truncation bug in `proxy.cpp` is fixed in `v0.1.1`+ and covered by isolated loader tests (including renamed `version_orig.dll` loading); archived `v0.1` predates the fix, so use `v0.1.1`+ for chaining. Public `v0.1.1` predates R305–R315 and the V3MF v2 plugin migration. Unreleased `main` completes V3MF v2 two-stage startup, dual-backend service adapters, dual-manifest PE capability gating, and dual-package CI (while keeping the standalone transitional build intact); host-side integration is tracked in `NoFires/victoria3-performance-improvement` PR #33, and live plugin verification plus full A01–A27 re-verification remain open. Back up `binaries\` and saves first. See [docs/en/TROUBLESHOOTING.md](docs/en/TROUBLESHOOTING.md#existing-versiondll).
+
+### V3ModFramework (V3MF v2) Plugin Installation
+
+If you run **V3 Performance** with the bundled **V3ModFramework (V3MF v2)** host (or a future standalone framework), install the plugin bundle instead of occupying `binaries\version.dll` (the standalone transitional `version.dll + freight/` package stays supported):
+
+1. **Download and verify**: Download `Victoria3-Logistics-System-<tag>-v3mf-plugin-win64-v3-1.15.3.zip` and its separate **`SHA256SUMS-plugin.txt`** (distinct from standalone `SHA256SUMS.txt` so dual assets never collide).
+2. **Extract and copy**: Close the game and Paradox Launcher, extract outside the game folder, and copy `V3Performance\plugins\v3_freight\` into `<Victoria 3>\binaries\V3Performance\plugins\v3_freight\` (4 files: `v3_freight.dll`, `plugin.json`, `LICENSE`, `THIRD_PARTY_NOTICES.txt`; for source deploys run `powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -Plugin -GameRoot $game`). When the framework folder later renames to `V3ModFramework`, pass `-FrameworkDirName V3ModFramework` / `--framework-dir V3ModFramework` with zero source edits.
+3. **First-run approval and lossless migration**: Before first load, review and approve the declared capabilities `hook,gfx,config,content` in the V3MF manager. Plugin mode retains both vanilla Market/State panels (incl. GORA `1.4.9`) and the `Insert` debug overlay, binds preferentially to `v3mf.gfx.v1`/`v3mf.map_overlay.v1`/`v3mf.vfs.v1`/`v3mf.config.v1` and `v3perf.{session,gui,game}.v1` (falling back cleanly to local backends when absent), stores editable resources/logs/`freight.ini`/`state\` inside the plugin folder, migrates user-edited files from legacy `binaries\freight\` read-only on first run (`.legacy_migrated`), and seeds settings losslessly via `.v3mf_config_seeded` without re-enabling disabled economy switches.
+4. **Current verification boundary**: The latest public release remains `v0.1.1` (without the plugin archive); plugin archives will publish on subsequent tagged CI releases. Live two-stage startup timing, `MountData`/VFS ordering, and A01–A27 live verification remain pending, and v2 transaction prices stay frozen.
 
 ### Launch and Verification
 
@@ -165,6 +175,7 @@ Close the game and Paradox Launcher and back up any logs or settings you want to
 |---|---|
 | One-step extract install (standalone) | Remove `binaries\version.dll` and `binaries\freight\freight.dll` (and `freight\LICENSE`, `freight\THIRD_PARTY_NOTICES.txt`), then copy the new release to upgrade. `freight.ini`, logs, and edited resources remain in `binaries\freight\`. |
 | Chained with V3 Performance | Remove `binaries\version_orig.dll` (plus `V3Performance\chain_dll.txt` if created) and `binaries\freight\freight.dll`. Keep V3 Performance files intact. |
+| V3MF v2 plugin mode | Remove the 4 managed files (`v3_freight.dll`, `plugin.json`, `LICENSE`, `THIRD_PARTY_NOTICES.txt`) under `binaries\<FrameworkDir>\plugins\v3_freight\`, or run `powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -Plugin -GameRoot $game -Uninstall` (accepts `-FrameworkDirName V3ModFramework`). User configs, editable resources, `.legacy_migrated`, `.v3mf_config_seeded`, `state\`, and logs are preserved without touching host `version.dll` or other plugins. |
 | Source / legacy `deploy.ps1` deployment | Run `powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -GameRoot $game -Uninstall` to remove both DLLs and restore any Freight-managed `version.dll.ironroad-backup`. |
 
 For a full wipe, move out `binaries\freight\` manually after backing up any files you want to preserve.
@@ -254,7 +265,7 @@ Visualization has not been verified in multiplayer, and economy write hooks hard
 
 | Subsystem | Role & key constraints | Docs |
 |---|---|---|
-| **Bootstrap & VFS mounting** | `version.dll` forwards all 17 system exports and loads `freight\freight.dll`; mounts embedded arrows, shaders, and locally derived native GUI during `MountData` before VFS freezes | [ARCHITECTURE.md](docs/en/ARCHITECTURE.md) |
+| **Bootstrap, V3MF v2 plugin & VFS mounting** | Standalone mode forwards all 17 `version.dll` exports to `freight\freight.dll`; V3MF v2 plugin mode uses two-stage startup (`early_init` → `V3MF_EVENT_MAIN_READY`) with dual-backend adapters for `v3mf.vfs.v1` / `v3mf.config.v1` / `v3mf.gfx.v1` / `v3mf.map_overlay.v1` and `v3perf.{session,gui,game}.v1` (falling back to local backends), mounting arrows, shaders, and derived native GUI before VFS freezes | [ARCHITECTURE.md](docs/en/ARCHITECTURE.md) |
 | **International trade** | Reads vanilla per-state export records and selected sea routes (`1.15.3` counterparty selection) at `100,000` fixed-point units per good without recomputing sea routes on a static graph | [ARCHITECTURE.md](docs/en/ARCHITECTURE.md) |
 | **Domestic flow & capacity** | Per-market, per-good min-cost max-flow over active land/rail/sea/river/port links; capacity solver separates non-rail base infra from rail supply and prioritizes origin/destination flows (P1) over transit (P2) | [ECONOMY_DESIGN.md](docs/en/ECONOMY_DESIGN.md) |
 | **Logistics Access & 5 factors** | Computes bidirectional `LA` and decomposes shortfalls conservatively into `UpstreamShortage`, `Disconnected`, `SeaAccessCap`, `LandCapacityCap`, and `TransitCapacityCap` with bilingual tooltips | [ECONOMY_DESIGN.md](docs/en/ECONOMY_DESIGN.md) |
@@ -264,7 +275,9 @@ Visualization has not been verified in multiplayer, and economy write hooks hard
 <details>
 <summary><b>View release package manifest</b></summary>
 
-Standard CI release archives (`Victoria3-Logistics-System-<tag>-win64-v3-1.15.3.zip`) ship with a matching `SHA256SUMS.txt` and contain only the four files copied directly into `binaries\` (see [docs/en/ENGINE_RE_NOTES.md](docs/en/ENGINE_RE_NOTES.md) for archived `v0.1` SHA-256 hashes):
+CI releases ship two complementary Windows x64 archives with separate checksum manifests so assets never overwrite each other (see [docs/en/ENGINE_RE_NOTES.md](docs/en/ENGINE_RE_NOTES.md) for archived `v0.1` SHA-256 hashes):
+
+- **Standalone transitional archive**: `Victoria3-Logistics-System-<tag>-win64-v3-1.15.3.zip` + `SHA256SUMS.txt` (4 files copied directly into `binaries\`):
 
 | File | Typical size / `v0.1` hash prefix | Role |
 |---|---|---|
@@ -273,7 +286,12 @@ Standard CI release archives (`Victoria3-Logistics-System-<tag>-win64-v3-1.15.3.
 | `freight/LICENSE` | MITNC-1.1 text | Project source and release license |
 | `freight/THIRD_PARTY_NOTICES.txt` | Full license texts | Dear ImGui, stb, ProggyClean, MinHook/HDE, and MinGW-w64/GCC runtime notices |
 
-*(Source builds can still use [deploy.ps1](deploy.ps1) at the repository root for scripted conflict checks, atomic deploys, and rollback.)*
+- **V3MF v2 plugin archive** (published on subsequent tagged releases): `Victoria3-Logistics-System-<tag>-v3mf-plugin-win64-v3-1.15.3.zip` + `SHA256SUMS-plugin.txt` (4 files copied into `binaries\`, no `version.dll`):
+  - `V3Performance/plugins/v3_freight/v3_freight.dll` (dynamic system graphics loads, PR #33 capability-gated PE checks, 10 RCDATA resources)
+  - `V3Performance/plugins/v3_freight/plugin.json` (`min_api_version: 2`, `early_init: true`, `require_build: true`, `capabilities: ["hook","gfx","config","content"]`)
+  - `V3Performance/plugins/v3_freight/LICENSE` and `THIRD_PARTY_NOTICES.txt`
+
+*(Source builds can use [deploy.ps1](deploy.ps1) at the repository root—standalone by default, or `-Plugin [-FrameworkDirName V3Performance|V3ModFramework]` for atomic plugin deploys and rollback.)*
 
 </details>
 

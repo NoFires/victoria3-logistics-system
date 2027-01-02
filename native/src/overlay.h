@@ -15,6 +15,8 @@
 #include "game.h"
 #include "arrow_lease.h"
 #include "arrow_scope.h"
+#include "gfx_host_adapter.h"
+#include "map_overlay_adapter.h"
 #include "publish_key.h"
 #include "route_data.h"
 #include "preview_worker.h"
@@ -27,17 +29,23 @@
 #include "native_snapshot.h"
 #include "native_economy_write.h"
 #include "shadow_state_store.h"
+#include "v3mf_config_bridge.h"
 #include <condition_variable>
 #include <deque>
 #include <thread>
 
+struct V3MF_API;
 struct V3MF_HookCall;
 
 namespace v3 {
 class ShadowStateStore;
 
-bool FreightInitEarly(HMODULE self, const std::wstring& rootDir, bool installVeh, std::string* error);
+bool FreightInitEarly(HMODULE self, const std::wstring& rootDir, bool installVeh,
+                      std::string* error, const char* precomputedExeSha256 = nullptr,
+                      bool deferRouteData = false);
 bool FreightInitOverlay(std::string* error);
+void FreightRollbackEarly();
+void FreightRollbackMainPhase();
 
 struct Settings : EconomySettings {
   std::string arrowType = "ironroadBuildingOutput";
@@ -92,6 +100,10 @@ class Overlay {
   static Overlay& Instance();
 
   bool Install(std::string* error);          // installs native entry-point hooks
+  void RollbackMainPhase() noexcept;         // tears down Phase-2 hooks/adapters on failure (no join)
+  void OnHostSessionReset(uint64_t sessionGen, uint32_t reason) noexcept;
+  void OnHostServiceRemoved(const char* serviceName) noexcept;
+  void OnProcessExit(int32_t exitCode) noexcept;
   void RequestRoute(int from, int to);        // small copied request -> worker
   void ClearRoute();
   void SetArrowType(const char* name);
@@ -107,8 +119,25 @@ class Overlay {
   Overlay() = default;
   ~Overlay();
 
-  void OnPresent(IDXGISwapChain* swap);
-  bool InitImGui(IDXGISwapChain* swap);
+  bool InstallLocalDxgiHooks(std::string* error);
+  void EnsureDiagnosticArrowHooks();
+  void InstallConfigBridge(const V3MF_API* api);
+  void ApplyLiveConfigBridgeValues(const ConfigBridgeValues& updated);
+  void ScheduleConfigPushToHost();
+  static void OnPluginsLoadedConfigEvent(const char* eventName, void* data, void* user);
+  static void OnConfigChangedEvent(const char* eventName, void* data, void* user);
+  static void PushConfigOnMainThunk(void* user);
+  static void HostSessionResetDispatch(uint64_t sessionGen, uint32_t reason);
+  static void HostServiceRemovedDispatch(const char* serviceName);
+  static void HostProcessExitDispatch(int32_t exitCode);
+
+  v3::gfx::GfxFrameContext BuildFrameContextFromSwapChain(IDXGISwapChain* swap, UINT flags,
+                                                          HRESULT hr = S_OK) const noexcept;
+  bool InitImGuiForFrame(const v3::gfx::GfxFrameContext& frame);
+  void RenderOverlayFrame(const v3::gfx::GfxFrameContext& frame);
+  void OnPresentPostFrame(const v3::gfx::GfxFrameContext& frame);
+  void OnHiddenOverlayTransition();
+  void ForwardHostWndProc(const v3::gfx::GfxWndProcEvent& ev);
   void DrawUi();
   void DrawPreviewControls();
   void DrawDiagnostics();
@@ -120,9 +149,6 @@ class Overlay {
   void PublishLogisticsVariables(const std::shared_ptr<const LogisticsDocument>& document);
   void QueueLogisticsVariables(const std::shared_ptr<const LogisticsDocument>& document);
   void OnUiThreadPublish();
-  bool UploadRibbon(size_t slot, const RibbonGeometry& geometry);
-  void DeactivateRibbons();
-  void ReportRibbonBatch(const char* state);
   void LoadSettings();
   void SaveSettings();
   void DrawStatus();
@@ -130,13 +156,12 @@ class Overlay {
   void EnsureBackbufferRtv(IDXGISwapChain* swap);
   void ReleaseBackbuffer();
   void ShutdownImGuiState();
-  void ResetNativePoolForNewDevice();
   void HandleDeviceLost(IDXGISwapChain* swap);
   void LogVideoMemory(const char* tag, IDXGISwapChain* swap);
   void DebugReadbackOnce();
-  bool IsMainSwapchain(IDXGISwapChain* swap);
-  void ReinitForSwapchain(IDXGISwapChain* swap);
-  void RecordFrameTiming(IDXGISwapChain* swap,UINT flags,bool mapPass=false);
+  bool IsMainSwapchain(IDXGISwapChain* swap) const;
+  void RecordFrameTiming(IDXGISwapChain* swap, UINT flags, bool mapPass = false);
+  void HandleDestroyNativeWorld(void* nativeWorld) noexcept;
 
   static HRESULT WINAPI PresentThunk(IDXGISwapChain* self, UINT sync, UINT flags);
   static HRESULT WINAPI Present1Thunk(IDXGISwapChain1* self, UINT sync, UINT flags,
@@ -150,8 +175,6 @@ class Overlay {
   static void __fastcall DestroyNativeWorldThunk(void* world);
 #ifdef FREIGHT_V3MF_PLUGIN
   static void DestroyNativeWorldSafePre(V3MF_HookCall* call);
-  static void PassSafePre(V3MF_HookCall* call);
-  static void PassSafePost(V3MF_HookCall* call);
   static void ResizeBuffersSafePre(V3MF_HookCall* call);
   static void ResizeBuffersSafePost(V3MF_HookCall* call);
   static void PresentSafePre(V3MF_HookCall* call);
@@ -177,9 +200,18 @@ class Overlay {
   void SidecarWriterLoop();
   static LRESULT CALLBACK WndProcThunk(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
-  // D3D
+  // D3D & Graphics Host Adapter
+  v3::gfx::GfxPoolSyncFlags m_gfxPoolSync{};
+  std::unique_ptr<v3::gfx::ResilientGfxHostAdapter> m_gfxAdapter;
+  std::atomic<bool> m_useSharedGfxHost{false};
+  std::atomic<bool> m_localDxgiHooksInstalled{false};
+  std::atomic<bool> m_installCompleted{false};
+  std::mutex m_localDxgiInstallMutex;
+  void* m_dxgiPresentTarget = nullptr;
+  void* m_dxgiPresent1Target = nullptr;
+  void* m_dxgiResizeTarget = nullptr;
+
   ID3D11Device* m_device = nullptr;
-  std::atomic<ID3D11Device*> m_activeDevice{nullptr}; // identity only for render-thread comparison
   ID3D11DeviceContext* m_context = nullptr;
   IDXGISwapChain* m_swap = nullptr;
   ID3D11RenderTargetView* m_rtv = nullptr;
@@ -189,7 +221,6 @@ class Overlay {
   WNDPROC m_origWndProc = nullptr;
   bool m_imguiReady = false;
   std::atomic<bool> m_visible{false};
-  bool m_wasVisible = false; // Present thread only
   bool m_presentHooked = false;
   bool m_emptyUi = false;
   bool m_noRender = false;
@@ -198,9 +229,7 @@ class Overlay {
   uint64_t m_frameTimingFrequency = 0;
   uint32_t m_debugFrames = 0;
   D3D11_VIEWPORT m_viewport{0.f, 0.f, 0.f, 0.f, 0.f, 1.f};
-  bool m_initializing = false;
   bool m_imguiDisabled = false;
-  std::atomic<uint64_t> m_imguiRetryAt{0};
   uint64_t m_lastVramLogAt = 0;
   bool m_passWarned = false;
   bool m_captureFrameRequested = false;
@@ -208,15 +237,9 @@ class Overlay {
   bool m_readbackWanted = false;
   bool m_readbackDone = false;
 
-  // Hooks
-  void* m_origPresent = nullptr;
-  void* m_origPresent1 = nullptr;
-  void* m_origResizeBuffers = nullptr;
-  void* m_origPass = nullptr;
-  void* m_origSetPath = nullptr;
-  void* m_origAppend = nullptr;
-  void* m_origAccessScopeEnd = nullptr;
-  void* m_origDestroyNativeWorld = nullptr;
+  // Hooks & Economy Write State
+  std::atomic<bool> m_retireHookInstalled{false};
+  std::atomic<bool> m_accessScopeHookInstalled{false};
   std::atomic<void*> m_origStateUpdateAccessAndImpact{nullptr};
   std::atomic<void*> m_origStateRebuildOrders{nullptr};
   std::atomic<bool> m_economyHooksInstalled{false};
@@ -227,49 +250,21 @@ class Overlay {
   bool m_inAppend = false;
   bool m_piggyback = false;
   uint32_t m_appendLog = 0;
-  uint64_t m_piggyFrame = ~0ull;
   bool m_inPass = false;
   bool m_inSetPath = false;
   bool m_submittingOwn = false;
 
-  // Game/native state
+  // Map Overlay Adapter & Hot-path Hooks
   bool m_nativeHooks = false;
+  std::atomic<bool> m_diagArrowHooksInstalled{false};
+  v3::map_overlay::ArrowHotPathHookSet m_arrowHotPathHooks;
+  std::unique_ptr<v3::map_overlay::ResilientMapOverlayAdapter> m_mapOverlayAdapter;
   void* m_type = nullptr;
-  void* m_arrow = nullptr;
-  struct NativeSlot {
-    void* arrow = nullptr;
-    void* type = nullptr;
-    void* vertex = nullptr;
-    void* constant = nullptr;
-    std::string style;
-    ArrowPath path;
-    void* pointBuffer = nullptr;
-    bool broken = false; // arrow was created/registered; retain slot to keep &path alive
-  };
-  // Pool slots stay at stable addresses. The scheduler reuses a slot only for
-  // its constructor-time style and never calls an unverified destructor.
-  std::vector<std::unique_ptr<NativeSlot>> m_slots;
-  RetiredArrowSlots<NativeSlot> m_retiredSlots;
-  ID3D11Device* m_nativePoolDevice = nullptr; // identity only; m_device owns its reference
-  std::atomic<bool> m_nativePoolDeviceChanged{false}; // true until render thread resets pool on a new healthy device
-  std::atomic<bool> m_nativePoolResetPending{false};
-  std::atomic<bool> m_deviceReadyForPool{false};
-  std::atomic<bool> m_needUiResync{false};
-  uint64_t m_nativePoolGraphics = 0;
-  uint64_t m_nativeRecoveryAttempt = 0;
-  std::string m_nativeRecoveryError;
   bool m_deviceLostLogged = false;
-  bool RecoverNativeWorld();
-  RibbonCache m_ribbons;
-  RibbonCache::Statistics m_ribbonBatchStart;
-  bool m_ribbonBatchOpen = false;
-  uint64_t m_ribbonBatchKey = 0, m_ribbonBatchWorld = 0, m_ribbonBatchRevision = 0;
-  NativeSlot* m_slot = nullptr;
   std::string m_renderStyle;
   uint64_t m_cacheHits = 0;
   bool m_routeActive = false;
-  // Identity of the freight frame currently requested into m_ribbons. Zero when
-  // the freight view owns no native ribbons.
+  // Identity of the freight frame currently requested into the overlay adapter.
   std::atomic<uint64_t> m_freightKey{0};
   std::atomic<bool> m_wantsRoute{false};
   uint64_t m_builtGeneration = 0;
@@ -283,15 +278,22 @@ class Overlay {
 
   // Submission bookkeeping
   uint64_t m_lastSubmitFrame = 0;
-  ArrowSubmissionGuard m_submitGuard;
   void* m_lastSubmitCtx = nullptr;
   uint64_t m_passCalls = 0;
   uint64_t m_matchingPassCalls = 0;
   uint64_t m_lastPassSummary = 0;
   uint64_t m_submitted = 0;
-  uint64_t m_skippedDuplicate = 0;
   uint64_t m_uploadedRoutes = 0;
   double m_lastBuildMs = 0.0;
+
+  // Config Bridge (v3mf.config.v1)
+  V3mfConfigBridge m_configBridge;
+  ConfigBridgeValues m_configBridgeValues{};
+  bool m_configEventsSubscribed = false;
+  std::mutex m_configPushMutex;
+  ConfigBridgeValues m_pendingConfigPush{};
+  std::atomic<bool> m_configPushPending{false};
+
   // GUI variable probe state (read-only, debug only).
   uint64_t m_lastVarProbe = 0;
   size_t m_varProbeCount = size_t(-1);
@@ -302,7 +304,6 @@ class Overlay {
   std::string m_globalProbeSummary = "not probed";
   size_t m_varProbeLogged = 0, m_globalProbeLogged = 0;
   bool m_writeTestDone = false;
-  bool m_variablesPrimed = false;
   uint64_t m_passStableSince = 0;
   bool m_postLoadWriteDone = false;
   Mutex m_publishMutex;
@@ -322,7 +323,6 @@ class Overlay {
   int FindState(const char* key) const;
   uint32_t m_captureRemaining = 40;
   uint32_t m_presentLog = 0;
-  double m_lastPresentMs = 0.0;
 
   Settings m_settings;
   std::shared_ptr<const RouteGeography> m_geography = std::make_shared<RouteGeography>();
@@ -354,23 +354,20 @@ class Overlay {
   void* m_economyAnchor = nullptr;
   uint32_t m_economyAnchorId = 0;
   int m_lifecycleTicks = 0;
-  // Invalidates the copied snapshot when the map/world is replaced (save reload,
-  // new game, main menu). Engine pointers are never dereferenced after this
-  // check other than through the registry lookup itself.
   void CheckWorldLifecycle(bool force = false);
-  // Shared invalidation used by the real anchor check and the debug drill.
   void InvalidateEconomy(const char* why);
-  // Top markets summary (id:stateCount) published to the formal tab.
   std::mutex m_marketSummaryMutex;
   std::string m_marketSummary;
   std::atomic<uint64_t> m_economyWorld{1};
   uint64_t m_uiEconomyWorld=1; // UI thread only, last applied native epoch
   void ApplyEconomyWorld(uint64_t world,const char* why);
   std::atomic<uint64_t> m_economyRevision{0};
-  // An old validation cannot clear a newer invalidation: readiness is tagged
-  // with the exact world, not a boolean reset by an asynchronous completion.
   std::atomic<uint64_t> m_nativePoolWorld{1};
-  bool NativeWorldRetired() const { return m_nativePoolWorld.load()!=m_economyWorld.load(); }
+  std::atomic<bool> m_lastObservedWorldRetired{false};
+  bool NativeWorldRetired() const {
+    if (m_mapOverlayAdapter) return m_mapOverlayAdapter->IsWorldRetired();
+    return m_nativePoolWorld.load() != m_economyWorld.load();
+  }
   std::atomic<bool> m_nativeRecoveryStatusDirty{false};
   void PollHideFlows();
   NativeSnapshotMailbox m_snapshotMailbox;
@@ -397,14 +394,8 @@ class Overlay {
   bool m_sidecarStopping = false;
   void RequestNativeSnapshot(bool refresh = false);
   void CopyAtNativeScopeEnd(uint64_t caller);
-  // UI drains owned copies only. Engine database copies run in the completed
-  // native command scope, independently of optional debug probes.
   void CollectRealEconomy();
   std::shared_ptr<const LogisticsDocument> m_logisticsDocument;
-  // Republishing an identical document rewrites the same GUI variables. The
-  // hidden-debug path used to publish a null document every frame (~65/s), so a
-  // publication only happens when the document or one of the scope-bearing
-  // status fields actually changes (see publish_key.h).
   PublishedKey m_publishedKey;
   std::optional<LogisticsSelection> m_logisticsRequest;
   bool m_logisticsWasActive=false;
@@ -414,22 +405,7 @@ class Overlay {
   std::string m_stateError;
   char m_lastResult[160] = "idle";
   std::wstring m_dataDir;
-  // Canonical preferences file (runtime data root). Legacy copies under the map
-  // data directory are still read for migration.
   std::wstring m_settingsPath;
 };
 
 }  // namespace v3
-
-
-
-
-
-
-
-
-
-
-
-
-

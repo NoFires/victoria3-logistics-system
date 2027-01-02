@@ -528,16 +528,25 @@ inline std::string ComputeShadowWorldKey(const ShadowWorldFingerprint& fp) {
   return shadow_store_detail::Sha256Hex(oss.str());
 }
 
-// Sidecar deterministic checkpoint store under <baseDir>/freight/state/<world_key>/.
+// Sidecar deterministic checkpoint store under <baseDir>/freight/state/<world_key>/
+// (standalone default, appendFreightSubdir=true) or <baseDir>/state/<world_key>/
+// (plugin mode, appendFreightSubdir=false).
 // Never reads or writes original .v3 save files.
 class ShadowStateStore {
  public:
-  explicit ShadowStateStore(std::filesystem::path baseDir, size_t maxCheckpoints = 16)
+  explicit ShadowStateStore(std::filesystem::path baseDir, size_t maxCheckpoints = 16,
+                            bool appendFreightSubdir = true)
       : m_baseDir(std::move(baseDir)),
-        m_maxCheckpoints(std::max<size_t>(1, maxCheckpoints)) {}
+        m_maxCheckpoints(std::max<size_t>(1, maxCheckpoints)),
+        m_appendFreightSubdir(appendFreightSubdir) {}
+
+  std::filesystem::path StateRootDir() const {
+    return m_appendFreightSubdir ? (m_baseDir / "freight" / "state")
+                                 : (m_baseDir / "state");
+  }
 
   std::filesystem::path WorldDir(const std::string& worldKey) const {
-    return m_baseDir / "freight" / "state" / worldKey;
+    return StateRootDir() / worldKey;
   }
 
   std::filesystem::path CheckpointPath(const std::string& worldKey, uint64_t weekIndex) const {
@@ -742,6 +751,7 @@ class ShadowStateStore {
   mutable std::mutex m_writerMutex;
   std::filesystem::path m_baseDir;
   size_t m_maxCheckpoints = 16;
+  bool m_appendFreightSubdir = true;
 };
 
 } // namespace v3

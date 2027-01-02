@@ -1,10 +1,15 @@
-# DLL deployment: version.dll bootstrap + freight/freight.dll with embedded resources.
+# DLL deployment: standalone (version.dll + freight/freight.dll) or V3MF v2 plugin (-Plugin).
 param(
   [string]$GameRoot = 'C:\Program Files (x86)\Steam\steamapps\common\Victoria 3',
   [switch]$Uninstall,
+  [switch]$Plugin,
+  [string]$FrameworkDirName = 'V3Performance',
   [switch]$InstallMod # Backward-compatible spelling; does not install a playset mod.
 )
 $ErrorActionPreference = 'Stop'
+if ($FrameworkDirName -notmatch '^[A-Za-z0-9._-]+$' -or $FrameworkDirName -in @('.', '..')) {
+  throw "Invalid -FrameworkDirName: '$FrameworkDirName' (expected ^[A-Za-z0-9._-]+$, excluding '.' and '..')"
+}
 $repo = Split-Path -Parent $MyInvocation.MyCommand.Path
 $bin = Join-Path $GameRoot 'binaries'
 $dll = Join-Path $bin 'version.dll'
@@ -80,36 +85,6 @@ function Get-DllSha256($path) {
   }
 }
 
-if ($Uninstall) {
-  if (Test-FreightDll $dll $proxyMarker) {
-    Remove-Item -LiteralPath $dll -Force
-    Write-Host 'Removed Ironroad DLL.'
-  }
-  if ((Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $dll)) {
-    Move-Item -LiteralPath $backup -Destination $dll
-    Write-Host 'Restored original version.dll.'
-  }
-  if (Test-FreightDll $core $coreMarker) {
-    Remove-Item -LiteralPath $core -Force
-    Write-Host 'Removed freight core DLL.'
-  }
-  Write-Host 'Preferences, logs and automatically generated caches were retained in binaries\freight.'
-  exit 0
-}
-
-if (-not (Test-FreightDll $distCore $coreMarker) -or -not (Test-FreightDll $distDll $proxyMarker)) {
-  throw 'Missing or unrecognized Freight build. Run native\build.ps1 first.'
-}
-if ((Test-Path -LiteralPath $dll) -and -not (Test-FreightDll $dll $proxyMarker)) {
-  throw 'Another version.dll is installed. Freight cannot share this slot. Existing files and backups were left untouched.'
-}
-if ((Test-Path -LiteralPath $core) -and -not (Test-FreightDll $core $coreMarker)) {
-  throw 'A foreign freight.dll already exists; it was not overwritten.'
-}
-$distCoreHash = Get-DllSha256 $distCore
-$distDllHash = Get-DllSha256 $distDll
-New-Item -ItemType Directory -Force -Path $runtime | Out-Null
-# Publish the payload before the bootstrap so a fresh installation is complete.
 $rollback = @{}
 $installed = @{}
 function Install-FreightDll($source, $target, $expectedHash) {
@@ -141,6 +116,150 @@ function Install-FreightDll($source, $target, $expectedHash) {
     if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
   }
 }
+
+if ($Plugin) {
+  $targetPluginDir = Join-Path $bin "$FrameworkDirName\plugins\v3_freight"
+  $managedNames = @('LICENSE', 'THIRD_PARTY_NOTICES.txt', 'v3_freight.dll', 'plugin.json')
+  $targetPluginDll = Join-Path $targetPluginDir 'v3_freight.dll'
+
+  if ($Uninstall) {
+    if ((Test-Path -LiteralPath $targetPluginDll -PathType Leaf) -and -not (Test-FreightDll $targetPluginDll $coreMarker)) {
+      throw "A foreign v3_freight.dll exists at '$targetPluginDll'; uninstall refused and existing files were left untouched."
+    }
+    $removedAny = $false
+    foreach ($name in @('plugin.json', 'v3_freight.dll', 'THIRD_PARTY_NOTICES.txt', 'LICENSE')) {
+      $p = Join-Path $targetPluginDir $name
+      if (Test-Path -LiteralPath $p -PathType Leaf) {
+        Remove-Item -LiteralPath $p -Force
+        $removedAny = $true
+      }
+    }
+    if ($removedAny) {
+      Write-Host "Removed Freight V3MF plugin managed files from $targetPluginDir."
+    } else {
+      Write-Host "No Freight V3MF plugin managed files found in $targetPluginDir."
+    }
+    Write-Host 'Host version.dll, other plugins, freight.ini, editable resources, state checkpoints, markers and logs were preserved.'
+    exit 0
+  }
+
+  $srcPluginDir = Join-Path $repo "dist-plugin\$FrameworkDirName\plugins\v3_freight"
+  if (-not (Test-Path -LiteralPath $srcPluginDir -PathType Container) -and $FrameworkDirName -ne 'V3Performance') {
+    $fallbackSrc = Join-Path $repo 'dist-plugin\V3Performance\plugins\v3_freight'
+    if (Test-Path -LiteralPath $fallbackSrc -PathType Container) {
+      $srcPluginDir = $fallbackSrc
+    }
+  }
+  foreach ($name in $managedNames) {
+    $srcPath = Join-Path $srcPluginDir $name
+    if (-not (Test-Path -LiteralPath $srcPath -PathType Leaf)) {
+      throw "Missing Freight V3MF plugin build file '$srcPath'. Run native\build.ps1 -Plugin -FrameworkDirName $FrameworkDirName first."
+    }
+  }
+  $srcPluginDll = Join-Path $srcPluginDir 'v3_freight.dll'
+  $srcManifestPath = Join-Path $srcPluginDir 'plugin.json'
+  if (-not (Test-FreightDll $srcPluginDll $coreMarker)) {
+    throw "Unrecognized Freight plugin binary: '$srcPluginDll'."
+  }
+  $manifestObj = $null
+  try {
+    $manifestObj = (Get-Content -LiteralPath $srcManifestPath -Raw -Encoding UTF8) | ConvertFrom-Json
+  } catch {
+    throw "Invalid plugin.json at '$srcManifestPath': $($_.Exception.Message)"
+  }
+  if ($manifestObj.id -ne 'v3_freight' -or $manifestObj.dll -ne 'v3_freight.dll') {
+    throw "plugin.json id/dll mismatch in '$srcManifestPath'."
+  }
+  $actualSrcDllHash = Get-DllSha256 $srcPluginDll
+  $declaredHash = if ($manifestObj.dll_sha256) { [string]$manifestObj.dll_sha256 } else { '' }
+  if ($declaredHash.Trim().ToLowerInvariant() -ne $actualSrcDllHash) {
+    throw "plugin.json dll_sha256 mismatch for '$srcPluginDll': declared '$declaredHash', actual '$actualSrcDllHash'."
+  }
+  if ((Test-Path -LiteralPath $targetPluginDll -PathType Leaf) -and -not (Test-FreightDll $targetPluginDll $coreMarker)) {
+    throw "A foreign v3_freight.dll already exists at '$targetPluginDll'; it was not overwritten."
+  }
+
+  $plan = @()
+  foreach ($name in $managedNames) {
+    $srcPath = Join-Path $srcPluginDir $name
+    $dstPath = Join-Path $targetPluginDir $name
+    $plan += [pscustomobject]@{
+      Name   = $name
+      Source = $srcPath
+      Target = $dstPath
+      Hash   = (Get-DllSha256 $srcPath)
+    }
+  }
+
+  New-Item -ItemType Directory -Force -Path $targetPluginDir | Out-Null
+  try {
+    foreach ($item in $plan) {
+      Install-FreightDll $item.Source $item.Target $item.Hash
+    }
+  } catch {
+    $installError = $_
+    $reverseTargets = @($plan | ForEach-Object { $_.Target })
+    [Array]::Reverse($reverseTargets)
+    foreach ($target in $reverseTargets) {
+      if (-not $installed[$target]) { continue }
+      $previous = $rollback[$target]
+      try {
+        if ($previous) {
+          [IO.File]::Replace($previous, $target, [NullString]::Value)
+          Write-Warning "Rolled back '$target' after plugin install failure."
+        } elseif (Test-Path -LiteralPath $target -PathType Leaf) {
+          Remove-Item -LiteralPath $target -Force
+          Write-Warning "Removed newly installed '$target' after plugin install failure."
+        }
+      } catch {
+        $rollback.Remove($target)
+        Write-Warning "Rollback of '$target' failed: $($_.Exception.Message)"
+        if ($previous) { Write-Warning "Recovery copy: '$previous'" }
+      }
+    }
+    throw $installError
+  } finally {
+    foreach ($previous in $rollback.Values) {
+      if (Test-Path -LiteralPath $previous) { Remove-Item -LiteralPath $previous -Force }
+    }
+  }
+
+  Write-Host "Installed Freight V3MF v2 plugin -> $targetPluginDir (dll_sha256=$actualSrcDllHash)"
+  Write-Host 'Host version.dll, other plugins, freight.ini, editable resources, state checkpoints and markers were preserved.'
+  Write-Host "Uninstall: powershell -ExecutionPolicy Bypass -File deploy.ps1 -Plugin -FrameworkDirName $FrameworkDirName -Uninstall"
+  exit 0
+}
+
+if ($Uninstall) {
+  if (Test-FreightDll $dll $proxyMarker) {
+    Remove-Item -LiteralPath $dll -Force
+    Write-Host 'Removed Ironroad DLL.'
+  }
+  if ((Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $dll)) {
+    Move-Item -LiteralPath $backup -Destination $dll
+    Write-Host 'Restored original version.dll.'
+  }
+  if (Test-FreightDll $core $coreMarker) {
+    Remove-Item -LiteralPath $core -Force
+    Write-Host 'Removed freight core DLL.'
+  }
+  Write-Host 'Preferences, logs and automatically generated caches were retained in binaries\freight.'
+  exit 0
+}
+
+if (-not (Test-FreightDll $distCore $coreMarker) -or -not (Test-FreightDll $distDll $proxyMarker)) {
+  throw 'Missing or unrecognized Freight build. Run native\build.ps1 first.'
+}
+if ((Test-Path -LiteralPath $dll) -and -not (Test-FreightDll $dll $proxyMarker)) {
+  throw 'Another version.dll is installed. Freight cannot share this slot. Existing files and backups were left untouched.'
+}
+if ((Test-Path -LiteralPath $core) -and -not (Test-FreightDll $core $coreMarker)) {
+  throw 'A foreign freight.dll already exists; it was not overwritten.'
+}
+$distCoreHash = Get-DllSha256 $distCore
+$distDllHash = Get-DllSha256 $distDll
+New-Item -ItemType Directory -Force -Path $runtime | Out-Null
+# Publish the payload before the bootstrap so a fresh installation is complete.
 try {
   Install-FreightDll $distCore $core $distCoreHash
   Install-FreightDll $distDll $dll $distDllHash

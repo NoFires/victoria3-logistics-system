@@ -291,11 +291,58 @@ void TestRoundTripRollbackAndIsolation() {
   std::filesystem::remove_all(root, ec);
 }
 
+void TestDualModeStoragePaths() {
+  const auto root = std::filesystem::temp_directory_path() / "v3_shadow_state_store_paths_test";
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+
+  const std::string key = "0123456789abcdef";
+  const auto sample = MakeSampleState(7, 42000, 777);
+  std::string err;
+
+  // Standalone default (appendFreightSubdir=true): <baseDir>/freight/state/<worldKey>/
+  {
+    const auto standaloneBase = root / "binaries";
+    ShadowStateStore standaloneStore(standaloneBase, 4);
+    CHECK(standaloneStore.StateRootDir() == standaloneBase / "freight" / "state");
+    CHECK(standaloneStore.WorldDir(key) == standaloneBase / "freight" / "state" / key);
+    CHECK(standaloneStore.SaveCheckpoint(key, sample, &err) && err.empty());
+    CHECK(std::filesystem::is_regular_file(standaloneBase / "freight" / "state" / key / "latest.ptr"));
+    CHECK(!std::filesystem::exists(standaloneBase / "state"));
+    bool exact = false;
+    const auto loaded = standaloneStore.LoadForWeek(key, 7, &exact, &err);
+    CHECK(loaded && exact && *loaded == sample);
+  }
+
+  // Plugin mode (appendFreightSubdir=false): <pluginDir>/state/<worldKey>/ (no redundant freight/ nesting)
+  for (const char* frameworkDir : {"V3Performance", "V3ModFramework"}) {
+    const auto pluginDir = root / "binaries" / frameworkDir / "plugins" / "v3_freight";
+    ShadowStateStore pluginStore(pluginDir, 4, /*appendFreightSubdir=*/false);
+    CHECK(pluginStore.StateRootDir() == pluginDir / "state");
+    CHECK(pluginStore.WorldDir(key) == pluginDir / "state" / key);
+    CHECK(pluginStore.SaveCheckpoint(key, sample, &err) && err.empty());
+    CHECK(std::filesystem::is_regular_file(pluginDir / "state" / key / "latest.ptr"));
+    CHECK(std::filesystem::is_regular_file(pluginStore.CheckpointPath(key, 7)));
+    CHECK(!std::filesystem::exists(pluginDir / "freight"));
+
+    bool exact = false;
+    const auto loaded = pluginStore.LoadForWeek(key, 7, &exact, &err);
+    CHECK(loaded && exact && *loaded == sample);
+    const auto weeks = pluginStore.ListCheckpointWeeks(key);
+    CHECK(weeks.size() == 1 && weeks[0] == 7);
+    CHECK(pluginStore.PruneAfterWeek(key, 6, &err) == 1 && err.empty());
+    CHECK(!std::filesystem::exists(pluginDir / "state" / key / "latest.ptr"));
+  }
+
+  std::filesystem::remove_all(root, ec);
+}
+
 } // namespace
 
 int main() {
   TestSha256KnownVector();
   TestRoundTripRollbackAndIsolation();
-  std::puts("PASS: R308 sidecar shadow state store (atomic save, rollback, isolation, corruption guard)");
+  TestDualModeStoragePaths();
+  std::puts("PASS: R308 sidecar shadow state store (atomic save, rollback, isolation, corruption guard, standalone/plugin paths)");
   return 0;
 }

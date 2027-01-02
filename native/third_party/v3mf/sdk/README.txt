@@ -1,0 +1,1 @@
+Anchor directory for compiler -I native/third_party/v3mf/sdk so upstream V3MF headers using #include "../include/v3mf.h" resolve to native/third_party/v3mf/include/v3mf.h without modifying mirrored headers.

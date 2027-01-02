@@ -42,8 +42,12 @@ class Game {
   static Game& Instance();
 
   // Verifies the executable hash and entry-point bytes. Never calls game code.
-  bool Initialize(const std::wstring& exePath, std::string* error);
+  // When precomputedSha256 is a valid 64-char lowercase hex SHA-256 matching
+  // kExpectedExeSha256, skips full-file disk hashing.
+  bool Initialize(const std::wstring& exePath, std::string* error,
+                  const char* precomputedSha256 = nullptr);
   bool Ready() const { return m_ready; }
+  bool HasAccessScopeEndConflict() const { return m_accessScopeEndConflict; }
   const std::string& Error() const { return m_error; }
   const std::string& Hash() const { return m_hash; }
   uint8_t* Base() const { return m_base; }
@@ -78,6 +82,7 @@ class Game {
   uint8_t* m_base = nullptr;
   void* m_allocator = nullptr;
   bool m_ready = false;
+  bool m_accessScopeEndConflict = false;
   uint64_t m_frame = 0;
   std::string m_error;
   std::string m_hash;

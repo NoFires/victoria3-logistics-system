@@ -97,5 +97,132 @@ int main(){
   require(!ValidateNativeArrowLeases([&](auto a,auto b,auto c){return stale.Read(a,b,c);},
     base,0x70000,{lease},[&]{return ++checks==1;},&error),"world replaced before commit cannot recover");
   auto empty=good;require(check(empty,{}),"unused pool can enter a fresh world with unchanged graphics");
-  std::puts("PASS: current native asset membership, retained pool resources, bounds, mutation and stale-world recovery rejection");
+
+  // Extended Wave-1 coverage:
+  // 1) Multi-reset permanent retirement until the entire 8,192 lifetime cap is exhausted,
+  //    ensuring retired &slot.path storage stays alive/unoverwritten, empty/unregistered slots
+  //    do not consume lifetime quota, and remaining quota 0 degrades gracefully with zero uploads.
+  {
+    struct Slot {
+      bool arrow = false;
+      std::shared_ptr<int> path = std::make_shared<int>(42);
+    };
+    RetiredArrowSlots<Slot> retired;
+    RibbonCache cache;
+    std::vector<std::weak_ptr<int>> retained;
+    std::vector<const std::shared_ptr<int>*> stableAddresses;
+
+    // Null slots and arrow==false slots must NOT consume any of the 8,192 lifetime quota.
+    {
+      std::vector<std::unique_ptr<Slot>> inert(5);
+      inert[0] = std::make_unique<Slot>();  // arrow == false
+      inert[2] = std::make_unique<Slot>();  // arrow == false
+      retired.Retire(inert, cache);
+      require(inert.empty() && retired.CanUse(8191) && !retired.CanUse(8192),
+              "empty or unregistered slots do not consume 8192 lifetime quota");
+    }
+
+    // Retire 8,192 registered slots across 4 device resets (2,048 per reset).
+    for (int reset = 0; reset < 4; ++reset) {
+      std::vector<std::unique_ptr<Slot>> active;
+      active.reserve(2048);
+      for (int i = 0; i < 2048; ++i) {
+        auto s = std::make_unique<Slot>();
+        s->arrow = true;
+        *s->path = reset * 10000 + i;
+        retained.push_back(s->path);
+        stableAddresses.push_back(&s->path);
+        active.push_back(std::move(s));
+      }
+      retired.Retire(active, cache);
+      require(active.empty(), "Retire drains active vector on every device reset");
+      const size_t expectedRemaining = 8192u - size_t(reset + 1) * 2048u;
+      if (expectedRemaining > 0) {
+        require(retired.CanUse(expectedRemaining - 1) && !retired.CanUse(expectedRemaining),
+                "remaining quota decreases permanently by exact retired slot count");
+      } else {
+        require(!retired.CanUse(0), "8192 retired slots completely exhaust lifetime quota");
+      }
+    }
+
+    // All 8,192 retired slots remain permanently alive at their original stable addresses.
+    require(retained.size() == 8192 && stableAddresses.size() == 8192,
+            "tracked all 8192 retired slots");
+    for (size_t i = 0; i < retained.size(); ++i) {
+      auto locked = retained[i].lock();
+      require(locked && locked == *stableAddresses[i],
+              "every retired slot preserves stable &path lifetime across full exhaustion");
+    }
+
+    // With 0 remaining quota, RibbonCache gracefully drops new geometry at 16/frame without uploads.
+    RibbonBatch postExhaust;
+    for (int i = 0; i < 20; ++i) {
+      postExhaust.push_back(MakeRibbon("ironroadBuildingOutput",
+          {{float(i),0,0},{float(i),0,0},{float(i+1),0,1},{float(i+1),0,1}}));
+    }
+    cache.Request(PrepareRibbonBatch(postExhaust));
+    unsigned uploads = 0;
+    cache.Pump(1, [&](size_t, const auto&) { ++uploads; return true; }, [] { return 0.0; });
+    require(uploads == 0 && cache.Active().empty() && cache.Dropped() == 16 && cache.Pending() == 4,
+            "exhausted quota drops 16/frame cleanly with zero uploads");
+    cache.Pump(2, [&](size_t, const auto&) { ++uploads; return true; }, [] { return 0.0; });
+    require(uploads == 0 && cache.Active().empty() && cache.Dropped() == 20 && cache.Pending() == 0,
+            "exhausted quota finishes dropping remaining entries on next frame");
+  }
+
+  // 2) Multi-style cross-save validation covering BOTH SSO short key (<16 chars) and heap key (>=16 chars),
+  //    plus negative checks for non-ironroad prefix, ambiguous style mapping, and missing secondary asset.
+  {
+    const uint64_t type2 = 0x11000, arrow2 = 0x21000, path2 = 0x31000;
+    NativeArrowLease ssoLease{"ironroadRed", arrow2, type2, path2, 0x41000, 0x51000, 0x61000};
+    Memory multi = good;
+    // Place second style ("ironroadRed", length 11, SSO capacity 15) in asset table slot 1.
+    const uint64_t slot1 = 0x80000 + 0x30;
+    multi.Put<uint8_t>(slot1 + 0x04, 1);
+    for (size_t i = 0; i <= ssoLease.style.size(); ++i) {
+      multi.Put<uint8_t>(slot1 + 0x08 + i, i == ssoLease.style.size() ? 0 : ssoLease.style[i]);
+    }
+    multi.Put<uint64_t>(slot1 + 0x18, ssoLease.style.size());
+    multi.Put<uint64_t>(slot1 + 0x20, 15);
+    multi.Put<uint64_t>(slot1 + 0x28, type2);
+
+    multi.Put<uint64_t>(type2, base + ProfileValue(0x04acd9b0, 0x04af8498));
+    multi.Put<uint64_t>(type2 + 0x38, 0xa1000);
+    multi.Put<uint32_t>(type2 + 0x40, 1);
+    multi.Put<uint32_t>(type2 + 0x44, 1);
+    multi.Put<uint64_t>(type2 + 0x48, allocator);
+    multi.Zero(0xa1000, 0x48);
+    multi.Put<uint64_t>(0xa1000, arrow2);
+
+    multi.Put<uint64_t>(arrow2, base + ProfileValue(0x048fec70, 0x04929670));
+    multi.Put<uint64_t>(arrow2 + 0x50, type2);
+    multi.Put<uint64_t>(arrow2 + 0x60, ssoLease.constant);
+    multi.Put<uint64_t>(arrow2 + 0x68, ssoLease.vertex);
+    multi.Put<uint64_t>(arrow2 + 0x70, path2);
+    multi.Put<uint64_t>(path2 + 0x10, ssoLease.points);
+    multi.Put<uint32_t>(path2 + 0x18, 4096);
+    multi.Put<uint32_t>(path2 + 0x1c, 4);
+    multi.Put<uint64_t>(path2 + 0x20, allocator);
+
+    require(check(multi, {lease, ssoLease}),
+            "multi-style pool with both heap key and SSO key validates cleanly");
+
+    // Non-ironroad style prefix must be rejected.
+    NativeArrowLease badPrefix = ssoLease;
+    badPrefix.style = "supplyRouteArrow";
+    require(!check(multi, {lease, badPrefix}), "non-ironroad style lease rejected");
+
+    // Ambiguous style mapping (same style pointing to two different type addresses) rejected.
+    NativeArrowLease ambiguous = ssoLease;
+    ambiguous.style = lease.style;
+    require(!check(multi, {lease, ambiguous}), "ambiguous style-to-type mapping rejected");
+
+    // Removing the SSO asset entry fails multi-style validation.
+    Memory missingSecond = multi;
+    missingSecond.Put<uint8_t>(slot1 + 0x04, 0);
+    require(!check(missingSecond, {lease, ssoLease}),
+            "removal of secondary style asset rejects entire pool recovery");
+  }
+
+  std::puts("PASS: current native asset membership, retained pool resources, bounds, mutation, stale-world recovery, 8192 exhaustion, and multi-style SSO/heap validation");
 }

@@ -1,11 +1,15 @@
 # Build the Ironroad loader DLL (or V3ModFramework plugin) with the MSYS2 UCRT64 toolchain.
-# Usage:  powershell -ExecutionPolicy Bypass -File native\build.ps1 [-Plugin] [-Clean] [-Toolchain <bin>]
+# Usage:  powershell -ExecutionPolicy Bypass -File native\build.ps1 [-Plugin] [-FrameworkDirName V3Performance] [-Clean] [-Toolchain <bin>]
 param([switch]$Clean, [switch]$ResourcesOnly, [switch]$Offline, [switch]$Plugin,
       [ValidateSet('1.15.1','1.15.3')][string]$Profile = '1.15.3',
       [string]$PluginVersion = '0.1.1',
+      [string]$FrameworkDirName = 'V3Performance',
       [string]$Toolchain = $env:V3_TOOLCHAIN)
 
 $ErrorActionPreference = 'Stop'
+if ($FrameworkDirName -notmatch '^[A-Za-z0-9._-]+$' -or $FrameworkDirName -in @('.', '..')) {
+  throw "Invalid -FrameworkDirName: '$FrameworkDirName' (expected ^[A-Za-z0-9._-]+$, excluding '.' and '..')"
+}
 $here = $PSScriptRoot
 $root = Split-Path -Parent $here
 # Capture the host Python before prepending MSYS2 to PATH (MSYS2 may ship its own python.exe).
@@ -62,14 +66,15 @@ $cxxflags = @(
   '-ffunction-sections', '-fdata-sections',
   '-DUNICODE', '-D_UNICODE', '-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX',
   '-D_CRT_SECURE_NO_WARNINGS', '-D_WIN32_WINNT=0x0A00',
-  "-I$here\src", "-I$here\third_party\imgui", "-I$here\third_party\imgui\backends"
+  "-I$here\src", "-I$here\third_party\imgui", "-I$here\third_party\imgui\backends",
+  "-I$here\third_party\v3mf", "-I$here\third_party\v3mf\sdk"
 )
 if ($Plugin) {
   # Use a generated header via -include so FREIGHT_PLUGIN_VERSION is a valid C string literal
   # identically under both Windows PowerShell 5.1 and PowerShell 7+ (no quote-stripping mismatch).
   $pluginVerHeader = Join-Path $build 'freight_plugin_version.h'
   [IO.File]::WriteAllText($pluginVerHeader, "#pragma once`n#define FREIGHT_PLUGIN_VERSION `"$PluginVersion`"`n", [Text.UTF8Encoding]::new($false))
-  $cxxflags += @('-DFREIGHT_V3MF_PLUGIN', '-include', $pluginVerHeader, "-I$here\third_party\v3mf")
+  $cxxflags += @('-DFREIGHT_V3MF_PLUGIN', '-include', $pluginVerHeader)
 } else {
   $cxxflags += "-I$here\third_party\minhook"
 }
@@ -79,15 +84,15 @@ $objects = @()
 
 function Compile-Cxx($src, $obj) {
   if ($ResourcesOnly) {
-    $headerFiles = @(Get-ChildItem (Join-Path $here 'src') -Filter '*.h')
+    $headerFiles = @(Get-ChildItem (Join-Path $here 'src') -File | Where-Object { $_.Extension -in @('.h', '.hpp') })
     $v3mfHeaderDir = Join-Path $here 'third_party\v3mf'
     if (Test-Path -LiteralPath $v3mfHeaderDir) {
-      $headerFiles += @(Get-ChildItem $v3mfHeaderDir -Filter '*.h')
+      $headerFiles += @(Get-ChildItem $v3mfHeaderDir -Recurse -File | Where-Object { $_.Extension -in @('.h', '.hpp') })
     }
     $newestHeader = $headerFiles | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
     if (-not (Test-Path -LiteralPath $obj) -or
         (Get-Item -LiteralPath $obj).LastWriteTimeUtc -lt (Get-Item -LiteralPath $src).LastWriteTimeUtc -or
-        (Get-Item -LiteralPath $obj).LastWriteTimeUtc -lt $newestHeader.LastWriteTimeUtc) {
+        ($newestHeader -and (Get-Item -LiteralPath $obj).LastWriteTimeUtc -lt $newestHeader.LastWriteTimeUtc)) {
       throw "Stale object; run a full build first: $obj"
     }
     $script:objects += $obj
@@ -112,25 +117,28 @@ function Compile-C($src, $obj) {
   $script:objects += $obj
 }
 
-Compile-Cxx "$here\src\dllmain.cpp"      "$build\dllmain.o"
-Compile-Cxx "$here\src\log.cpp"          "$build\log.o"
-Compile-Cxx "$here\src\util.cpp"         "$build\util.o"
-Compile-Cxx "$here\src\game.cpp"         "$build\game.o"
-Compile-Cxx "$here\src\embedded_assets.cpp" "$build\embedded_assets.o"
-Compile-Cxx "$here\src\native_gui.cpp" "$build\native_gui.o"
-Compile-Cxx "$here\src\route_data.cpp"   "$build\route_data.o"
-Compile-Cxx "$here\src\dev_snapshot.cpp" "$build\dev_snapshot.o"
-Compile-Cxx "$here\src\variable_probe.cpp" "$build\variable_probe.o"
-Compile-Cxx "$here\src\freight.cpp"      "$build\freight.o"
-Compile-Cxx "$here\src\freight_engine.cpp" "$build\freight_engine.o"
-Compile-Cxx "$here\src\native_trade_view.cpp" "$build\native_trade_view.o"
-Compile-Cxx "$here\src\freight_worker.cpp" "$build\freight_worker.o"
-Compile-Cxx "$here\src\preview_worker.cpp" "$build\preview_worker.o"
-Compile-Cxx "$here\src\logistics_ui.cpp" "$build\logistics_ui.o"
+Compile-Cxx "$here\src\dllmain.cpp"               "$build\dllmain.o"
+Compile-Cxx "$here\src\log.cpp"                   "$build\log.o"
+Compile-Cxx "$here\src\util.cpp"                  "$build\util.o"
+Compile-Cxx "$here\src\game.cpp"                  "$build\game.o"
+Compile-Cxx "$here\src\embedded_assets.cpp"       "$build\embedded_assets.o"
+Compile-Cxx "$here\src\native_gui.cpp"            "$build\native_gui.o"
+Compile-Cxx "$here\src\route_data.cpp"            "$build\route_data.o"
+Compile-Cxx "$here\src\dev_snapshot.cpp"          "$build\dev_snapshot.o"
+Compile-Cxx "$here\src\variable_probe.cpp"        "$build\variable_probe.o"
+Compile-Cxx "$here\src\freight.cpp"               "$build\freight.o"
+Compile-Cxx "$here\src\freight_engine.cpp"        "$build\freight_engine.o"
+Compile-Cxx "$here\src\native_trade_view.cpp"     "$build\native_trade_view.o"
+Compile-Cxx "$here\src\freight_worker.cpp"        "$build\freight_worker.o"
+Compile-Cxx "$here\src\preview_worker.cpp"        "$build\preview_worker.o"
+Compile-Cxx "$here\src\logistics_ui.cpp"          "$build\logistics_ui.o"
 Compile-Cxx "$here\src\native_logistics_sort.cpp" "$build\native_logistics_sort.o"
-Compile-Cxx "$here\src\logistics_session.cpp" "$build\logistics_session.o"
-Compile-Cxx "$here\src\logistics_panel.cpp" "$build\logistics_panel.o"
-Compile-Cxx "$here\src\overlay.cpp"      "$build\overlay.o"
+Compile-Cxx "$here\src\logistics_session.cpp"     "$build\logistics_session.o"
+Compile-Cxx "$here\src\logistics_panel.cpp"       "$build\logistics_panel.o"
+Compile-Cxx "$here\src\gfx_host_adapter.cpp"      "$build\gfx_host_adapter.o"
+Compile-Cxx "$here\src\map_overlay_adapter.cpp"   "$build\map_overlay_adapter.o"
+Compile-Cxx "$here\src\v3mf_config_bridge.cpp"    "$build\v3mf_config_bridge.o"
+Compile-Cxx "$here\src\overlay.cpp"               "$build\overlay.o"
 Compile-Cxx "$here\third_party\imgui\imgui.cpp"         "$build\imgui.o"
 Compile-Cxx "$here\third_party\imgui\imgui_draw.cpp"    "$build\imgui_draw.o"
 Compile-Cxx "$here\third_party\imgui\imgui_tables.cpp"  "$build\imgui_tables.o"
@@ -153,7 +161,7 @@ if ($LASTEXITCODE -ne 0) { throw 'embedded resource compilation failed' }
 $objects += (Join-Path $build 'embedded_resources.o')
 
 if ($Plugin) {
-  $pluginDir = Join-Path $dist 'V3Performance\plugins\v3_freight'
+  $pluginDir = Join-Path $dist "$FrameworkDirName\plugins\v3_freight"
   New-Item -ItemType Directory -Force $pluginDir | Out-Null
   $out = Join-Path $pluginDir 'v3_freight.dll'
   Write-Host "LINK $out"
@@ -174,19 +182,22 @@ if ($Plugin) {
   }
   $gameBuilds = if ($Profile -eq '1.15.3') { 'release/1.15.3;6b0d428d-612f000' } else { 'release/1.15.1' }
   $manifest = [ordered]@{
-    schema_version  = 1
-    id              = 'v3_freight'
-    name            = 'V3 Freight Logistics'
-    version         = $PluginVersion
-    author          = 'NoFires'
-    description     = 'Victoria 3 freight logistics plugin for V3ModFramework'
-    dll             = 'v3_freight.dll'
-    dll_sha256      = $sha
-    min_api_version = 1
-    # Keep comma-separated string for V3MF v1 host compatibility (parse_plugin_json skips JSON arrays).
-    capabilities    = 'hook,gfx'
-    game_builds     = $gameBuilds
-    load_order      = 200
+    schema_version        = 1
+    id                    = 'v3_freight'
+    name                  = 'V3 Freight Logistics'
+    version               = $PluginVersion
+    author                = 'NoFires'
+    description           = 'Victoria 3 freight logistics plugin for V3ModFramework'
+    dll                   = 'v3_freight.dll'
+    dll_sha256            = $sha
+    min_api_version       = 2
+    early_init            = $true
+    require_build         = $true
+    capabilities          = @('hook', 'gfx', 'config', 'content')
+    dependencies          = @()
+    optional_dependencies = @('v3_memory', 'v3_simulation', 'v3_rendering')
+    game_builds           = $gameBuilds
+    load_order            = 200
   }
   $manifestJson = ($manifest | ConvertTo-Json -Depth 4).Replace("`r`n", "`n") + "`n"
   $utf8NoBom = [Text.UTF8Encoding]::new($false)

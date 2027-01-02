@@ -45,6 +45,16 @@ public:
         const char *s = V3MF_HAS(api_, game_build_id) ? api_->game_build_id() : "";
         return s ? s : "";
     }
+    [[nodiscard]] std::string_view exe_sha256() const noexcept {
+        const char *s = V3MF_HAS(api_, exe_sha256) ? api_->exe_sha256() : "";
+        return s ? s : "";
+    }
+    [[nodiscard]] uint64_t exe_size() const noexcept {
+        return V3MF_HAS(api_, exe_size) ? api_->exe_size() : 0;
+    }
+    [[nodiscard]] bool is_early_init_phase() const noexcept {
+        return V3MF_HAS(api_, is_early_init_phase) && api_->is_early_init_phase();
+    }
     [[nodiscard]] std::string_view game_dir() const noexcept {
         const char *s = V3MF_HAS(api_, game_dir_utf8) ? api_->game_dir_utf8() : "";
         return s ? s : "";
@@ -110,6 +120,23 @@ public:
         return V3MF_HAS(api_, unhook) ? api_->unhook(target) : V3MF_EFAIL;
     }
 
+    [[nodiscard]] int query_hook(const void *target, V3MF_HookInfo &info) const noexcept {
+        info.struct_size = sizeof(info);
+        return V3MF_HAS(api_, query_hook) ? api_->query_hook(target, &info) : V3MF_EFAIL;
+    }
+
+    [[nodiscard]] int enum_hooks(v3mf_enum_hook_fn fn, void *user = nullptr) const noexcept {
+        return V3MF_HAS(api_, enum_hooks) ? api_->enum_hooks(fn, user) : V3MF_EFAIL;
+    }
+
+    [[nodiscard]] int subscribe_hook(const void *target, v3mf_event_fn fn, void *user = nullptr) const noexcept {
+        return V3MF_HAS(api_, subscribe_hook) ? api_->subscribe_hook(target, fn, user) : V3MF_EFAIL;
+    }
+
+    [[nodiscard]] int unsubscribe_hook(const void *target, v3mf_event_fn fn, void *user = nullptr) const noexcept {
+        return V3MF_HAS(api_, unsubscribe_hook) ? api_->unsubscribe_hook(target, fn, user) : V3MF_EFAIL;
+    }
+
     [[nodiscard]] int register_command(const char *name, const char *help, v3mf_command_fn fn, void *user = nullptr) const noexcept {
         return V3MF_HAS(api_, register_command) ? api_->register_command(name, help, fn, user) : V3MF_EFAIL;
     }
@@ -134,6 +161,12 @@ public:
     [[nodiscard]] const ServiceT *get_service(const char *service_name) const noexcept {
         if (!V3MF_HAS(api_, get_service)) return nullptr;
         return static_cast<const ServiceT *>(api_->get_service(service_name));
+    }
+
+    template <typename ServiceT>
+    [[nodiscard]] const ServiceT *get_service_from(const char *id, const char *name) const noexcept {
+        if (!V3MF_HAS(api_, get_service_from)) return nullptr;
+        return static_cast<const ServiceT *>(api_->get_service_from(id, name));
     }
 
     template <typename ServiceT>

@@ -2,6 +2,7 @@
 #include <windows.h>
 #include "stored_zip.h"
 #include "util.h"
+#include <atomic>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -38,11 +39,15 @@ inline bool EqualsIgnoreCaseW(std::wstring_view a,std::wstring_view b) {
   return true;
 }
 inline void WriteResourceFile(const std::wstring& path,const std::vector<uint8_t>& bytes) {
-  std::filesystem::create_directories(std::filesystem::path(path).parent_path());
-  const auto temporary=path+L".tmp-"+std::to_wstring(GetCurrentProcessId());
+  const auto parent=std::filesystem::path(path).parent_path();
+  if(!parent.empty())std::filesystem::create_directories(parent);
+  static std::atomic<uint64_t> s_tempSeq{0};
+  const auto temporary=path+L".tmp-"+std::to_wstring(GetCurrentProcessId())+L"-"+
+      std::to_wstring(s_tempSeq.fetch_add(1u,std::memory_order_relaxed)+1u);
   const auto file=CreateFileW(temporary.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
   DWORD written=0;
-  bool ok=file!=INVALID_HANDLE_VALUE && WriteFile(file,bytes.data(),DWORD(bytes.size()),&written,nullptr) && written==bytes.size();
+  bool ok=file!=INVALID_HANDLE_VALUE &&
+      (bytes.empty() || (WriteFile(file,bytes.data(),DWORD(bytes.size()),&written,nullptr) && written==bytes.size()));
   if(file!=INVALID_HANDLE_VALUE)CloseHandle(file);
   if(ok)ok=MoveFileExW(temporary.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;
   if(!ok){DeleteFileW(temporary.c_str());throw std::runtime_error("cannot write freight resource: "+Narrow(path));}

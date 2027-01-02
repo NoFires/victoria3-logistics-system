@@ -1,12 +1,18 @@
-"""Test deployment and proxy conflicts with sandbox files only."""
+"""Test standalone and V3MF v2 plugin deployment, rollback, and conflict handling with sandbox files only."""
 import ctypes
 from ctypes import wintypes as w
+import hashlib
+import json
 from pathlib import Path
 import os
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest().lower()
 
 
 def _lock_file(path: Path, share_mode: int):
@@ -18,6 +24,170 @@ def _lock_file(path: Path, share_mode: int):
     handle = kernel.CreateFileW(str(path), 0x80000000, share_mode, None, 3, 0x80, None)
     assert handle not in (0, w.HANDLE(-1).value), f"CreateFileW failed: {ctypes.get_last_error()}"
     return kernel, handle
+
+
+def _make_plugin_manifest(dll_bytes: bytes, version: str = "0.1.1") -> bytes:
+    obj = {
+        "schema_version": 1,
+        "id": "v3_freight",
+        "name": "V3 Freight Logistics",
+        "version": version,
+        "author": "NoFires",
+        "description": "Victoria 3 freight logistics plugin for V3ModFramework",
+        "dll": "v3_freight.dll",
+        "dll_sha256": _sha256(dll_bytes),
+        "min_api_version": 2,
+        "early_init": True,
+        "require_build": True,
+        "capabilities": ["hook", "gfx", "config", "content"],
+        "dependencies": [],
+        "optional_dependencies": ["v3_memory", "v3_simulation", "v3_rendering"],
+        "game_builds": "release/1.15.3;6b0d428d-612f000",
+        "load_order": 200,
+    }
+    return (json.dumps(obj, indent=2) + "\n").encode("utf-8")
+
+
+def _test_plugin_deployment(repo: Path, script: Path, game: Path, binary: Path, env: dict, core: bytes):
+    def deploy(*args, succeeds=True):
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-File", str(script), "-GameRoot", str(game), *args],
+            capture_output=True, timeout=20, env=env,
+        )
+        assert (result.returncode == 0) == succeeds, result.stdout + result.stderr
+        return result
+
+    # Invalid -FrameworkDirName rejected (including '.' and '..' path traversal).
+    deploy("-Plugin", "-FrameworkDirName", ".", succeeds=False)
+    deploy("-Plugin", "-FrameworkDirName", "..", succeeds=False)
+    deploy("-Plugin", "-FrameworkDirName", "../evil", succeeds=False)
+    deploy("-Plugin", "-FrameworkDirName", "V3 Perf", succeeds=False)
+    assert not (game / "plugins").exists()
+
+    # Host version.dll and sibling plugins must NEVER be touched by -Plugin.
+    host_version = binary / "version.dll"
+    host_version_bytes = b"V3Performance bundled host version.dll"
+    host_version.write_bytes(host_version_bytes)
+    sibling_dir = binary / "V3Performance/plugins/other_mod"
+    sibling_dir.mkdir(parents=True, exist_ok=True)
+    sibling_dll = sibling_dir / "other_mod.dll"
+    sibling_dll.write_bytes(b"other plugin payload")
+
+    # Missing dist-plugin fails cleanly.
+    deploy("-Plugin", succeeds=False)
+
+    # Prepare dist-plugin/V3Performance/plugins/v3_freight.
+    dist_plugin = repo / "dist-plugin/V3Performance/plugins/v3_freight"
+    dist_plugin.mkdir(parents=True, exist_ok=True)
+    plugin_dll_v1 = b"MZ\0" + core + b"plugin-v1"
+    manifest_v1 = _make_plugin_manifest(plugin_dll_v1, "0.1.1")
+    lic_v1 = b"MIT License v1\n"
+    notices_v1 = b"Third Party Notices v1\n"
+    (dist_plugin / "v3_freight.dll").write_bytes(plugin_dll_v1)
+    (dist_plugin / "plugin.json").write_bytes(manifest_v1)
+    (dist_plugin / "LICENSE").write_bytes(lic_v1)
+    (dist_plugin / "THIRD_PARTY_NOTICES.txt").write_bytes(notices_v1)
+
+    # Tampered dll_sha256 in plugin.json must be refused with zero files written.
+    bad_manifest = _make_plugin_manifest(plugin_dll_v1 + b"tampered", "0.1.1")
+    (dist_plugin / "plugin.json").write_bytes(bad_manifest)
+    target_dir = binary / "V3Performance/plugins/v3_freight"
+    deploy("-Plugin", succeeds=False)
+    assert not target_dir.exists()
+    (dist_plugin / "plugin.json").write_bytes(manifest_v1)
+
+    # Foreign v3_freight.dll at target blocks both install and uninstall.
+    target_dir.mkdir(parents=True, exist_ok=True)
+    (target_dir / "v3_freight.dll").write_bytes(b"MZ\0foreign non-freight dll")
+    deploy("-Plugin", succeeds=False)
+    deploy("-Plugin", "-Uninstall", succeeds=False)
+    assert (target_dir / "v3_freight.dll").read_bytes() == b"MZ\0foreign non-freight dll"
+    (target_dir / "v3_freight.dll").unlink()
+
+    # Clean install of 4 managed files.
+    deploy("-Plugin")
+    assert (target_dir / "v3_freight.dll").read_bytes() == plugin_dll_v1
+    assert (target_dir / "plugin.json").read_bytes() == manifest_v1
+    assert (target_dir / "LICENSE").read_bytes() == lic_v1
+    assert (target_dir / "THIRD_PARTY_NOTICES.txt").read_bytes() == notices_v1
+    assert host_version.read_bytes() == host_version_bytes
+    assert sibling_dll.read_bytes() == b"other plugin payload"
+
+    # Populate user configuration, editable resources, state checkpoints, markers, and logs.
+    user_files = {
+        target_dir / "freight.ini": b"economy_beta=0\neconomy_settle=0\n",
+        target_dir / "assets/gfx/custom.shader": b"// player shader tweak\n",
+        target_dir / "native-gui/gui/custom.gui": b"# player gui tweak\n",
+        target_dir / "data/positions.txt": b"state_pos=1\n",
+        target_dir / "state/world_abc/latest.ptr": b"week=42\n",
+        target_dir / ".legacy_migrated": b"migrated\n",
+        target_dir / ".v3mf_config_seeded": b"seeded\n",
+        target_dir / "freight.log": b"log line\n",
+    }
+    for path, content in user_files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+    # Upgrade to v2 and verify user files, host version.dll, and sibling plugins stay intact.
+    plugin_dll_v2 = b"MZ\0" + core + b"plugin-v2"
+    manifest_v2 = _make_plugin_manifest(plugin_dll_v2, "0.2.0")
+    lic_v2 = b"MIT License v2\n"
+    notices_v2 = b"Third Party Notices v2\n"
+    (dist_plugin / "v3_freight.dll").write_bytes(plugin_dll_v2)
+    (dist_plugin / "plugin.json").write_bytes(manifest_v2)
+    (dist_plugin / "LICENSE").write_bytes(lic_v2)
+    (dist_plugin / "THIRD_PARTY_NOTICES.txt").write_bytes(notices_v2)
+    deploy("-Plugin")
+    assert (target_dir / "v3_freight.dll").read_bytes() == plugin_dll_v2
+    assert (target_dir / "plugin.json").read_bytes() == manifest_v2
+    assert (target_dir / "LICENSE").read_bytes() == lic_v2
+    assert (target_dir / "THIRD_PARTY_NOTICES.txt").read_bytes() == notices_v2
+    for path, content in user_files.items():
+        assert path.read_bytes() == content, f"user file altered during upgrade: {path}"
+    assert host_version.read_bytes() == host_version_bytes
+    assert sibling_dll.read_bytes() == b"other plugin payload"
+
+    # Transactional rollback on locked plugin.json during v3 upgrade restores all 4 v2 files.
+    plugin_dll_v3 = b"MZ\0" + core + b"plugin-v3"
+    manifest_v3 = _make_plugin_manifest(plugin_dll_v3, "0.3.0")
+    (dist_plugin / "v3_freight.dll").write_bytes(plugin_dll_v3)
+    (dist_plugin / "plugin.json").write_bytes(manifest_v3)
+    (dist_plugin / "LICENSE").write_bytes(b"MIT License v3\n")
+    (dist_plugin / "THIRD_PARTY_NOTICES.txt").write_bytes(b"Third Party Notices v3\n")
+    kernel, handle = _lock_file(target_dir / "plugin.json", 1)  # FILE_SHARE_READ: readable, replace blocked
+    try:
+        deploy("-Plugin", succeeds=False)
+        assert (target_dir / "v3_freight.dll").read_bytes() == plugin_dll_v2
+        assert (target_dir / "plugin.json").read_bytes() == manifest_v2
+        assert (target_dir / "LICENSE").read_bytes() == lic_v2
+        assert (target_dir / "THIRD_PARTY_NOTICES.txt").read_bytes() == notices_v2
+        for path, content in user_files.items():
+            assert path.read_bytes() == content
+    finally:
+        kernel.CloseHandle(handle)
+    assert not list(target_dir.glob("*.ironroad-rollback-*"))
+
+    # Uninstall removes ONLY the 4 managed files and preserves all user files, host, and siblings.
+    deploy("-Plugin", "-Uninstall")
+    for name in ("v3_freight.dll", "plugin.json", "LICENSE", "THIRD_PARTY_NOTICES.txt"):
+        assert not (target_dir / name).exists(), f"managed file not removed: {name}"
+    for path, content in user_files.items():
+        assert path.read_bytes() == content, f"user file deleted on uninstall: {path}"
+    assert host_version.read_bytes() == host_version_bytes
+    assert sibling_dll.read_bytes() == b"other plugin payload"
+
+    # Next-phase directory switch: -FrameworkDirName V3ModFramework install + uninstall.
+    v3mf_dir = binary / "V3ModFramework/plugins/v3_freight"
+    deploy("-Plugin", "-FrameworkDirName", "V3ModFramework")
+    assert (v3mf_dir / "v3_freight.dll").read_bytes() == plugin_dll_v3
+    assert (v3mf_dir / "plugin.json").read_bytes() == manifest_v3
+    (v3mf_dir / "freight.ini").write_bytes(b"economy_beta=0\n")
+    deploy("-Plugin", "-FrameworkDirName", "V3ModFramework", "-Uninstall")
+    for name in ("v3_freight.dll", "plugin.json", "LICENSE", "THIRD_PARTY_NOTICES.txt"):
+        assert not (v3mf_dir / name).exists()
+    assert (v3mf_dir / "freight.ini").read_bytes() == b"economy_beta=0\n"
+    assert host_version.read_bytes() == host_version_bytes
 
 
 def run():
@@ -172,7 +342,10 @@ def run():
             saved.replace(blocked)
             assert payload.read_bytes() == updated_core and dll.read_bytes() == large_proxy
         assert ini.read_bytes() == b"keep=1"
-        print("PASS sandbox deployment: install, upgrade, uninstall, backup restoration, config retention, foreign DLL refusal, >1MiB marker, rollback, post-install hash rollback, SHA-256 fallback")
+
+        # V3MF v2 plugin deployment sandbox suite (V3Performance + V3ModFramework).
+        _test_plugin_deployment(repo, script, game, binary, env, core)
+        print("PASS sandbox deployment: standalone + V3MF v2 plugin install, upgrade, uninstall, rollback, user-file preservation, V3ModFramework switch")
 
 
 if __name__ == "__main__":

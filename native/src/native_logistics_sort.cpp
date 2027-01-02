@@ -5,6 +5,7 @@
 #include "market_panel.h"
 #include "state_panel.h"
 #include "hook_backend.h"
+#include "v3mf_plugin.h"
 #include <windows.h>
 #include <atomic>
 #include <algorithm>
@@ -26,6 +27,14 @@ using Clone=void*(__fastcall*)(void*,void*);
 using Refresh=void(__fastcall*)(void*);
 Sort originalSort=nullptr;
 Quantity originalMarketQuantity=nullptr,originalStateQuantity=nullptr;
+template<class Fn>
+inline Fn LoadHookSlotAcquire(Fn* slot) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+  return __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+#else
+  return std::atomic_ref<Fn>(*slot).load(std::memory_order_acquire);
+#endif
+}
 Find findSort=nullptr;Register registerSort=nullptr;
 Refresh refreshSort=nullptr;
 uint8_t* module=nullptr;
@@ -119,7 +128,9 @@ bool RefreshCurrentSorter(uintptr_t sorter,const std::shared_ptr<const NativeLog
   Scope scope{};scope.values=values;
   if(!values || !Owner(sorter,scope) || scope.kind!=values->kind ||
       scope.id!=(scope.kind==FreightViewKind::Market?values->market:values->state) || !CurrentRows(sorter,scope))return false;
-  refreshSort(reinterpret_cast<void*>(sorter));return true;
+  refreshSort(reinterpret_cast<void*>(sorter));
+  v3::v3mf_bridge::NotifyGuiDirty();
+  return true;
 }
 bool Alias(void* sorter,const SsoKey* key){
   auto* registry=static_cast<uint8_t*>(sorter)+0x50;
@@ -143,40 +154,65 @@ bool Alias(void* sorter,const SsoKey* key){
   return findSort(registry,key)!=nullptr;
 }
 void __fastcall SortThunk(void* sorter,const SsoKey* key){
-  struct Restore {const Scope* previous;~Restore(){active=previous;}} restore{active};
+  struct Restore {const Scope* previous;~Restore() noexcept {active=previous;}} restore{active};
   active=nullptr;
+  const Sort orig=LoadHookSlotAcquire(&originalSort);
   Scope scope{};
-  if(!CustomKey(key) || !Owner(reinterpret_cast<uintptr_t>(sorter),scope) || !Alias(sorter,key)){
-    originalSort(sorter,key);return;
+  bool customReady=false;
+  try {
+    if(CustomKey(key) && Owner(reinterpret_cast<uintptr_t>(sorter),scope) && Alias(sorter,key)){
+      scope.values=published.load();
+      if(scope.values && (scope.values->kind!=scope.kind ||
+          (scope.kind==FreightViewKind::Market?scope.values->market:scope.values->state)!=scope.id ||
+          !CurrentRows(reinterpret_cast<uintptr_t>(sorter),scope)))scope.values.reset();
+      customReady=true;
+    }
+  } catch (...) {
+    scope.values.reset();
+    customReady=false;
   }
-  scope.values=published.load();
-  if(scope.values && (scope.values->kind!=scope.kind ||
-      (scope.kind==FreightViewKind::Market?scope.values->market:scope.values->state)!=scope.id ||
-      !CurrentRows(reinterpret_cast<uintptr_t>(sorter),scope)))scope.values.reset();
-  active=&scope;
-  originalSort(sorter,key);
-  static std::atomic<unsigned> observations{0};
-  if(observations.fetch_add(1)<16){
-    std::vector<uint32_t> order;
-    const bool ready=scope.values && CurrentRows(reinterpret_cast<uintptr_t>(sorter),scope,&order);
-    const auto value=[&](uint32_t id){return scope.values->quantities[id];};
-    const bool ascending=ready && std::is_sorted(order.begin(),order.end(),[&](auto a,auto b){return value(a)<value(b);});
-    const bool descending=ready && std::is_sorted(order.begin(),order.end(),[&](auto a,auto b){return value(a)>value(b);});
-    V3_INFO("native logistics sort kind=%u id=%u ready=%d rows=%zu ascending=%d descending=%d world=%llu revision=%llu",
-        unsigned(scope.kind),scope.id,int(ready),order.size(),int(ascending),int(descending),
-        (unsigned long long)(ready?scope.values->world:0),(unsigned long long)(ready?scope.values->revision:0));
+  if(!orig)return;
+  if(customReady)active=&scope;
+  try {
+    orig(sorter,key);
+  } catch (...) {
+    return;
+  }
+  if(!customReady)return;
+  try {
+    static std::atomic<unsigned> observations{0};
+    if(observations.fetch_add(1)<16){
+      std::vector<uint32_t> order;
+      const bool ready=scope.values && CurrentRows(reinterpret_cast<uintptr_t>(sorter),scope,&order);
+      const auto value=[&](uint32_t id){return scope.values->quantities[id];};
+      const bool ascending=ready && std::is_sorted(order.begin(),order.end(),[&](auto a,auto b){return value(a)<value(b);});
+      const bool descending=ready && std::is_sorted(order.begin(),order.end(),[&](auto a,auto b){return value(a)>value(b);});
+      V3_INFO("native logistics sort kind=%u id=%u ready=%d rows=%zu ascending=%d descending=%d world=%llu revision=%llu",
+          unsigned(scope.kind),scope.id,int(ready),order.size(),int(ascending),int(descending),
+          (unsigned long long)(ready?scope.values->world:0),(unsigned long long)(ready?scope.values->revision:0));
+    }
+  } catch (...) {
   }
 }
-int64_t* QuantityValue(void* row,int64_t* output,Quantity original){
-  if(!active)return original(row,output);
-  uint32_t id=0;
-  // Unready payloads compare equal; the formal labels keep their own -- gate.
-  if(output)*output=active->values && Good(reinterpret_cast<uintptr_t>(row),*active,id)?
-      active->values->quantities[id]:0;
-  return output;
+int64_t* QuantityValue(void* row,int64_t* output,Quantity* originalSlot){
+  try {
+    const Scope* current=active;
+    if(!current){
+      const Quantity orig=LoadHookSlotAcquire(originalSlot);
+      return orig?orig(row,output):output;
+    }
+    uint32_t id=0;
+    // Unready payloads compare equal; the formal labels keep their own -- gate.
+    if(output)*output=current->values && Good(reinterpret_cast<uintptr_t>(row),*current,id)?
+        current->values->quantities[id]:0;
+    return output;
+  } catch (...) {
+    if(output)*output=0;
+    return output;
+  }
 }
-int64_t* __fastcall MarketQuantity(void* row,int64_t* output){return QuantityValue(row,output,originalMarketQuantity);}
-int64_t* __fastcall StateQuantity(void* row,int64_t* output){return QuantityValue(row,output,originalStateQuantity);}
+int64_t* __fastcall MarketQuantity(void* row,int64_t* output){return QuantityValue(row,output,&originalMarketQuantity);}
+int64_t* __fastcall StateQuantity(void* row,int64_t* output){return QuantityValue(row,output,&originalStateQuantity);}
 } // namespace
 void PublishNativeLogisticsSort(const LogisticsDocument* document){
   auto values=CopyNativeLogisticsSortValues(document);

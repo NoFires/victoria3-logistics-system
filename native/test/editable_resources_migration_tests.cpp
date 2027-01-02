@@ -1,10 +1,14 @@
 #include "editable_resources.h"
+#include "embedded_assets.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace v3;
@@ -37,6 +41,311 @@ static std::map<std::wstring, std::vector<uint8_t>> SnapshotTree(const fs::path&
   }
   return snap;
 }
+
+namespace {
+
+// Strict mock of PR #33 v3mf.vfs.v1 mirroring src/framework/src/vfs.c semantics.
+struct MockVfsState {
+  struct MountRec {
+    std::string path;
+    uint32_t flags = 0;
+    uint32_t mounted = 1;
+    uint64_t size = 0;
+  };
+  std::mutex mu;
+  std::map<std::string, MountRec> mounts;
+  int mountCalls = 0;
+  int unmountCalls = 0;
+  int queryCalls = 0;
+  int negCacheCalls = 0;
+  uint64_t negEpoch = 0;
+  std::string failMountId;
+  int failMountRc = V3MF_OK;
+  std::string reportUnmountedId;
+  bool servicePresent = true;
+  bool corruptStructSize = false;
+
+  void Reset() {
+    std::lock_guard<std::mutex> lock(mu);
+    mounts.clear();
+    mountCalls = 0;
+    unmountCalls = 0;
+    queryCalls = 0;
+    negCacheCalls = 0;
+    negEpoch = 0;
+    failMountId.clear();
+    failMountRc = V3MF_OK;
+    reportUnmountedId.clear();
+    servicePresent = true;
+    corruptStructSize = false;
+  }
+};
+
+MockVfsState g_mockVfs;
+
+int MockVfsMountMemory(const char*, const void*, size_t, uint32_t) { return V3MF_OK; }
+int MockVfsMountDirectory(const char*, const char*, uint32_t) { return V3MF_OK; }
+
+int MockVfsMountArchive(const char* mountId, const char* absUtf8, uint32_t flags) {
+  std::lock_guard<std::mutex> lock(g_mockVfs.mu);
+  ++g_mockVfs.mountCalls;
+  if (!mountId || !mountId[0] || !absUtf8 || !absUtf8[0]) return V3MF_EARG;
+  if (!g_mockVfs.failMountId.empty() && g_mockVfs.failMountId == mountId) {
+    return g_mockVfs.failMountRc;
+  }
+  if (g_mockVfs.mounts.count(mountId) && !(flags & V3MF_VFS_FLAG_OVERRIDE)) {
+    return V3MF_EEXIST;
+  }
+  const uint32_t isMounted =
+      (!g_mockVfs.reportUnmountedId.empty() && g_mockVfs.reportUnmountedId == mountId) ? 0u : 1u;
+  g_mockVfs.mounts[mountId] = {absUtf8, flags | V3MF_VFS_FLAG_READONLY, isMounted, 128u};
+  return V3MF_OK;
+}
+
+int MockVfsUnmountOwner(void) {
+  std::lock_guard<std::mutex> lock(g_mockVfs.mu);
+  ++g_mockVfs.unmountCalls;
+  g_mockVfs.mounts.clear();
+  return V3MF_OK;
+}
+
+int MockVfsQueryMount(const char* id, V3MF_VfsMountInfo* out) {
+  std::lock_guard<std::mutex> lock(g_mockVfs.mu);
+  ++g_mockVfs.queryCalls;
+  if (!id || !out || out->struct_size < sizeof(V3MF_VfsMountInfo)) return V3MF_EARG;
+  auto it = g_mockVfs.mounts.find(id);
+  if (it == g_mockVfs.mounts.end()) return V3MF_ENOTFOUND;
+  out->struct_size = static_cast<uint32_t>(sizeof(V3MF_VfsMountInfo));
+  out->flags = it->second.flags;
+  out->priority = 1u;
+  out->mounted = it->second.mounted;
+  out->kind = V3MF_VFS_KIND_ARCHIVE;
+  out->reserved = 0u;
+  out->byte_size = it->second.size;
+  return V3MF_OK;
+}
+
+uint64_t MockVfsInvalidateNegCache(void) {
+  std::lock_guard<std::mutex> lock(g_mockVfs.mu);
+  ++g_mockVfs.negCacheCalls;
+  return ++g_mockVfs.negEpoch;
+}
+
+V3MF_Vfs g_mockVfsTable = {
+    static_cast<uint32_t>(sizeof(V3MF_Vfs)),
+    V3MF_VFS_VERSION,
+    &MockVfsMountMemory,
+    &MockVfsMountDirectory,
+    &MockVfsMountArchive,
+    &MockVfsUnmountOwner,
+    &MockVfsQueryMount,
+    &MockVfsInvalidateNegCache,
+};
+
+V3MF_Vfs g_truncatedVfsTable = {
+    static_cast<uint32_t>(sizeof(V3MF_Vfs) - 8u),
+    V3MF_VFS_VERSION,
+    &MockVfsMountMemory,
+    &MockVfsMountDirectory,
+    &MockVfsMountArchive,
+    &MockVfsUnmountOwner,
+    &MockVfsQueryMount,
+    &MockVfsInvalidateNegCache,
+};
+
+const void* MockVfsGetService(const char* name) {
+  if (!name || std::strcmp(name, V3MF_VFS_SERVICE) != 0) return nullptr;
+  if (!g_mockVfs.servicePresent) return nullptr;
+  return g_mockVfs.corruptStructSize ? &g_truncatedVfsTable : &g_mockVfsTable;
+}
+
+V3MF_API MakeMockVfsApi() {
+  V3MF_API api{};
+  api.api_version = V3MF_API_VERSION;
+  api.struct_size = static_cast<uint32_t>(sizeof(V3MF_API));
+  api.get_service = &MockVfsGetService;
+  return api;
+}
+
+void TestEmbeddedVfsPathAAndFallback() {
+  const std::string assetsZip = "C:/game/binaries/V3Performance/plugins/v3_freight/assets-aaa.zip";
+  const std::string guiZip = "C:/game/binaries/V3Performance/plugins/v3_freight/native-gui-bbb.zip";
+  const std::string goraZip = "C:/game/binaries/V3Performance/plugins/v3_freight/gora-gui-ccc.zip";
+
+  // 1. Path A cooperative registration: mounts assets + gui via v3mf.vfs.v1 AND still installs
+  //    local MountData/PreEnumerateAssets hooks so Vic3 PhysFS receives real engine mounts + GORA.
+  {
+    g_mockVfs.Reset();
+    V3MF_API api = MakeMockVfsApi();
+    EmbeddedVfsMountController ctrl;
+    int localInstallCalls = 0;
+    int fallbackNegCalls = 0;
+    std::string err;
+    Check(ctrl.Activate(
+        &api, assetsZip, guiZip,
+        {[&](std::string*) { ++localInstallCalls; return true; },
+         [&]() { ++fallbackNegCalls; }},
+        &err), "Path A Activate succeeds");
+    Check(ctrl.Backend() == EmbeddedVfsBackend::V3mfVfsService, "Path A backend active");
+    Check(ctrl.AssetsMountedViaVfs() && ctrl.GuiMountedViaVfs(), "assets and gui registered via v3mf.vfs.v1");
+    Check(ctrl.LocalHooksInstalled() && localInstallCalls == 1,
+          "Path A still installs local MountData/PreEnumerateAssets hooks once");
+    Check(g_mockVfs.mountCalls == 2 && g_mockVfs.negCacheCalls == 1 && ctrl.LastNegCacheEpoch() == 1u,
+          "Path A registered 2 archives and called v3mf.vfs.v1::invalidate_neg_cache");
+    Check(fallbackNegCalls == 0, "Path A uses v3mf.vfs.v1 neg cache rather than duplicate fallback");
+
+    // GORA optional dynamic archive registers through Path A when active.
+    Check(ctrl.TryMountArchiveViaVfs(embedded_vfs::kGoraMountId, goraZip), "GORA registers via Path A");
+    Check(ctrl.GoraMountedViaVfs() && g_mockVfs.mountCalls == 3 && g_mockVfs.negCacheCalls == 2,
+          "GORA registration tracked and invalidated neg cache");
+
+    // Unrelated service removal is ignored.
+    Check(!ctrl.OnServiceRemoved("v3mf.config.v1"), "unrelated service removal ignored");
+    Check(ctrl.Backend() == EmbeddedVfsBackend::V3mfVfsService, "Path A stays active on unrelated removal");
+
+    // Runtime V3MF_EVENT_SERVICE_REMOVED("V3MF.VFS.V1") clears borrowed pointer & transitions to
+    // LocalMountHook WITHOUT reinstalling already-active local hooks.
+    const int callsBeforeWithdraw = g_mockVfs.mountCalls + g_mockVfs.queryCalls +
+                                    g_mockVfs.unmountCalls + g_mockVfs.negCacheCalls;
+    Check(ctrl.OnServiceRemoved("V3MF.VFS.V1", &err), "case-insensitive v3mf.vfs.v1 removal handled");
+    Check(ctrl.Backend() == EmbeddedVfsBackend::LocalMountHook, "switched to Path B local hooks after removal");
+    Check(!ctrl.AssetsMountedViaVfs() && !ctrl.GuiMountedViaVfs() && !ctrl.GoraMountedViaVfs(),
+          "VFS registered flags cleared on withdrawal");
+    Check(ctrl.LocalHooksInstalled() && localInstallCalls == 1,
+          "already-installed local hooks are NOT reinstalled on withdrawal");
+    Check(fallbackNegCalls == 1, "fallback neg cache invalidated on withdrawal");
+
+    // Subsequent calls NEVER dereference the withdrawn V3MF_Vfs table.
+    Check(!ctrl.TryMountArchiveViaVfs(embedded_vfs::kGoraMountId, goraZip),
+          "TryMountArchiveViaVfs refuses withdrawn service");
+    ctrl.InvalidateNegCache();
+    Check(fallbackNegCalls == 2, "InvalidateNegCache uses fallback after withdrawal");
+    const int callsAfterWithdraw = g_mockVfs.mountCalls + g_mockVfs.queryCalls +
+                                   g_mockVfs.unmountCalls + g_mockVfs.negCacheCalls;
+    Check(callsAfterWithdraw == callsBeforeWithdraw, "zero calls to withdrawn V3MF_Vfs table");
+  }
+
+  // 1b. If v3mf.vfs.v1 registration succeeds but local hook installation fails, Activate rolls back
+  //     the v3mf.vfs.v1 registrations via unmount_owner() and returns false.
+  {
+    g_mockVfs.Reset();
+    V3MF_API api = MakeMockVfsApi();
+    EmbeddedVfsMountController ctrl;
+    std::string err;
+    Check(!ctrl.Activate(
+        &api, assetsZip, guiZip,
+        {[](std::string* e) { if (e) *e = "simulated hook_safe failure"; return false; }, nullptr},
+        &err), "Activate fails when local MountData hooks fail");
+    Check(err == "simulated hook_safe failure", "local hook failure message preserved");
+    Check(ctrl.Backend() == EmbeddedVfsBackend::None && !ctrl.LocalHooksInstalled(),
+          "controller remains inactive on local hook failure");
+    Check(!ctrl.AssetsMountedViaVfs() && !ctrl.GuiMountedViaVfs(),
+          "VFS flags cleared on local hook failure rollback");
+    Check(g_mockVfs.unmountCalls == 1 && g_mockVfs.mounts.empty(),
+          "v3mf.vfs.v1 registrations rolled back via unmount_owner() when local hooks fail");
+  }
+
+  // 2. Missing or truncated v3mf.vfs.v1 falls back seamlessly to Path B.
+  for (int mode = 0; mode < 3; ++mode) {
+    g_mockVfs.Reset();
+    g_mockVfs.servicePresent = (mode == 2);
+    g_mockVfs.corruptStructSize = (mode == 2);
+    V3MF_API api = MakeMockVfsApi();
+    EmbeddedVfsMountController ctrl;
+    int localInstallCalls = 0;
+    int fallbackNegCalls = 0;
+    std::string err;
+    Check(ctrl.Activate(
+        mode == 0 ? nullptr : &api, assetsZip, guiZip,
+        {[&](std::string*) { ++localInstallCalls; return true; },
+         [&]() { ++fallbackNegCalls; }},
+        &err), "fallback Activate succeeds when service absent or truncated");
+    Check(ctrl.Backend() == EmbeddedVfsBackend::LocalMountHook && localInstallCalls == 1,
+          "Path B local hooks active when v3mf.vfs.v1 absent/invalid");
+    ctrl.InvalidateNegCache();
+    Check(fallbackNegCalls == 1 && g_mockVfs.negCacheCalls == 0,
+          "InvalidateNegCache dispatches to fallback when v3mf.vfs.v1 absent/invalid");
+  }
+
+  // 3. Path A failure (EPERM / EBUSY / EFAIL) falls back cleanly to Path B.
+  for (int failRc : {V3MF_EPERM, V3MF_EBUSY, V3MF_EFAIL}) {
+    g_mockVfs.Reset();
+    g_mockVfs.failMountId = embedded_vfs::kAssetsMountId;
+    g_mockVfs.failMountRc = failRc;
+    V3MF_API api = MakeMockVfsApi();
+    EmbeddedVfsMountController ctrl;
+    int localInstallCalls = 0;
+    std::string err;
+    Check(ctrl.Activate(
+        &api, assetsZip, guiZip,
+        {[&](std::string*) { ++localInstallCalls; return true; }, nullptr},
+        &err), "Path A error degrades cleanly to Path B");
+    Check(ctrl.Backend() == EmbeddedVfsBackend::LocalMountHook && localInstallCalls == 1,
+          "Path B installed after Path A error");
+    Check(!ctrl.AssetsMountedViaVfs() && g_mockVfs.unmountCalls == 0,
+          "no partial unmount needed when first archive failed");
+  }
+
+  // 4. Partial Path A failure (assets OK, gui fails or reports mounted==0) calls unmount_owner() and degrades.
+  for (bool unmountedReport : {false, true}) {
+    g_mockVfs.Reset();
+    if (unmountedReport) {
+      g_mockVfs.reportUnmountedId = embedded_vfs::kGuiMountId;
+    } else {
+      g_mockVfs.failMountId = embedded_vfs::kGuiMountId;
+      g_mockVfs.failMountRc = V3MF_EFAIL;
+    }
+    V3MF_API api = MakeMockVfsApi();
+    EmbeddedVfsMountController ctrl;
+    int localInstallCalls = 0;
+    std::string err;
+    Check(ctrl.Activate(
+        &api, assetsZip, guiZip,
+        {[&](std::string*) { ++localInstallCalls; return true; }, nullptr},
+        &err), "partial Path A failure degrades to Path B");
+    Check(ctrl.Backend() == EmbeddedVfsBackend::LocalMountHook && localInstallCalls == 1,
+          "Path B active after partial Path A failure");
+    Check(g_mockVfs.unmountCalls == 1 && g_mockVfs.mounts.empty(),
+          "partial Path A mount rolled back via unmount_owner()");
+    Check(!ctrl.AssetsMountedViaVfs() && !ctrl.GuiMountedViaVfs(),
+          "no stale VFS mounted flags after rollback");
+  }
+
+  // 5. Concurrent InvalidateNegCache / TryMountArchiveViaVfs vs OnServiceRemoved stress check.
+  {
+    g_mockVfs.Reset();
+    V3MF_API api = MakeMockVfsApi();
+    EmbeddedVfsMountController ctrl;
+    std::atomic<int> localInstallCalls{0};
+    std::atomic<int> fallbackNegCalls{0};
+    Check(ctrl.Activate(
+        &api, assetsZip, guiZip,
+        {[&](std::string*) { ++localInstallCalls; return true; },
+         [&]() { ++fallbackNegCalls; }}),
+        "stress setup Activate");
+
+    std::atomic<bool> start{false};
+    std::atomic<bool> done{false};
+    std::thread reader([&]() {
+      while (!start.load(std::memory_order_acquire)) {}
+      for (int i = 0; i < 2000; ++i) {
+        ctrl.InvalidateNegCache();
+        (void)ctrl.TryMountArchiveViaVfs(embedded_vfs::kGoraMountId, goraZip);
+      }
+      done.store(true, std::memory_order_release);
+    });
+    start.store(true, std::memory_order_release);
+    for (int spin = 0; spin < 50 && !done.load(std::memory_order_acquire); ++spin) {
+      std::this_thread::yield();
+    }
+    Check(ctrl.OnServiceRemoved(V3MF_VFS_SERVICE), "concurrent OnServiceRemoved succeeds");
+    reader.join();
+    Check(ctrl.Backend() == EmbeddedVfsBackend::LocalMountHook && localInstallCalls.load() == 1,
+          "concurrent removal lands cleanly on Path B once");
+  }
+}
+
+} // namespace
 
 int main() {
   wchar_t tmpBuf[MAX_PATH]{};
@@ -148,7 +457,69 @@ int main() {
   Check(!sameReport.iniMigrated && sameReport.migratedFiles.empty() && sameReport.conflicts.empty(),
         "same-directory migration is a no-op");
 
+  // Next-phase framework directory migration: binaries\freight -> binaries\V3ModFramework\plugins\v3_freight.
+  // Verifies zero source changes needed for V3ModFramework target path, strict read-only legacy preservation,
+  // target-wins conflict protection, and lossless economy_beta=0/economy_settle=0 freight.ini migration.
+  {
+    const fs::path legacyV2 = base / L"v2_case" / L"binaries" / L"freight";
+    const fs::path targetV2 = base / L"v2_case" / L"binaries" / L"V3ModFramework" / L"plugins" / L"v3_freight";
+
+    WriteResourceFile((legacyV2 / L"freight.ini").wstring(),
+                      Bytes("economy_beta=0\neconomy_settle=0\nroute_mode=1\narrow_type=ironroadBlue\n"));
+    WriteResourceFile((legacyV2 / L"assets" / L"untouched.asset").wstring(), Bytes("shipped-v1"));
+    WriteResourceFile((legacyV2 / L"assets" / L".defaults" / L"untouched.asset").wstring(), Bytes("shipped-v1"));
+    WriteResourceFile((legacyV2 / L"assets" / L"custom.asset").wstring(), Bytes("player-v2-asset"));
+    WriteResourceFile((legacyV2 / L"assets" / L".defaults" / L"custom.asset").wstring(), Bytes("shipped-v1"));
+    WriteResourceFile((legacyV2 / L"native-gui" / L"localization" / L"custom.yml").wstring(),
+                      Bytes("l_english:\n CUSTOM:0 \"hi\"\n"));
+    WriteResourceFile((legacyV2 / L"assets" / L"conflict.shader").wstring(), Bytes("legacy-conflict-shader"));
+    WriteResourceFile((legacyV2 / L"assets" / L".defaults" / L"conflict.shader").wstring(), Bytes("shipped-v1"));
+    WriteResourceFile((legacyV2 / L"assets-cafebabe.zip").wstring(), Bytes("zip-ignore"));
+
+    // Pre-existing target customization on conflict.shader must win.
+    WriteResourceFile((targetV2 / L"assets" / L"conflict.shader").wstring(), Bytes("v3mf-target-shader"));
+    WriteResourceFile((targetV2 / L"assets" / L".defaults" / L"conflict.shader").wstring(), Bytes("shipped-v1"));
+
+    const auto legacyV2Before = SnapshotTree(legacyV2);
+    const auto repV2 = MigrateLegacyResources(legacyV2.wstring(), targetV2.wstring());
+
+    Check(repV2.iniMigrated && SameDirectoryPath(repV2.iniSource, (legacyV2 / L"freight.ini").wstring()),
+          "V3ModFramework target migrates legacy freight.ini");
+    Check(ReadText(targetV2 / L"freight.ini") ==
+          "economy_beta=0\neconomy_settle=0\nroute_mode=1\narrow_type=ironroadBlue\n",
+          "V3ModFramework migrated freight.ini preserves economy_beta=0 and economy_settle=0");
+    Check(!fs::exists(targetV2 / L"assets" / L"untouched.asset"),
+          "V3ModFramework migration skips unmodified default");
+    Check(!fs::exists(targetV2 / L"assets-cafebabe.zip"),
+          "V3ModFramework migration skips zip caches");
+    Check(ReadText(targetV2 / L"assets" / L"custom.asset") == "player-v2-asset",
+          "V3ModFramework migration copies customized asset");
+    Check(ReadText(targetV2 / L"native-gui" / L"localization" / L"custom.yml") ==
+          "l_english:\n CUSTOM:0 \"hi\"\n",
+          "V3ModFramework migration copies customized native-gui resource");
+    Check(ReadText(targetV2 / L"assets" / L"conflict.shader") == "v3mf-target-shader",
+          "V3ModFramework migration conflict preserves target file without overwriting");
+    Check(repV2.conflicts.size() == 1 && repV2.conflicts[0] == L"assets\\conflict.shader",
+          "V3ModFramework migration reports conflict");
+    Check(fs::exists(targetV2 / L".legacy_migrated"),
+          "V3ModFramework target receives .legacy_migrated marker");
+    Check(!fs::exists(legacyV2 / L".legacy_migrated"),
+          "legacy binaries\\freight never receives marker");
+    Check(SnapshotTree(legacyV2) == legacyV2Before,
+          "legacy binaries\\freight remains 100% read-only untouched for V3ModFramework target");
+
+    // Re-running after deletion must not resurrect legacy files.
+    fs::remove(targetV2 / L"freight.ini");
+    const auto repV2Again = MigrateLegacyResources(legacyV2.wstring(), targetV2.wstring());
+    Check(!repV2Again.iniMigrated && repV2Again.migratedFiles.empty() && repV2Again.conflicts.empty(),
+          "V3ModFramework target second run respects .legacy_migrated marker");
+    Check(!fs::exists(targetV2 / L"freight.ini"),
+          "deleted freight.ini does not resurrect in V3ModFramework target");
+  }
+
+  TestEmbeddedVfsPathAAndFallback();
+
   fs::remove_all(base, ec);
-  std::puts("PASS: editable resources migration (untouched skip, edit preservation, conflicts, ini priority, zip exclusion, read-only legacy)");
+  std::puts("PASS: editable resources migration & Wave 2 v3mf.vfs.v1 Path A/fallback/withdrawal");
   return 0;
 }

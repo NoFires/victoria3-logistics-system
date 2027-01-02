@@ -10,6 +10,9 @@ import os
 from pathlib import Path
 import re
 import struct
+import subprocess
+import sys
+from typing import Any
 import zipfile
 
 try:
@@ -29,9 +32,32 @@ FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
 EXPECTED_RCDATA_IDS = {151, 201, 202, 203, 204, 205, 301, 302, 303, 304}
 PLUGIN_ID = "v3_freight"
 PLUGIN_DLL_NAME = "v3_freight.dll"
-PLUGIN_ARC_DIR = f"V3Performance/plugins/{PLUGIN_ID}"
+DEFAULT_FRAMEWORK_DIR = "V3Performance"
+FRAMEWORK_DIR_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+PLUGIN_ARC_DIR = f"{DEFAULT_FRAMEWORK_DIR}/plugins/{PLUGIN_ID}"
+STANDALONE_SUMS_NAME = "SHA256SUMS.txt"
+PLUGIN_SUMS_NAME = "SHA256SUMS-plugin.txt"
 PLUGIN_REQUIRED_EXPORTS = {"v3mf_plugin_manifest", "v3mf_plugin_load"}
-# Aligned with V3ModFramework tools/v3mf_build.py (strict base system DLL allowlist).
+PLUGIN_HOST_API_VERSION = 2
+V3MF_FLAG_REQUIRE_BUILD = 1
+V3MF_FLAG_EARLY_INIT = 1 << 2
+PLUGIN_MAX_DEPENDENCIES = 16
+# Aligned with V3ModFramework tools/v3mf_build.py and tools/v3mf_manager.py.
+PLUGIN_KNOWN_CAPABILITIES: tuple[str, ...] = (
+    "hook",
+    "patch",
+    "exec",
+    "script",
+    "content",
+    "gui",
+    "data",
+    "config",
+    "gfx",
+)
+PLUGIN_CAPABILITY_SYSTEM_DLLS: dict[str, frozenset[str]] = {
+    "gfx": frozenset({"d3d11.dll", "dxgi.dll", "d3dcompiler_47.dll", "dwmapi.dll"}),
+}
+PLUGIN_EXPECTED_CAPABILITIES: frozenset[str] = frozenset({"hook", "gfx", "config", "content"})
 PLUGIN_FORBIDDEN_RUNTIME_DLLS = frozenset({
     "libgcc_s_seh-1.dll",
     "libgcc_s_dw2-1.dll",
@@ -75,6 +101,20 @@ PLUGIN_ALLOWED_SYSTEM_DLLS = frozenset({
 MIN_PLUGIN_MANIFEST_SIZE = 72
 
 
+def validate_framework_dir(framework_dir: str) -> str:
+    if (
+        not isinstance(framework_dir, str)
+        or not FRAMEWORK_DIR_RE.fullmatch(framework_dir)
+        or framework_dir in (".", "..")
+    ):
+        raise ValueError(f"Invalid framework directory name: {framework_dir!r}")
+    return framework_dir
+
+
+def plugin_arc_dir(framework_dir: str = DEFAULT_FRAMEWORK_DIR) -> str:
+    return f"{validate_framework_dir(framework_dir)}/plugins/{PLUGIN_ID}"
+
+
 def _is_allowed_plugin_import(name: str) -> bool:
     low = name.strip().lower()
     if low in PLUGIN_FORBIDDEN_RUNTIME_DLLS:
@@ -84,6 +124,61 @@ def _is_allowed_plugin_import(name: str) -> bool:
     if low.startswith(("api-ms-win-crt-", "api-ms-win-core-", "ext-ms-win-")) and low.endswith(".dll"):
         return True
     return False
+
+
+def _plugin_cap_mask(raw: Any, *, declaration: bool = True) -> int:
+    if isinstance(raw, list):
+        if not all(isinstance(item, str) and item.strip() for item in raw):
+            raise ValueError(f"Invalid capabilities list: {raw!r}")
+        raw = ",".join(item.strip() for item in raw) or "none"
+    if not isinstance(raw, str) or len(raw.encode("utf-8")) >= 256:
+        raise ValueError(f"Invalid capabilities declaration: {raw!r}")
+    stripped = raw.strip()
+    if (declaration and not stripped) or stripped.lower() == "none":
+        return 0
+    tokens = set(re.split(r"[ \t,;]+", stripped.lower())) - {""}
+    known = set(PLUGIN_KNOWN_CAPABILITIES) | ({"all", "*"} if declaration else set())
+    unknown = sorted(tokens - known)
+    if not tokens or unknown:
+        raise ValueError(f"Unknown capabilities in declaration: {unknown or raw!r}")
+    if tokens & {"all", "*"}:
+        tokens.update(set(PLUGIN_KNOWN_CAPABILITIES) - {"gfx"})
+    return sum(1 << i for i, name in enumerate(PLUGIN_KNOWN_CAPABILITIES) if name in tokens)
+
+
+def _plugin_cap_names(mask: int) -> list[str]:
+    return [name for i, name in enumerate(PLUGIN_KNOWN_CAPABILITIES) if mask & (1 << i)]
+
+
+def _split_dep_tokens(raw: Any, field_name: str) -> list[str]:
+    if isinstance(raw, list):
+        tokens: list[str] = []
+        for item in raw:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(f"{field_name} must contain only non-empty strings, got {raw!r}")
+            tokens.append(item.strip())
+        return tokens
+    if isinstance(raw, str):
+        return [tok for tok in re.split(r"[;,\t ]+", raw.strip()) if tok]
+    raise ValueError(f"{field_name} must be a string or list of non-empty strings, got {raw!r}")
+
+
+def _parse_game_builds(raw: Any, source: str) -> set[str]:
+    if isinstance(raw, list):
+        if not raw or any(
+            not isinstance(item, str) or not item.strip() or re.search(r"[;,\t ]", item)
+            for item in raw
+        ):
+            raise ValueError(
+                f"{source} game_builds list must contain non-empty individual build tokens, got {raw!r}"
+            )
+        return {item.strip() for item in raw}
+    if isinstance(raw, str):
+        tokens = [tok for tok in re.split(r"[;,\t ]+", raw.strip()) if tok]
+        if not tokens:
+            raise ValueError(f"{source} game_builds must not be empty")
+        return set(tokens)
+    raise ValueError(f"{source} game_builds must be a non-empty string or list of strings, got {raw!r}")
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -221,9 +316,9 @@ def _parse_pe64_plugin_info(data: bytes, label: str) -> dict:
             "version": read_va_str(ver_va, 64),
             "author": read_va_str(author_va, 128),
             "description": read_va_str(desc_va, 512),
-            "game_builds": read_va_str(builds_va, 256),
-            "dependencies": read_va_str(deps_va, 256),
-            "capabilities": read_va_str(caps_va, 128),
+            "game_builds": read_va_str(builds_va, 512),
+            "dependencies": read_va_str(deps_va, 512),
+            "capabilities": read_va_str(caps_va, 256),
         }
         if not pe_manifest["id"] or not pe_manifest["version"]:
             raise ValueError(f"Plugin DLL ({label}) v3mf_plugin_manifest id/version must be non-empty literals")
@@ -363,7 +458,13 @@ def archive_name(tag: str, profile: str = PROFILE_DEFAULT, *, plugin: bool = Fal
     return f"Victoria3-Logistics-System-{tag}-win64-v3-{profile}.zip"
 
 
-def verify_plugin_bundle(dll_bytes: bytes, manifest_bytes: bytes, label: str) -> dict:
+def verify_plugin_bundle(
+    dll_bytes: bytes,
+    manifest_bytes: bytes,
+    label: str,
+    *,
+    require_v2_contract: bool = False,
+) -> dict:
     pe_info = _parse_pe64_plugin_info(dll_bytes, label)
     exports = pe_info["exports"]
     imports = pe_info["imports"]
@@ -371,12 +472,6 @@ def verify_plugin_bundle(dll_bytes: bytes, manifest_bytes: bytes, label: str) ->
     missing = sorted(PLUGIN_REQUIRED_EXPORTS - exports)
     if missing:
         raise ValueError(f"Plugin DLL ({label}) missing required V3MF exports: {missing}")
-    bad_forbidden = sorted({d for d in imports if d.lower() in PLUGIN_FORBIDDEN_RUNTIME_DLLS})
-    if bad_forbidden:
-        raise ValueError(f"Plugin DLL ({label}) imports forbidden runtime DLLs: {bad_forbidden}")
-    non_sys = sorted({d for d in imports if not _is_allowed_plugin_import(d)})
-    if non_sys:
-        raise ValueError(f"Plugin DLL ({label}) imports non-allowlisted DLLs: {non_sys}")
     if pe_manifest is None:
         raise ValueError(f"Plugin DLL ({label}) missing static v3mf_plugin_manifest")
     try:
@@ -395,25 +490,164 @@ def verify_plugin_bundle(dll_bytes: bytes, manifest_bytes: bytes, label: str) ->
         raise ValueError(
             f"PE v3mf_plugin_manifest version {pe_manifest['version']!r} != plugin.json version {manifest.get('version')!r}"
         )
-    if not isinstance(manifest.get("min_api_version"), int) or manifest["min_api_version"] < 1:
-        raise ValueError(f"plugin.json min_api_version must be integer >= 1, got {manifest.get('min_api_version')!r}")
-    game_builds = manifest.get("game_builds")
-    if not isinstance(game_builds, str) or not game_builds.strip():
-        raise ValueError(f"plugin.json game_builds must be a non-empty string, got {game_builds!r}")
-    caps = manifest.get("capabilities")
-    if not isinstance(caps, str) or "hook" not in {c.strip() for c in caps.split(",") if c.strip()}:
-        raise ValueError(f"plugin.json capabilities must be a comma-separated string containing 'hook', got {caps!r}")
-    expected_sha = str(manifest.get("dll_sha256", "")).strip().lower()
-    actual_sha = sha256_bytes(dll_bytes).lower()
-    if expected_sha != actual_sha:
-        raise ValueError(f"plugin.json dll_sha256 mismatch for {label}: expected {expected_sha!r}, got {actual_sha}")
+
+    pe_min_api = int(pe_manifest["min_api_version"])
+    if not (1 <= pe_min_api <= PLUGIN_HOST_API_VERSION):
+        raise ValueError(
+            f"PE v3mf_plugin_manifest min_api_version must be in [1, {PLUGIN_HOST_API_VERSION}], got {pe_min_api!r}"
+        )
+    json_min_api = manifest.get("min_api_version")
+    if type(json_min_api) is not int or json_min_api != pe_min_api:
+        raise ValueError(
+            f"plugin.json min_api_version ({json_min_api!r}) must match PE v3mf_plugin_manifest ({pe_min_api!r})"
+        )
+
+    pe_flags = int(pe_manifest["flags"])
+    for flag_key, flag_bit in (
+        ("early_init", V3MF_FLAG_EARLY_INIT),
+        ("require_build", V3MF_FLAG_REQUIRE_BUILD),
+    ):
+        pe_flag_val = bool(pe_flags & flag_bit)
+        if flag_key in manifest:
+            if type(manifest[flag_key]) is not bool:
+                raise ValueError(f"plugin.json {flag_key} must be a boolean, got {manifest[flag_key]!r}")
+            if manifest[flag_key] is not pe_flag_val:
+                raise ValueError(
+                    f"plugin.json {flag_key}={manifest[flag_key]!r} != PE v3mf_plugin_manifest flag {pe_flag_val!r}"
+                )
+        elif pe_flag_val:
+            raise ValueError(
+                f"plugin.json missing {flag_key}=true required by PE v3mf_plugin_manifest flags ({pe_flags:#x})"
+            )
+
+    if "game_builds" not in manifest:
+        raise ValueError(f"plugin.json missing game_builds for {label}")
+    pe_builds = _parse_game_builds(pe_manifest.get("game_builds") or "*", f"PE manifest ({label})")
+    json_builds = _parse_game_builds(manifest.get("game_builds"), f"plugin.json ({label})")
+    if pe_builds != json_builds:
+        raise ValueError(
+            f"PE v3mf_plugin_manifest game_builds {sorted(pe_builds)} != plugin.json game_builds {sorted(json_builds)}"
+        )
+
+    if "capabilities" not in manifest:
+        raise ValueError(f"plugin.json missing capabilities for {label}")
+    pe_cap_mask = _plugin_cap_mask(pe_manifest.get("capabilities") or "", declaration=True)
+    json_cap_mask = _plugin_cap_mask(manifest.get("capabilities"), declaration=True)
+    pe_caps = set(_plugin_cap_names(pe_cap_mask))
+    json_caps = set(_plugin_cap_names(json_cap_mask))
+    extra_allowed_dlls: set[str] = set()
+    for cap, libs in PLUGIN_CAPABILITY_SYSTEM_DLLS.items():
+        if (cap in pe_caps) != (cap in json_caps):
+            raise ValueError(
+                f"Capability {cap!r} must be declared in both PE v3mf_plugin_manifest and plugin.json for {label}"
+            )
+        if cap in pe_caps:
+            extra_allowed_dlls.update(libs)
+    if pe_cap_mask != json_cap_mask:
+        raise ValueError(
+            f"PE v3mf_plugin_manifest capabilities {sorted(pe_caps)} != plugin.json capabilities {sorted(json_caps)}"
+        )
+    if "hook" not in pe_caps:
+        raise ValueError(f"Plugin capabilities must include 'hook' for {label}, got {sorted(pe_caps)}")
+
+    if require_v2_contract:
+        if pe_min_api != PLUGIN_HOST_API_VERSION:
+            raise ValueError(
+                f"v3_freight v2 contract requires min_api_version={PLUGIN_HOST_API_VERSION}, got {pe_min_api!r}"
+            )
+        if not (pe_flags & V3MF_FLAG_EARLY_INIT) or manifest.get("early_init") is not True:
+            raise ValueError(f"v3_freight v2 contract requires early_init=true (V3MF_FLAG_EARLY_INIT) for {label}")
+        if not (pe_flags & V3MF_FLAG_REQUIRE_BUILD) or manifest.get("require_build") is not True:
+            raise ValueError(
+                f"v3_freight v2 contract requires require_build=true (V3MF_FLAG_REQUIRE_BUILD) for {label}"
+            )
+        if pe_caps != PLUGIN_EXPECTED_CAPABILITIES:
+            raise ValueError(
+                f"v3_freight v2 contract requires capabilities {sorted(PLUGIN_EXPECTED_CAPABILITIES)}, "
+                f"got {sorted(pe_caps)}"
+            )
+
+    bad_forbidden = sorted({d for d in imports if d.lower() in PLUGIN_FORBIDDEN_RUNTIME_DLLS})
+    if bad_forbidden:
+        raise ValueError(f"Plugin DLL ({label}) imports forbidden runtime DLLs: {bad_forbidden}")
+    all_cap_dlls = {lib for libs in PLUGIN_CAPABILITY_SYSTEM_DLLS.values() for lib in libs}
+    ungranted_cap_dlls = sorted(
+        {d for d in imports if d.lower() in all_cap_dlls and d.lower() not in extra_allowed_dlls}
+    )
+    if ungranted_cap_dlls:
+        raise ValueError(
+            f"Plugin DLL ({label}) imports capability-gated DLLs without dual-manifest grant: {ungranted_cap_dlls}"
+        )
+    non_sys = sorted(
+        {d for d in imports if d.lower() not in extra_allowed_dlls and not _is_allowed_plugin_import(d)}
+    )
+    if non_sys:
+        raise ValueError(f"Plugin DLL ({label}) imports non-allowlisted DLLs: {non_sys}")
+
+    pe_deps = _split_dep_tokens(pe_manifest.get("dependencies") or "", "PE dependencies")
+    json_deps = _split_dep_tokens(manifest.get("dependencies", []), "plugin.json dependencies")
+    merged_deps = {d.lower() for d in pe_deps + json_deps}
+    if len(merged_deps) > PLUGIN_MAX_DEPENDENCIES:
+        raise ValueError(
+            f"Plugin dependencies exceed limit ({len(merged_deps)} > {PLUGIN_MAX_DEPENDENCIES}) for {label}"
+        )
+    if PLUGIN_ID.lower() in merged_deps:
+        raise ValueError(f"Plugin dependencies must not contain self-dependency {PLUGIN_ID!r} for {label}")
+
+    json_opt_deps = _split_dep_tokens(
+        manifest.get("optional_dependencies", []), "plugin.json optional_dependencies"
+    )
+    opt_deps = {d.lower() for d in json_opt_deps}
+    if len(opt_deps) > PLUGIN_MAX_DEPENDENCIES:
+        raise ValueError(
+            f"Plugin optional_dependencies exceed limit ({len(opt_deps)} > {PLUGIN_MAX_DEPENDENCIES}) for {label}"
+        )
+    if PLUGIN_ID.lower() in opt_deps:
+        raise ValueError(
+            f"Plugin optional_dependencies must not contain self-dependency {PLUGIN_ID!r} for {label}"
+        )
+
+    expected_sha = manifest.get("dll_sha256")
+    if not isinstance(expected_sha, str) or expected_sha.strip().lower() != sha256_bytes(dll_bytes).lower():
+        raise ValueError(
+            f"plugin.json dll_sha256 mismatch for {label}: expected {expected_sha!r}, got {sha256_bytes(dll_bytes)}"
+        )
     return manifest
+
+
+def _run_v3mf_sdk_check(v3mf_sdk: Path, plugin_dir: Path) -> dict:
+    checker = v3mf_sdk.resolve() / "tools" / "v3mf_build.py"
+    if not checker.is_file():
+        raise FileNotFoundError(f"V3MF SDK checker not found: {checker}")
+    proc = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", str(checker), "--check-plugin", str(plugin_dir)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    report: dict = {}
+    if proc.stdout.strip():
+        try:
+            parsed = json.loads(proc.stdout)
+            if isinstance(parsed, dict):
+                report = parsed
+        except json.JSONDecodeError:
+            pass
+    if proc.returncode != 0 or report.get("ok") is not True:
+        detail = report.get("errors") or proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        raise ValueError(f"v3mf_build.py --check-plugin failed for {plugin_dir}: {detail}")
+    return report
 
 
 def _write_reproducible_zip(
     out: Path,
     name: str,
     payloads: list[tuple[str, bytes]],
+    *,
+    sums_name: str = STANDALONE_SUMS_NAME,
 ) -> tuple[Path, Path]:
     out.mkdir(parents=True, exist_ok=True)
     zip_path = out / name
@@ -434,7 +668,7 @@ def _write_reproducible_zip(
     lines = [f"{sha256_bytes(zip_bytes)}  {zip_path.name}"]
     for arcname, data in payloads:
         lines.append(f"{sha256_bytes(data)}  {arcname}")
-    sums_path = out / "SHA256SUMS.txt"
+    sums_path = out / sums_name
     _atomic_write_text(sums_path, "\n".join(lines) + "\n")
     return zip_path, sums_path
 
@@ -447,21 +681,26 @@ def package_plugin_release(
     notices_path: Path | None = None,
     profile: str = PROFILE_DEFAULT,
     repo_root: Path | None = None,
+    framework_dir: str = DEFAULT_FRAMEWORK_DIR,
+    v3mf_sdk: Path | None = None,
+    sums_name: str = PLUGIN_SUMS_NAME,
 ) -> tuple[Path, Path]:
+    fw_dir = validate_framework_dir(framework_dir)
+    arc_dir = plugin_arc_dir(fw_dir)
     base_root = (repo_root or ROOT).resolve()
     dist = (dist_dir or (base_root / "dist-plugin")).resolve()
     out = (output_dir or (base_root / "release_out")).resolve()
-    plugin_dir = dist / "V3Performance" / "plugins" / PLUGIN_ID
+    plugin_dir = dist / fw_dir / "plugins" / PLUGIN_ID
     dll_path = plugin_dir / PLUGIN_DLL_NAME
     manifest_path = plugin_dir / "plugin.json"
     lic = (license_path or (base_root / "LICENSE")).resolve()
     notices = (notices_path or (base_root / "THIRD_PARTY_NOTICES.txt")).resolve()
 
     entries = [
-        (f"{PLUGIN_ARC_DIR}/{PLUGIN_DLL_NAME}", dll_path),
-        (f"{PLUGIN_ARC_DIR}/plugin.json", manifest_path),
-        (f"{PLUGIN_ARC_DIR}/LICENSE", lic),
-        (f"{PLUGIN_ARC_DIR}/THIRD_PARTY_NOTICES.txt", notices),
+        (f"{arc_dir}/{PLUGIN_DLL_NAME}", dll_path),
+        (f"{arc_dir}/plugin.json", manifest_path),
+        (f"{arc_dir}/LICENSE", lic),
+        (f"{arc_dir}/THIRD_PARTY_NOTICES.txt", notices),
     ]
     payloads: list[tuple[str, bytes]] = []
     for arcname, src in entries:
@@ -473,10 +712,17 @@ def package_plugin_release(
     manifest_bytes = payloads[1][1]
     if CORE_MARKER not in dll_bytes:
         raise ValueError(f"Unrecognized Freight plugin DLL: {dll_path}")
-    verify_plugin_bundle(dll_bytes, manifest_bytes, str(dll_path))
+    verify_plugin_bundle(dll_bytes, manifest_bytes, str(dll_path), require_v2_contract=True)
     verify_embedded_core(dll_bytes, base_root, str(dll_path))
     verify_core_profile(dll_bytes, profile, base_root, str(dll_path))
-    return _write_reproducible_zip(out, archive_name(tag, profile, plugin=True), payloads)
+    if v3mf_sdk is not None:
+        _run_v3mf_sdk_check(v3mf_sdk, plugin_dir)
+    return _write_reproducible_zip(
+        out,
+        archive_name(tag, profile, plugin=True),
+        payloads,
+        sums_name=sums_name,
+    )
 
 
 def package_release(
@@ -526,9 +772,31 @@ def main() -> int:
     parser.add_argument("--tag", required=True, help="Release tag or dev identifier (e.g. v0.1.1)")
     parser.add_argument("--profile", default=PROFILE_DEFAULT, help=f"Game profile (default {PROFILE_DEFAULT})")
     parser.add_argument("--plugin", action="store_true", help="Package the V3ModFramework plugin bundle (no version.dll)")
+    parser.add_argument(
+        "--framework-dir",
+        default=DEFAULT_FRAMEWORK_DIR,
+        help=f"Framework folder name under binaries/ for --plugin (default {DEFAULT_FRAMEWORK_DIR})",
+    )
+    parser.add_argument(
+        "--v3mf-sdk",
+        type=Path,
+        default=None,
+        help="Optional V3ModFramework SDK root; runs <v3mf_sdk>/tools/v3mf_build.py --check-plugin",
+    )
     parser.add_argument("--dist-dir", type=Path, default=None, help="Dist directory (default dist/ or dist-plugin/ with --plugin)")
-    parser.add_argument("--output-dir", type=Path, default=ROOT / "release_out", help="Output directory for ZIP and SHA256SUMS.txt")
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=ROOT / "release_out",
+        help="Output directory for ZIP and SHA256SUMS.txt / SHA256SUMS-plugin.txt",
+    )
     args = parser.parse_args()
+
+    if not args.plugin:
+        if args.v3mf_sdk is not None:
+            parser.error("--v3mf-sdk requires --plugin")
+        if args.framework_dir != DEFAULT_FRAMEWORK_DIR:
+            parser.error("--framework-dir requires --plugin")
 
     if args.plugin:
         zip_path, sums_path = package_plugin_release(
@@ -536,6 +804,8 @@ def main() -> int:
             dist_dir=args.dist_dir,
             output_dir=args.output_dir,
             profile=args.profile,
+            framework_dir=args.framework_dir,
+            v3mf_sdk=args.v3mf_sdk,
         )
     else:
         zip_path, sums_path = package_release(

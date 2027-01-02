@@ -123,6 +123,21 @@ jobs:
         run: |
           $toolchain = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'ucrt64\bin'
           ./native/build.ps1 -Toolchain $toolchain
+      - name: Build Win64 V3ModFramework plugin DLL
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        shell: pwsh
+        run: |
+          $toolchain = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'ucrt64\bin'
+          $tag = $env:INPUT_TAG
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+          }
+          $pluginArgs = @('-Plugin', '-Toolchain', $toolchain)
+          if ($tag -and $tag -match '^v([0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9._-]+)?)$') {
+            $pluginArgs += @('-PluginVersion', $Matches[1])
+          }
+          ./native/build.ps1 @pluginArgs
       - name: Verify embedded resources and proxy forwarding
         shell: pwsh
         run: |
@@ -130,15 +145,15 @@ jobs:
           $env:V3_TOOLCHAIN = $toolchain
           python -m pip install --quiet numpy==1.26.4
           python -B tools/verify_embedded.py
+          python -B tools/verify_embedded.py --dll dist-plugin/V3Performance/plugins/v3_freight/v3_freight.dll
           python -B tools/test_freight_loader.py
       - name: Run offline C++ core unit tests
         shell: pwsh
         run: |
           $toolchain = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'ucrt64\bin'
           ./native/build_tests.ps1 -Offline -CoreOnly -Toolchain $toolchain
-      - name: Package one-step release ZIP and SHA256SUMS.txt
+      - name: Package standalone and V3MF plugin release ZIPs and checksums
         id: package
-        if: github.event_name != 'pull_request'
         env:
           INPUT_TAG: ${{ inputs.tag }}
         shell: pwsh
@@ -152,18 +167,29 @@ jobs:
           }
           if ($tag -notmatch '^[A-Za-z0-9._-]+$') { throw "Invalid archive tag: $tag" }
           $zipName = "Victoria3-Logistics-System-$tag-win64-v3-1.15.3.zip"
+          $pluginZipName = "Victoria3-Logistics-System-$tag-v3mf-plugin-win64-v3-1.15.3.zip"
           python -B tools/package_release.py --tag $tag --output-dir release_out
-          if ($LASTEXITCODE -ne 0) { throw "Release packaging failed" }
+          if ($LASTEXITCODE -ne 0) { throw "Standalone release packaging failed" }
+          python -B tools/package_release.py --plugin --tag $tag --output-dir release_out_plugin
+          if ($LASTEXITCODE -ne 0) { throw "Plugin release packaging failed" }
+          New-Item -ItemType Directory -Force release_bundle | Out-Null
+          Copy-Item -LiteralPath "release_out/$zipName" -Destination "release_bundle/$zipName" -Force
+          Copy-Item -LiteralPath "release_out/SHA256SUMS.txt" -Destination "release_bundle/SHA256SUMS.txt" -Force
+          Copy-Item -LiteralPath "release_out_plugin/$pluginZipName" -Destination "release_bundle/$pluginZipName" -Force
+          Copy-Item -LiteralPath "release_out_plugin/SHA256SUMS-plugin.txt" -Destination "release_bundle/SHA256SUMS-plugin.txt" -Force
           echo "tag=$tag" >> $env:GITHUB_OUTPUT
           echo "zip_name=$zipName" >> $env:GITHUB_OUTPUT
+          echo "plugin_zip_name=$pluginZipName" >> $env:GITHUB_OUTPUT
       - name: Upload build artifact
-        if: steps.package.outcome == 'success'
+        if: github.event_name != 'pull_request' && steps.package.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: Victoria3-Logistics-System-${{ steps.package.outputs.tag }}-win64
           path: |
-            release_out/${{ steps.package.outputs.zip_name }}
-            release_out/SHA256SUMS.txt
+            release_bundle/${{ steps.package.outputs.zip_name }}
+            release_bundle/SHA256SUMS.txt
+            release_bundle/${{ steps.package.outputs.plugin_zip_name }}
+            release_bundle/SHA256SUMS-plugin.txt
 
   publish:
     name: Publish version tag
@@ -192,35 +218,48 @@ jobs:
           $zipName = "Victoria3-Logistics-System-$tag-win64-v3-1.15.3.zip"
           $zipPath = "release_out/$zipName"
           $sumsPath = "release_out/SHA256SUMS.txt"
+          $pluginZipName = "Victoria3-Logistics-System-$tag-v3mf-plugin-win64-v3-1.15.3.zip"
+          $pluginZipPath = "release_out/$pluginZipName"
+          $pluginSumsPath = "release_out/SHA256SUMS-plugin.txt"
           $notesFile = "release_out/NOTES.md"
-          if (-not (Test-Path -LiteralPath $zipPath)) { throw "Missing release archive: $zipPath" }
-          if (-not (Test-Path -LiteralPath $sumsPath)) { throw "Missing checksum manifest: $sumsPath" }
+          foreach ($asset in @($zipPath, $sumsPath, $pluginZipPath, $pluginSumsPath)) {
+            if (-not (Test-Path -LiteralPath $asset)) { throw "Missing release asset: $asset" }
+          }
           python -B -c @"
           import hashlib, sys, zipfile
           from pathlib import Path
-          zip_path = Path(r'$zipPath')
-          sums_path = Path(r'$sumsPath')
-          expected = {}
-          for line in sums_path.read_text(encoding='utf-8').splitlines():
-              if not line.strip():
-                  continue
-              digest, name = line.split('  ', 1)
-              expected[name] = digest.lower()
-          actual_zip = hashlib.sha256(zip_path.read_bytes()).hexdigest().lower()
-          if expected.get(zip_path.name) != actual_zip:
-              sys.exit(f'Archive SHA-256 mismatch for {zip_path.name}')
-          with zipfile.ZipFile(zip_path) as zf:
-              names = zf.namelist()
-              if set(names) != (set(expected) - {zip_path.name}):
-                  sys.exit(f'ZIP entries {sorted(names)} do not match SHA256SUMS.txt')
-              for name in names:
-                  actual = hashlib.sha256(zf.read(name)).hexdigest().lower()
-                  if expected[name] != actual:
-                      sys.exit(f'Entry SHA-256 mismatch for {name}')
-          print('PASS: verified release archive and all entries against SHA256SUMS.txt')
+
+          bundles = [
+              (Path(r'$zipPath'), Path(r'$sumsPath')),
+              (Path(r'$pluginZipPath'), Path(r'$pluginSumsPath')),
+          ]
+          seen_names = set()
+          for zip_path, sums_path in bundles:
+              for path in (zip_path, sums_path):
+                  if path.name in seen_names:
+                      sys.exit(f'Duplicate release asset filename: {path.name}')
+                  seen_names.add(path.name)
+              expected = {}
+              for line in sums_path.read_text(encoding='utf-8').splitlines():
+                  if not line.strip():
+                      continue
+                  digest, name = line.split('  ', 1)
+                  expected[name] = digest.lower()
+              actual_zip = hashlib.sha256(zip_path.read_bytes()).hexdigest().lower()
+              if expected.get(zip_path.name) != actual_zip:
+                  sys.exit(f'Archive SHA-256 mismatch for {zip_path.name}')
+              with zipfile.ZipFile(zip_path) as zf:
+                  names = zf.namelist()
+                  if set(names) != (set(expected) - {zip_path.name}):
+                      sys.exit(f'ZIP entries {sorted(names)} do not match {sums_path.name}')
+                  for name in names:
+                      actual = hashlib.sha256(zf.read(name)).hexdigest().lower()
+                      if expected[name] != actual:
+                          sys.exit(f'Entry SHA-256 mismatch for {name} in {zip_path.name}')
+              print(f'PASS: verified {zip_path.name} and all entries against {sums_path.name}')
           "@
           if ($LASTEXITCODE -ne 0) { throw "Release checksum verification failed" }
-          python -B tools/release_notes.py $tag $zipName $env:GITHUB_REPOSITORY $notesFile
+          python -B tools/release_notes.py $tag $zipName $env:GITHUB_REPOSITORY $notesFile --plugin-archive $pluginZipName
           if ($LASTEXITCODE -ne 0) { throw "Release notes generation failed" }
           $prevEap = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
@@ -228,11 +267,11 @@ jobs:
           $exists = ($LASTEXITCODE -eq 0)
           $ErrorActionPreference = $prevEap
           if ($exists) {
-            gh release upload $tag $zipPath $sumsPath --clobber
+            gh release upload $tag $zipPath $sumsPath $pluginZipPath $pluginSumsPath --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
             gh release edit $tag --title "Victoria 3 Logistics System $tag (Victoria 3 1.15.3 Win64)" --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
           } else {
-            gh release create $tag $zipPath $sumsPath --title "Victoria 3 Logistics System $tag (Victoria 3 1.15.3 Win64)" --notes-file $notesFile
+            gh release create $tag $zipPath $sumsPath $pluginZipPath $pluginSumsPath --title "Victoria 3 Logistics System $tag (Victoria 3 1.15.3 Win64)" --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
           }

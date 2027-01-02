@@ -66,7 +66,8 @@ uint64_t NowQpcUs() {
   if (!freq) return 0;
   LARGE_INTEGER now{};
   if (!QueryPerformanceCounter(&now) || now.QuadPart <= 0) return 0;
-  return uint64_t((__int128(now.QuadPart) * 1000000) / freq);
+  const uint64_t ticks = uint64_t(now.QuadPart);
+  return (ticks / freq) * 1000000ULL + ((ticks % freq) * 1000000ULL) / freq;
 }
 std::string TrimAscii(std::string s) {
   auto isWs = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
@@ -88,8 +89,34 @@ FnD3D11CreateDeviceAndSwapChain ResolveD3D11CreateDeviceAndSwapChain() {
   return s_fn;
 }
 // Persistent trampoline slots passed directly to hook_raw so callbacks never read unset pointers.
-void* g_origStateUpdateAccessAndImpactSlot = nullptr;
-void* g_origStateRebuildOrdersSlot = nullptr;
+v3::map_overlay::PersistentRawHookSlot g_origStateUpdateAccessAndImpactSlot;
+v3::map_overlay::PersistentRawHookSlot g_origStateRebuildOrdersSlot;
+v3::map_overlay::PersistentRawHookSlot g_origAccessScopeEndSlot;
+v3::map_overlay::PersistentRawHookSlot g_origDestroyNativeWorldSlot;
+v3::map_overlay::PersistentRawHookSlot g_origPresentSlot;
+v3::map_overlay::PersistentRawHookSlot g_origPresent1Slot;
+v3::map_overlay::PersistentRawHookSlot g_origResizeBuffersSlot;
+
+bool IsValidGfxServiceTable(const V3MF_API* api, const void** outSvc) {
+  if (outSvc) *outSvc = nullptr;
+  if (!api || !V3MF_HAS(api, get_service)) return false;
+  const void* svc = api->get_service(v3::gfx::kV3mfGfxServiceName);
+  if (!svc) return false;
+  if (outSvc) *outSvc = svc;
+  return true;
+}
+
+v3::map_overlay::RawHookInstallerOps MakeRawHookInstallerOps() {
+  v3::map_overlay::RawHookInstallerOps ops{};
+  ops.installRaw = [](const char* name, void* target, void* detour, void** outOriginalSlot,
+                      std::string* error) {
+    return v3::hooks::Install(name, target, detour, outOriginalSlot, v3::hooks::Kind::Raw, error);
+  };
+  ops.unhook = [](void* target, std::string* error) {
+    return v3::hooks::Disable(target, error);
+  };
+  return ops;
+}
 #ifndef FREIGHT_V3MF_PLUGIN
 std::wstring DetectChainDllName() {
   const std::wstring exeDir = DirectoryOf(ModulePath(nullptr));
@@ -1214,21 +1241,6 @@ void __fastcall EconomyCallbackThunk(void* ctx, void* result, void* args) {
 
 constexpr const char* kWindowTitle = "Ironroad debug - Victoria 3";
 
-bool IsMouseMessage(UINT msg) {
-  switch (msg) {
-    case WM_MOUSEMOVE:
-    case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
-    case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK:
-    case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK:
-    case WM_XBUTTONDOWN: case WM_XBUTTONUP: case WM_XBUTTONDBLCLK:
-    case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
-    case WM_SETCURSOR:
-      return true;
-    default:
-      return false;
-  }
-}
-
 }  // namespace
 
 Overlay::~Overlay() {
@@ -1242,8 +1254,403 @@ Overlay& Overlay::Instance() {
   return *o;
 }
 
+void Overlay::HostSessionResetDispatch(uint64_t sessionGen, uint32_t reason) {
+  Instance().OnHostSessionReset(sessionGen, reason);
+}
+
+void Overlay::HostServiceRemovedDispatch(const char* serviceName) {
+  Instance().OnHostServiceRemoved(serviceName);
+}
+
+void Overlay::HostProcessExitDispatch(int32_t exitCode) {
+  Instance().OnProcessExit(exitCode);
+}
+
+void Overlay::OnPluginsLoadedConfigEvent(const char*, void*, void* user) {
+  try {
+    auto* self = static_cast<Overlay*>(user);
+    if (!self) return;
+    const bool wasPendingSeed = self->m_configBridge.IsPendingSeed();
+    if (!self->m_configBridge.OnPluginsLoaded(self->m_configBridgeValues)) return;
+    if (!wasPendingSeed && self->m_configBridge.IsSeeded()) {
+      self->ApplyLiveConfigBridgeValues(self->m_configBridgeValues);
+    }
+  } catch (...) {
+  }
+}
+
+void Overlay::OnConfigChangedEvent(const char*, void*, void* user) {
+  try {
+    auto* self = static_cast<Overlay*>(user);
+    if (!self) return;
+    (void)self->m_configBridge.OnConfigChanged(self->m_configBridgeValues);
+  } catch (...) {
+  }
+}
+
+void Overlay::PushConfigOnMainThunk(void* user) {
+  try {
+    auto* self = static_cast<Overlay*>(user);
+    if (!self || !self->m_configPushPending.exchange(false, std::memory_order_acq_rel)) return;
+    ConfigBridgeValues values{};
+    {
+      std::lock_guard<std::mutex> lock(self->m_configPushMutex);
+      values = self->m_pendingConfigPush;
+    }
+    if (self->m_configBridge.IsServiceActive()) {
+      (void)self->m_configBridge.PushValuesToHost(values);
+    }
+  } catch (...) {
+  }
+}
+
+void Overlay::ScheduleConfigPushToHost() {
+  if (!v3::v3mf_bridge::IsHostPluginMode() || !m_configBridge.IsServiceActive()) return;
+  const V3MF_API* api = v3::v3mf_bridge::GetHostApi();
+  if (!api || !V3MF_HAS(api, run_on_main)) return;
+  {
+    std::lock_guard<std::mutex> lock(m_configPushMutex);
+    m_pendingConfigPush = ConfigBridgeValues::FromSettings(m_settings);
+  }
+  if (!m_configPushPending.exchange(true, std::memory_order_acq_rel)) {
+    if (api->run_on_main(&Overlay::PushConfigOnMainThunk, this) != V3MF_OK) {
+      m_configPushPending.store(false, std::memory_order_release);
+    }
+  }
+}
+
+void Overlay::ApplyLiveConfigBridgeValues(const ConfigBridgeValues& updated) {
+  const bool prevNativeEnabled = m_settings.nativeEnabled;
+  const int prevRouteMode = m_settings.routeMode;
+  updated.ApplyToSettings(m_settings, /*includeRestartKeys=*/false);
+  if (prevNativeEnabled && !m_settings.nativeEnabled) {
+    ClearRoute();
+  }
+  if (prevRouteMode != m_settings.routeMode && m_wantsRoute.load()) {
+    RequestRoute(m_from, m_to);
+  }
+  m_economyWrites.Configure(m_settings);
+  if (m_settings.economyBeta > 0.0f || m_settings.economySettle) {
+    EnsureEconomyWriteHooks();
+  } else {
+    m_economyClock.Disable();
+    ResetShadowWeeks();
+  }
+  RequestNativeSnapshot(true);
+  std::string iniErr;
+  if (!V3mfConfigBridge::SyncFreightIniPreservingOtherKeys(
+          m_settingsPath, updated, /*includeRestartKeys=*/false, &iniErr)) {
+    V3_WARN("failed to sync freight.ini from v3mf.config.v1: %s", iniErr.c_str());
+  }
+}
+
+void Overlay::InstallConfigBridge(const V3MF_API* api) {
+  if (!api || !v3::v3mf_bridge::IsHostPluginMode()) return;
+  const std::wstring pluginDir = DirectoryOf(m_settingsPath);
+  m_configBridgeValues = ConfigBridgeValues::FromSettings(m_settings);
+  m_configBridge.SetLiveChangeCallback(
+      [this](const ConfigBridgeValues& updated) { ApplyLiveConfigBridgeValues(updated); });
+  if (!m_configBridge.DefineOptions(api, pluginDir, m_configBridgeValues)) {
+    return;
+  }
+  if (!m_configBridge.IsPendingSeed()) {
+    // Already seeded or fresh install: adopt host values immediately before configuring economy.
+    m_configBridgeValues.ApplyToSettings(m_settings, /*includeRestartKeys=*/true);
+  }
+  if (V3MF_HAS(api, on_event)) {
+    const int rc1 = api->on_event(V3MF_EVENT_PLUGINS_LOADED, &Overlay::OnPluginsLoadedConfigEvent, this);
+    const int rc2 = api->on_event(V3MF_EVENT_CONFIG_CHANGED, &Overlay::OnConfigChangedEvent, this);
+    if (rc1 == V3MF_OK && rc2 == V3MF_OK) {
+      m_configEventsSubscribed = true;
+    } else {
+      if (V3MF_HAS(api, off_event)) {
+        if (rc2 == V3MF_OK) (void)api->off_event(V3MF_EVENT_CONFIG_CHANGED, &Overlay::OnConfigChangedEvent, this);
+        if (rc1 == V3MF_OK) (void)api->off_event(V3MF_EVENT_PLUGINS_LOADED, &Overlay::OnPluginsLoadedConfigEvent, this);
+      }
+      V3_WARN("failed to subscribe v3mf.config.v1 lifecycle events (rc1=%d rc2=%d)", rc1, rc2);
+    }
+  }
+}
+
+void Overlay::EnsureDiagnosticArrowHooks() {
+  static std::mutex diagInstallMutex;
+  std::lock_guard<std::mutex> lock(diagInstallMutex);
+  if (!Game::Instance().Ready() || !Game::Instance().Base()) return;
+  if (m_arrowHotPathHooks.AreDiagnosticHooksInstalled() ||
+      m_diagArrowHooksInstalled.load(std::memory_order_acquire)) {
+    return;
+  }
+  const bool wantDiag = v3::map_overlay::ShouldInstallDiagnosticArrowHooks(
+      m_piggyback, v3::map_overlay::IsArrowCaptureEnvEnabled());
+  if (!wantDiag) return;
+
+  uint8_t* base = Game::Instance().Base();
+  std::string hookErr;
+  const bool setPathOk = v3::hooks::Install(
+      "arrow_set_path", base + kRvaSetPath, reinterpret_cast<void*>(&Overlay::SetPathThunk),
+      v3::map_overlay::SetPathHookSlot().RawSlotAddress(), v3::hooks::Kind::Raw, &hookErr);
+  const bool appendOk = setPathOk && v3::hooks::Install(
+      "arrow_bucket_append", base + kRvaBucketAppend, reinterpret_cast<void*>(&Overlay::AppendThunk),
+      v3::map_overlay::BucketAppendHookSlot().RawSlotAddress(), v3::hooks::Kind::Raw, &hookErr);
+  if (setPathOk && appendOk) {
+    m_diagArrowHooksInstalled.store(true, std::memory_order_release);
+    V3_INFO("diagnostic arrow hooks installed on demand (setPath=%p append=%p)",
+            base + kRvaSetPath, base + kRvaBucketAppend);
+  } else {
+    if (setPathOk) {
+      std::string rbErr;
+      (void)v3::hooks::Disable(base + kRvaSetPath, &rbErr);
+    }
+    V3_WARN("diagnostic arrow hooks unavailable: %s", hookErr.c_str());
+  }
+}
+
+bool Overlay::InstallLocalDxgiHooks(std::string* error) {
+  std::lock_guard<std::mutex> lock(m_localDxgiInstallMutex);
+  if (m_localDxgiHooksInstalled.load(std::memory_order_acquire)) {
+    m_presentHooked = true;
+    return true;
+  }
+
+#ifndef FREIGHT_V3MF_PLUGIN
+  // shortcut: the standard chain lost Present after frame one here. Replace this boot-thread delay once a reliable first-frame signal is available.
+  const std::wstring chainDll = DetectChainDllName();
+  if (Game::Instance().Ready() && GetModuleHandleW(chainDll.c_str())) {
+    V3_INFO("detected chain module '%s'; delaying DXGI probe 9 s", Narrow(chainDll).c_str());
+    Sleep(9000);
+  }
+#endif
+
+  // Build a throwaway swap chain to resolve IDXGISwapChain::Present. This runs on
+  // the bootstrap thread (or main thread under V3MF), never under the loader lock.
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = DefWindowProcW;
+  wc.hInstance = GetModuleHandleW(nullptr);
+  wc.lpszClassName = L"IronroadProbeWindow";
+  RegisterClassExW(&wc);
+  HWND probe = CreateWindowExW(0, L"IronroadProbeWindow", L"", WS_POPUP, 0, 0, 8, 8, nullptr,
+                               nullptr, wc.hInstance, nullptr);
+  if (!probe) {
+    if (error) *error = "probe window creation failed";
+    return false;
+  }
+
+  DXGI_SWAP_CHAIN_DESC desc{};
+  desc.BufferCount = 1;
+  desc.BufferDesc.Width = 8;
+  desc.BufferDesc.Height = 8;
+  desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+  desc.OutputWindow = probe;
+  desc.SampleDesc.Count = 1;
+  desc.Windowed = TRUE;
+  desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+
+  IDXGISwapChain* probeSwap = nullptr;
+  ID3D11Device* probeDevice = nullptr;
+  ID3D11DeviceContext* probeContext = nullptr;
+  D3D_FEATURE_LEVEL level{};
+  auto d3d11Create = ResolveD3D11CreateDeviceAndSwapChain();
+  HRESULT hr = d3d11Create
+                   ? d3d11Create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                                 D3D11_SDK_VERSION, &desc, &probeSwap, &probeDevice, &level, &probeContext)
+                   : E_FAIL;
+  if (FAILED(hr) || !probeSwap) {
+    DestroyWindow(probe);
+    UnregisterClassW(L"IronroadProbeWindow", wc.hInstance);
+    if (error) *error = "probe D3D11 device creation failed";
+    return false;
+  }
+
+  void** vt = *(void***)probeSwap;
+  void* presentAddr = vt[8];
+  void* resizeAddr = vt[13];
+  IDXGISwapChain1* probeSwap1 = nullptr;
+  void* present1Addr = nullptr;
+  if (SUCCEEDED(probeSwap->QueryInterface(__uuidof(IDXGISwapChain1),
+                                          reinterpret_cast<void**>(&probeSwap1))) && probeSwap1) {
+    present1Addr = (*(void***)probeSwap1)[22];
+    probeSwap1->Release();
+  }
+  std::string hookErr;
+#ifdef FREIGHT_V3MF_PLUGIN
+  const bool presentOk = v3::hooks::InstallSafe("dxgi_present", presentAddr,
+                                                &Overlay::PresentSafePre, &Overlay::PresentSafePost,
+                                                nullptr, &hookErr);
+  const bool present1Ok = present1Addr && present1Addr != presentAddr &&
+                          v3::hooks::InstallSafe("dxgi_present1", present1Addr,
+                                                 &Overlay::Present1SafePre, &Overlay::Present1SafePost,
+                                                 nullptr, &hookErr);
+  const bool resizeOk = v3::hooks::InstallSafe("dxgi_resize_buffers", resizeAddr,
+                                               &Overlay::ResizeBuffersSafePre, &Overlay::ResizeBuffersSafePost,
+                                               nullptr, &hookErr);
+#else
+  const bool presentOk = v3::hooks::Install("dxgi_present", presentAddr,
+                                            reinterpret_cast<void*>(&Overlay::PresentThunk),
+                                            g_origPresentSlot.RawSlotAddress(), v3::hooks::Kind::Safe, &hookErr);
+  const bool present1Ok = present1Addr && present1Addr != presentAddr &&
+                          v3::hooks::Install("dxgi_present1", present1Addr,
+                                             reinterpret_cast<void*>(&Overlay::Present1Thunk),
+                                             g_origPresent1Slot.RawSlotAddress(), v3::hooks::Kind::Safe, &hookErr);
+  const bool resizeOk = v3::hooks::Install("dxgi_resize_buffers", resizeAddr,
+                                           reinterpret_cast<void*>(&Overlay::ResizeBuffersThunk),
+                                           g_origResizeBuffersSlot.RawSlotAddress(), v3::hooks::Kind::Safe, &hookErr);
+#endif
+  probeSwap->Release();
+  probeContext->Release();
+  probeDevice->Release();
+  DestroyWindow(probe);
+  UnregisterClassW(L"IronroadProbeWindow", wc.hInstance);
+
+  if (presentOk) m_dxgiPresentTarget = presentAddr;
+  if (present1Ok) m_dxgiPresent1Target = present1Addr;
+  if (resizeOk) m_dxgiResizeTarget = resizeAddr;
+  m_presentHooked = presentOk || present1Ok;
+  if (!m_presentHooked) {
+    if (resizeOk) {
+      std::string rbErr;
+      (void)v3::hooks::Disable(resizeAddr, &rbErr);
+      m_dxgiResizeTarget = nullptr;
+    }
+    if (error) *error = hookErr.empty() ? "Present hook installation failed" : hookErr;
+    return false;
+  }
+  m_localDxgiHooksInstalled.store(true, std::memory_order_release);
+  V3_INFO("local DXGI hooks installed (present=%p present1=%p resize=%p resize_ok=%d)",
+          presentAddr, present1Addr, resizeAddr, int(resizeOk));
+  return true;
+}
+
+void Overlay::RollbackMainPhase() noexcept {
+  try {
+    m_installCompleted.store(false, std::memory_order_release);
+    v3::v3mf_bridge::SetSessionResetCallback(nullptr);
+    v3::v3mf_bridge::SetServiceRemovedCallback(nullptr);
+    v3::v3mf_bridge::SetProcessExitCallback(nullptr);
+
+    const V3MF_API* api = v3::v3mf_bridge::GetHostApi();
+    if (m_configEventsSubscribed && api && V3MF_HAS(api, off_event)) {
+      (void)api->off_event(V3MF_EVENT_CONFIG_CHANGED, &Overlay::OnConfigChangedEvent, this);
+      (void)api->off_event(V3MF_EVENT_PLUGINS_LOADED, &Overlay::OnPluginsLoadedConfigEvent, this);
+    }
+    m_configEventsSubscribed = false;
+    (void)m_configBridge.OnServiceRemoved(V3MF_CONFIG_SERVICE);
+
+    if (m_gfxAdapter) {
+      m_gfxAdapter->Deactivate();
+    }
+    if (m_mapOverlayAdapter) {
+      m_mapOverlayAdapter->Deactivate();
+    }
+
+    if (Game::Instance().Ready() && Game::Instance().Base()) {
+      uint8_t* base = Game::Instance().Base();
+      std::string ignored;
+      if (m_diagArrowHooksInstalled.exchange(false, std::memory_order_acq_rel)) {
+        (void)v3::hooks::Disable(base + kRvaBucketAppend, &ignored);
+        (void)v3::hooks::Disable(base + kRvaSetPath, &ignored);
+      }
+      if (m_nativeHooks) {
+        m_arrowHotPathHooks.Uninstall(MakeRawHookInstallerOps());
+        m_nativeHooks = false;
+      }
+      if (m_economyHooksInstalled.exchange(false, std::memory_order_acq_rel)) {
+        (void)v3::hooks::Disable(base + kRvaStateRebuildOrders, &ignored);
+        (void)v3::hooks::Disable(base + kRvaStateUpdateAccessAndImpact, &ignored);
+      }
+      if (m_accessScopeHookInstalled.exchange(false, std::memory_order_acq_rel)) {
+        (void)v3::hooks::Disable(base + kRvaAccessScopeEnd, &ignored);
+      }
+      if (m_retireHookInstalled.exchange(false, std::memory_order_acq_rel)) {
+        (void)v3::hooks::Disable(base + kRvaDestroyNativeWorld, &ignored);
+      }
+      m_nativeCaptureHooked.store(false, std::memory_order_release);
+    }
+
+    if (m_localDxgiHooksInstalled.exchange(false, std::memory_order_acq_rel)) {
+      std::string ignored;
+      if (m_dxgiResizeTarget) (void)v3::hooks::Disable(m_dxgiResizeTarget, &ignored);
+      if (m_dxgiPresent1Target) (void)v3::hooks::Disable(m_dxgiPresent1Target, &ignored);
+      if (m_dxgiPresentTarget) (void)v3::hooks::Disable(m_dxgiPresentTarget, &ignored);
+      m_dxgiResizeTarget = nullptr;
+      m_dxgiPresent1Target = nullptr;
+      m_dxgiPresentTarget = nullptr;
+    }
+    m_presentHooked = false;
+    m_useSharedGfxHost.store(false, std::memory_order_release);
+    m_economyWrites.Clear();
+    m_economyClock.Reset();
+    ResetCaptureSidecarState();
+    PublishNativeLogisticsSort(nullptr);
+    v3::v3mf_bridge::ClearShadowValuation();
+  } catch (...) {
+  }
+}
+
+void Overlay::OnHostSessionReset(uint64_t sessionGen, uint32_t reason) noexcept {
+  // Never join worker threads here; only advance epoch and invalidate owned state.
+  try {
+    const uint64_t nextWorld = m_economyWorld.fetch_add(1, std::memory_order_acq_rel) + 1;
+    m_snapshotMailbox.Retire();
+    m_economyClock.Reset();
+    m_economyWrites.Clear();
+    ResetCaptureSidecarState();
+    PublishNativeLogisticsSort(nullptr);
+    m_freightKey.store(0, std::memory_order_release);
+    m_nativePoolWorld.store(0, std::memory_order_release);
+    m_nativeRecoveryStatusDirty.store(true, std::memory_order_release);
+    if (m_mapOverlayAdapter) {
+      m_mapOverlayAdapter->OnSessionReset(sessionGen, nextWorld);
+    }
+    V3_INFO("host session reset event: gen=%llu reason=0x%x next_world=%llu",
+            (unsigned long long)sessionGen, unsigned(reason), (unsigned long long)nextWorld);
+  } catch (...) {
+  }
+}
+
+void Overlay::OnHostServiceRemoved(const char* serviceName) noexcept {
+  if (!serviceName || !serviceName[0]) return;
+  try {
+    (void)m_configBridge.OnServiceRemoved(serviceName);
+    if (m_gfxAdapter) {
+      m_gfxAdapter->OnServiceRemoved(serviceName);
+      if (m_gfxAdapter->BackendKind() == v3::gfx::GfxBackendKind::LocalDxgi) {
+        m_useSharedGfxHost.store(false, std::memory_order_release);
+      }
+    }
+    if (m_mapOverlayAdapter) {
+      m_mapOverlayAdapter->OnServiceRemoved(serviceName);
+    }
+    V3_WARN("host service removed: %s", serviceName);
+  } catch (...) {
+  }
+}
+
+void Overlay::OnProcessExit(int32_t exitCode) noexcept {
+  // Strict non-blocking shutdown under RtlExitUserProcess:
+  // NEVER call join(), Deactivate(), ShutdownImGuiState(), SetWindowLongPtrW,
+  // D3D11 Release(), or unhook() (can deadlock with render/UI threads or MinHook SuspendThread).
+  try {
+    m_nativeCaptureHooked.store(false, std::memory_order_release);
+    m_economyHooksInstalled.store(false, std::memory_order_release);
+    m_visible.store(false, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lock(m_sidecarQueueMutex);
+      m_sidecarStopping = true;
+      m_sidecarQueue.clear();
+    }
+    m_sidecarQueueCv.notify_all();
+    (void)m_configBridge.OnServiceRemoved(V3MF_CONFIG_SERVICE);
+    V3_INFO("process exit notification received (code=%d); non-blocking stop signaled", int(exitCode));
+    LogFlush(true);
+  } catch (...) {
+  }
+}
+
 bool Overlay::Install(std::string* error) {
   Game& game = Game::Instance();
+  const V3MF_API* hostApi = v3::v3mf_bridge::GetHostApi();
 
   HMODULE self = nullptr;
   GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -1260,19 +1667,36 @@ bool Overlay::Install(std::string* error) {
     if (!root.empty()) m_settingsPath = root + L"\\freight.ini";
   }
   {
-    // ShadowStateStore appends "freight/state/<world_key>". Strip trailing "freight"
-    // component so checkpoints land at <freightDir>/state/<world_key>/.
     const auto settingsDir = DirectoryOf(m_settingsPath);
     const std::filesystem::path p(settingsDir);
-    std::wstring leaf = p.filename().wstring();
-    for (wchar_t& c : leaf) if (c >= L'A' && c <= L'Z') c += L'a' - L'A';
-    const std::filesystem::path baseDir = (leaf == L"freight") ? p.parent_path() : p;
-    if (!baseDir.empty()) m_shadowStore = std::make_unique<ShadowStateStore>(baseDir, 16);
+    if (v3::v3mf_bridge::IsHostPluginMode()) {
+      // Plugin mode stores checkpoints directly under <pluginDir>/state/<world_key>/.
+      if (!p.empty()) m_shadowStore = std::make_unique<ShadowStateStore>(p, 16, false);
+    } else {
+      // Standalone ShadowStateStore appends "freight/state/<world_key>". Strip trailing
+      // "freight" component so checkpoints land at <freightDir>/state/<world_key>/.
+      std::wstring leaf = p.filename().wstring();
+      for (wchar_t& c : leaf) if (c >= L'A' && c <= L'Z') c += L'a' - L'A';
+      const std::filesystem::path baseDir = (leaf == L"freight") ? p.parent_path() : p;
+      if (!baseDir.empty()) m_shadowStore = std::make_unique<ShadowStateStore>(baseDir, 16, true);
+    }
   }
   LoadSettings();
+  InstallConfigBridge(hostApi);
   m_economyWrites.Configure(m_settings);
+  v3::v3mf_bridge::SetSessionResetCallback(&Overlay::HostSessionResetDispatch);
+  v3::v3mf_bridge::SetServiceRemovedCallback(&Overlay::HostServiceRemovedDispatch);
+  v3::v3mf_bridge::SetProcessExitCallback(&Overlay::HostProcessExitDispatch);
+
   wchar_t clearBuf[8]{};
   m_clearTest = GetEnvironmentVariableW(L"IRONROAD_CLEAR_TEST", clearBuf, 8) > 0;
+  m_emptyUi = GetEnvironmentVariableW(L"IRONROAD_EMPTY_UI", nullptr, 0) > 0;
+  m_noRender = GetEnvironmentVariableW(L"IRONROAD_NO_RENDER", nullptr, 0) > 0;
+  m_readbackWanted = GetEnvironmentVariableW(L"IRONROAD_READBACK", nullptr, 0) > 0;
+  const bool initialVisible =
+      (GetEnvironmentVariableW(L"IRONROAD_DEBUG_UI", nullptr, 0) > 0) || m_readbackWanted;
+  m_visible.store(initialVisible, std::memory_order_release);
+
   wchar_t timing[2]{};
   LARGE_INTEGER frequency{};
   m_frameTiming=GetEnvironmentVariableW(L"IRONROAD_FRAME_TIMING",timing,2)==1 && timing[0]==L'1' &&
@@ -1330,31 +1754,40 @@ bool Overlay::Install(std::string* error) {
       if(!InstallNativeLogisticsSort(base,&why))V3_WARN("native logistics sorting unavailable: %s",why.c_str());
     }
     if (m_settings.nativeVariables && m_stateDataLoaded) {
-      void* end=base+kRvaAccessScopeEnd;
-      void* retire=base+kRvaDestroyNativeWorld;
-#ifdef FREIGHT_V3MF_PLUGIN
-      const bool retireOk = v3::hooks::Install("destroy_native_world", retire,
-                                               reinterpret_cast<void*>(&Overlay::DestroyNativeWorldSafePre),
-                                               nullptr, v3::hooks::Kind::Safe, &hookErr);
-#else
-      const bool retireOk = v3::hooks::Install("destroy_native_world", retire,
-                                               reinterpret_cast<void*>(&Overlay::DestroyNativeWorldThunk),
-                                               &m_origDestroyNativeWorld, v3::hooks::Kind::Safe, &hookErr);
-#endif
-      const bool endOk = retireOk && v3::hooks::Install("access_scope_end", end,
-                                                        reinterpret_cast<void*>(&Overlay::AccessScopeEndThunk),
-                                                        &m_origAccessScopeEnd, v3::hooks::Kind::Raw, &hookErr);
-      if (retireOk && endOk) {
-        if (m_settings.economyBeta > 0 || m_settings.economySettle) EnsureEconomyWriteHooks();
-        m_nativeCaptureHooked.store(true);
-        RequestNativeSnapshot();
-        V3_INFO("native world retirement and completed command snapshot hooks installed");
+      if (game.HasAccessScopeEndConflict()) {
+        V3_WARN("AccessScopeEnd (0x%x) occupied by exclusive hook; degrading native capture/economy writes",
+                unsigned(kRvaAccessScopeEnd));
       } else {
-        if (retireOk) {
-          std::string rbErr;
-          v3::hooks::Disable(retire, &rbErr);
+        void* end=base+kRvaAccessScopeEnd;
+        void* retire=base+kRvaDestroyNativeWorld;
+#ifdef FREIGHT_V3MF_PLUGIN
+        const bool retireOk = v3::hooks::InstallSafe("destroy_native_world", retire,
+                                                     &Overlay::DestroyNativeWorldSafePre,
+                                                     nullptr, nullptr, &hookErr);
+#else
+        const bool retireOk = v3::hooks::Install("destroy_native_world", retire,
+                                                 reinterpret_cast<void*>(&Overlay::DestroyNativeWorldThunk),
+                                                 g_origDestroyNativeWorldSlot.RawSlotAddress(),
+                                                 v3::hooks::Kind::Safe, &hookErr);
+#endif
+        const bool endOk = retireOk && v3::hooks::Install("access_scope_end", end,
+                                                          reinterpret_cast<void*>(&Overlay::AccessScopeEndThunk),
+                                                          g_origAccessScopeEndSlot.RawSlotAddress(),
+                                                          v3::hooks::Kind::Raw, &hookErr);
+        if (retireOk && endOk) {
+          m_retireHookInstalled.store(true, std::memory_order_release);
+          m_accessScopeHookInstalled.store(true, std::memory_order_release);
+          if (m_settings.economyBeta > 0 || m_settings.economySettle) EnsureEconomyWriteHooks();
+          m_nativeCaptureHooked.store(true);
+          RequestNativeSnapshot();
+          V3_INFO("native world retirement and completed command snapshot hooks installed");
+        } else {
+          if (retireOk) {
+            std::string rbErr;
+            (void)v3::hooks::Disable(retire, &rbErr);
+          }
+          V3_WARN("native world retirement/capture hook failed (%s); economy unavailable", hookErr.c_str());
         }
-        V3_WARN("native world retirement/capture hook failed (%s); economy unavailable", hookErr.c_str());
       }
     }
     if (m_settings.probeAccess && !kNativeDiagnosticsVerified)
@@ -1443,33 +1876,124 @@ bool Overlay::Install(std::string* error) {
         V3_WARN("script register probe hook failed: %s", hookErr.c_str());
       }
     }
-#ifdef FREIGHT_V3MF_PLUGIN
-    auto* v3mfApi = v3::hooks::GetV3mfApi();
-    const bool passOk = v3mfApi && V3MF_HAS(v3mfApi, hook_safe) &&
-                        v3mfApi->hook_safe(base + kRvaRenderPass, &Overlay::PassSafePre, &Overlay::PassSafePost, nullptr) == V3MF_OK;
-#else
-    const bool passOk = v3::hooks::Install("arrow_render_pass", base + kRvaRenderPass,
-                                           reinterpret_cast<void*>(&Overlay::PassThunk),
-                                           &m_origPass, v3::hooks::Kind::Safe, &hookErr);
-#endif
-    const bool setPathOk = v3::hooks::Install("arrow_set_path", base + kRvaSetPath,
-                                              reinterpret_cast<void*>(&Overlay::SetPathThunk),
-                                              &m_origSetPath, v3::hooks::Kind::Raw, &hookErr);
-    const bool appendOk = v3::hooks::Install("arrow_bucket_append", base + kRvaBucketAppend,
-                                             reinterpret_cast<void*>(&Overlay::AppendThunk),
-                                             &m_origAppend, v3::hooks::Kind::Raw, &hookErr);
-    if (passOk && setPathOk && appendOk) {
-      m_nativeHooks = true;
-      V3_INFO("native hooks installed (render pass %p, set path %p, append %p)",
-              base + kRvaRenderPass, base + kRvaSetPath, base + kRvaBucketAppend);
+
+    // Wire ResilientMapOverlayAdapter. Keep preferV3mfMapOverlayService=false (default)
+    // because current PR #33 runtime ships has_backend==0 and Path-A would otherwise
+    // shadow LocalMapOverlayAdapter's live 8,192-slot engine CArrow renderer.
+    v3::map_overlay::MapOverlayFactoryOptions mapOpts{};
+    mapOpts.preferV3mfMapOverlayService = false;
+    mapOpts.hasGfxCapability = v3::v3mf_bridge::IsHostPluginMode();
+    mapOpts.v3mfMapOverlayService =
+        (hostApi && V3MF_HAS(hostApi, get_service))
+            ? hostApi->get_service(v3::map_overlay::kV3mfMapOverlayServiceName)
+            : nullptr;
+    mapOpts.localConfig.initialWorldEpoch = m_economyWorld.load();
+    mapOpts.localConfig.initialSessionGen = v3::v3mf_bridge::QueryHostSessionGen();
+    auto& ops = mapOpts.localConfig.ops;
+    ops.moduleBase = reinterpret_cast<uint64_t>(base);
+    ops.gameAllocator = game.GameAllocator();
+    ops.memoryReader = [](uint64_t address, void* out, size_t bytes) {
+      SIZE_T copied = 0;
+      return address && bytes <= UINT64_MAX - address &&
+             ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address),
+                               out, bytes, &copied) &&
+             copied == bytes;
+    };
+    ops.clockSeconds = []() {
+      static const LARGE_INTEGER freq = []() {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f;
+      }();
+      LARGE_INTEGER now{};
+      QueryPerformanceCounter(&now);
+      return freq.QuadPart > 0 ? double(now.QuadPart) / double(freq.QuadPart) : 0.0;
+    };
+    ops.resolveArrowType = [](const char* style, std::string* errOut) {
+      return Game::Instance().ResolveArrowType(style, errOut);
+    };
+    ops.forgetArrowTypes = []() { Game::Instance().ForgetArrowTypes(); };
+    ops.createSupplyArrow = [](void* arrowType) {
+      void* arrow = Game::Instance().CreateSupplyArrow(arrowType);
+      if (arrow) {
+        float* matrix = reinterpret_cast<float*>(static_cast<uint8_t*>(arrow) + kOffMatrix);
+        std::memset(matrix, 0, 0x40);
+        matrix[0] = matrix[5] = matrix[10] = matrix[15] = 1.0f;
+        *(static_cast<uint8_t*>(arrow) + kOffFlags) |= 6u;
+      }
+      return arrow;
+    };
+    ops.allocateGameMemory = [](size_t bytes, size_t alignment) {
+      return Game::Instance().AllocateGameMemory(bytes, alignment);
+    };
+    ops.setPath = [this](void* arrow, ArrowPath* path) {
+      m_inSetPath = true;
+      const bool ok = Game::Instance().SetPath(arrow, path);
+      m_inSetPath = false;
+      return ok;
+    };
+    ops.ensureConstants = [this](void* arrow) {
+      Game::Instance().EnsureConstants(arrow);
+      ++m_uploadedRoutes;
+    };
+    ops.readArrowBuffers = [](void* arrow, void** outVertex, void** outConstant) {
+      if (!arrow) return;
+      if (outVertex) *outVertex = *reinterpret_cast<void**>(static_cast<uint8_t*>(arrow) + kOffVertexBuffer);
+      if (outConstant) *outConstant = *reinterpret_cast<void**>(static_cast<uint8_t*>(arrow) + kOffConstantBuffer);
+    };
+    ops.setArrowVisibleFlag = [](void* arrow, bool active) {
+      if (!arrow) return;
+      auto* flags = static_cast<uint8_t*>(arrow) + kOffFlags;
+      if (active) *flags |= 1u;
+      else *flags &= static_cast<uint8_t>(~1u);
+    };
+    ops.submitArrow = [this](void* arrow, void* rawPassContext) {
+      m_submittingOwn = true;
+      Game::Instance().Submit(arrow, rawPassContext);
+      m_submittingOwn = false;
+    };
+    ops.isRecoveryCurrent = [this](uint64_t worldEpoch, uint64_t /*sessionGen*/) {
+      if (!m_logisticsSession) return false;
+      const uint64_t world = m_economyWorld.load();
+      if (world != worldEpoch) return false;
+      const auto status = m_logisticsSession->Status();
+      const auto frame = m_logisticsSession->Frame();
+      return frame && !status.synthetic && status.world == world && frame->world == world &&
+             m_logisticsSession->FrameIsCurrent(frame, status.applied);
+    };
+    ops.onBackendFallback = [](const char* reason) {
+      V3_WARN("map overlay adapter fell back to local-ribbon-pool: %s", reason ? reason : "unknown");
+    };
+
+    m_mapOverlayAdapter = std::make_unique<v3::map_overlay::ResilientMapOverlayAdapter>(std::move(mapOpts));
+    std::string mapErr;
+    if (!m_mapOverlayAdapter->Activate(&mapErr)) {
+      V3_ERR("map overlay adapter activation failed: %s", mapErr.c_str());
     } else {
-      std::string rbErr;
-      if (appendOk) v3::hooks::Disable(base + kRvaBucketAppend, &rbErr);
-      if (setPathOk) v3::hooks::Disable(base + kRvaSetPath, &rbErr);
-      if (passOk) v3::hooks::Disable(base + kRvaRenderPass, &rbErr);
-      V3_ERR("native hook installation failed (pass=%d setPath=%d append=%d: %s)",
-             int(passOk), int(setPathOk), int(appendOk), hookErr.c_str());
+      V3_INFO("map overlay adapter active: backend=%s", m_mapOverlayAdapter->BackendName());
     }
+
+    // Hot-path RenderPass uses hook_raw + static persistent RenderPassHookSlot().
+    // SetPath and BucketAppend are installed ONLY on demand (piggyback or IRONROAD_CAPTURE_ARROWS).
+    v3::map_overlay::ArrowHotPathHookTargets arrowTargets{};
+    arrowTargets.renderPassTarget = base + kRvaRenderPass;
+    arrowTargets.renderPassDetour = reinterpret_cast<void*>(&Overlay::PassThunk);
+    arrowTargets.setPathTarget = base + kRvaSetPath;
+    arrowTargets.setPathDetour = reinterpret_cast<void*>(&Overlay::SetPathThunk);
+    arrowTargets.bucketAppendTarget = base + kRvaBucketAppend;
+    arrowTargets.bucketAppendDetour = reinterpret_cast<void*>(&Overlay::AppendThunk);
+    v3::map_overlay::ArrowHotPathHookPolicy arrowPolicy{};
+    arrowPolicy.piggyback = m_piggyback;
+    arrowPolicy.envCaptureArrows = v3::map_overlay::IsArrowCaptureEnvEnabled();
+
+    if (m_arrowHotPathHooks.Install(MakeRawHookInstallerOps(), arrowTargets, arrowPolicy, &hookErr)) {
+      m_nativeHooks = true;
+      V3_INFO("native arrow hooks installed (renderPass=%p hook_raw, diagHooks=%d)",
+              base + kRvaRenderPass, int(m_arrowHotPathHooks.AreDiagnosticHooksInstalled()));
+    } else {
+      V3_ERR("native arrow hook installation failed: %s", hookErr.c_str());
+    }
+
     if (m_settings.probeEconomy && kNativeDiagnosticsVerified) {
       void* target = base + 0x019791F0;
       if (v3::hooks::Install("economy_callback", target, reinterpret_cast<void*>(&EconomyCallbackThunk),
@@ -1504,102 +2028,84 @@ bool Overlay::Install(std::string* error) {
     V3_WARN("native profile not ready; arrow hooks disabled");
   }
 
-#ifndef FREIGHT_V3MF_PLUGIN
-  // shortcut: the standard chain lost Present after frame one here. Replace this boot-thread delay once a reliable first-frame signal is available.
-  const std::wstring chainDll = DetectChainDllName();
-  if (Game::Instance().Ready() && GetModuleHandleW(chainDll.c_str())) {
-    V3_INFO("detected chain module '%s'; delaying DXGI probe 9 s", Narrow(chainDll).c_str());
-    Sleep(9000);
+  // Wire ResilientGfxHostAdapter (Path A v3mf.gfx.v1 preferred in plugin mode,
+  // automatic fallback to LocalDxgiGfxAdapter on absence or runtime service removal).
+  v3::gfx::GfxHostFactoryOptions gfxOpts{};
+  const void* hostGfxSvc = nullptr;
+  const bool pluginMode = v3::v3mf_bridge::IsHostPluginMode();
+  gfxOpts.preferV3mfGfxService = pluginMode;
+  gfxOpts.hasGfxCapability = pluginMode;
+  if (pluginMode && IsValidGfxServiceTable(hostApi, &hostGfxSvc)) {
+    gfxOpts.v3mfGfxService = hostGfxSvc;
   }
-#endif
+  gfxOpts.localConfig.toggleHotkey = VK_INSERT;
+  gfxOpts.localConfig.initialVisible = initialVisible;
+  gfxOpts.localConfig.noRender = m_noRender;
+  gfxOpts.localConfig.loadSystemLibrariesOnActivate = true;
+  gfxOpts.localConfig.requireD3DCompiler = false;
+  gfxOpts.localConfig.handleHotkeyInWndProc = true;
 
-  // Build a throwaway swap chain to resolve IDXGISwapChain::Present. This runs on
-  // the bootstrap thread (or main thread under V3MF), never under the loader lock.
-  WNDCLASSEXW wc{};
-  wc.cbSize = sizeof(wc);
-  wc.lpfnWndProc = DefWindowProcW;
-  wc.hInstance = GetModuleHandleW(nullptr);
-  wc.lpszClassName = L"IronroadProbeWindow";
-  RegisterClassExW(&wc);
-  HWND probe = CreateWindowExW(0, L"IronroadProbeWindow", L"", WS_POPUP, 0, 0, 8, 8, nullptr,
-                               nullptr, wc.hInstance, nullptr);
-  if (!probe) {
-    if (error) *error = "probe window creation failed";
+  v3::gfx::GfxHostCallbacks gfxCb{};
+  gfxCb.onInitDevice = [this](const v3::gfx::GfxFrameContext& frame) {
+    return InitImGuiForFrame(frame);
+  };
+  gfxCb.onReleaseRtv = [this]() { ReleaseBackbuffer(); };
+  gfxCb.onShutdownImGui = [this]() { ShutdownImGuiState(); };
+  gfxCb.onNewFrameAndRender = [this](const v3::gfx::GfxFrameContext& frame) {
+    RenderOverlayFrame(frame);
+  };
+  gfxCb.onHiddenTransition = [this]() { OnHiddenOverlayTransition(); };
+  gfxCb.onPresentPost = [this](const v3::gfx::GfxFrameContext& frame) {
+    OnPresentPostFrame(frame);
+  };
+  gfxCb.onForwardImGuiInput = [this](const v3::gfx::GfxWndProcEvent& ev) {
+    ForwardHostWndProc(ev);
+  };
+  gfxCb.queryWantCaptureMouse = [this]() {
+    return m_imguiReady && ImGui::GetCurrentContext() && ImGui::GetIO().WantCaptureMouse;
+  };
+  gfxCb.queryWantCaptureKeyboard = [this]() {
+    return m_imguiReady && ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput;
+  };
+  gfxCb.onVisibilityChanged = [this](bool vis) {
+    m_visible.store(vis, std::memory_order_release);
+    if (!vis) ClearRoute();
+  };
+  gfxCb.isDeviceRemoved = [](void* dev) {
+    return dev == nullptr || FAILED(static_cast<ID3D11Device*>(dev)->GetDeviceRemovedReason());
+  };
+  gfxCb.onBackendFallback = [this](const char* reason) {
+    m_useSharedGfxHost.store(false, std::memory_order_release);
+    if (m_mapOverlayAdapter) m_mapOverlayAdapter->OnDeviceLost();
+    V3_WARN("graphics host adapter fell back to local-dxgi: %s", reason ? reason : "unknown");
+    if (m_installCompleted.load(std::memory_order_acquire) &&
+        !m_localDxgiHooksInstalled.load(std::memory_order_acquire)) {
+      std::string fbErr;
+      if (!InstallLocalDxgiHooks(&fbErr)) {
+        V3_ERR("runtime fallback local DXGI hook install failed: %s", fbErr.c_str());
+      }
+    }
+  };
+
+  m_gfxAdapter = std::make_unique<v3::gfx::ResilientGfxHostAdapter>(std::move(gfxOpts));
+  std::string gfxErr;
+  if (!m_gfxAdapter->Activate(std::move(gfxCb), &m_gfxPoolSync, &gfxErr)) {
+    if (error) *error = gfxErr.empty() ? "graphics host adapter activation failed" : gfxErr;
     return false;
   }
 
-  DXGI_SWAP_CHAIN_DESC desc{};
-  desc.BufferCount = 1;
-  desc.BufferDesc.Width = 8;
-  desc.BufferDesc.Height = 8;
-  desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-  desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-  desc.OutputWindow = probe;
-  desc.SampleDesc.Count = 1;
-  desc.Windowed = TRUE;
-  desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-
-  IDXGISwapChain* probeSwap = nullptr;
-  ID3D11Device* probeDevice = nullptr;
-  ID3D11DeviceContext* probeContext = nullptr;
-  D3D_FEATURE_LEVEL level{};
-  auto d3d11Create = ResolveD3D11CreateDeviceAndSwapChain();
-  HRESULT hr = d3d11Create
-                   ? d3d11Create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
-                                 D3D11_SDK_VERSION, &desc, &probeSwap, &probeDevice, &level, &probeContext)
-                   : E_FAIL;
-  if (FAILED(hr) || !probeSwap) {
-    DestroyWindow(probe);
-    UnregisterClassW(L"IronroadProbeWindow", wc.hInstance);
-    if (error) *error = "probe D3D11 device creation failed";
-    return false;
+  if (m_gfxAdapter->BackendKind() == v3::gfx::GfxBackendKind::V3mfSharedHost) {
+    m_useSharedGfxHost.store(true, std::memory_order_release);
+    m_presentHooked = true;
+    V3_INFO("graphics host attached via %s (zero local DXGI/WndProc hooks)",
+            m_gfxAdapter->BackendName());
+  } else {
+    m_useSharedGfxHost.store(false, std::memory_order_release);
+    if (!InstallLocalDxgiHooks(error)) {
+      return false;
+    }
   }
-
-  void** vt = *(void***)probeSwap;
-  void* presentAddr = vt[8];
-  void* resizeAddr = vt[13];
-  // Present1 belongs to the optional IDXGISwapChain1 interface, which may
-  // have a different vtable from the base swap chain.
-  IDXGISwapChain1* probeSwap1 = nullptr;
-  void* present1Addr = nullptr;
-  if (SUCCEEDED(probeSwap->QueryInterface(__uuidof(IDXGISwapChain1),
-                                         reinterpret_cast<void**>(&probeSwap1))) && probeSwap1) {
-    present1Addr = (*(void***)probeSwap1)[22];
-    probeSwap1->Release();
-  }
-#ifdef FREIGHT_V3MF_PLUGIN
-  auto* dxgiApi = v3::hooks::GetV3mfApi();
-  const bool haveSafe = dxgiApi && V3MF_HAS(dxgiApi, hook_safe);
-  const bool presentOk = haveSafe && dxgiApi->hook_safe(presentAddr, &Overlay::PresentSafePre, &Overlay::PresentSafePost, nullptr) == V3MF_OK;
-  const bool present1Ok = haveSafe && present1Addr && present1Addr != presentAddr &&
-                          dxgiApi->hook_safe(present1Addr, &Overlay::Present1SafePre, &Overlay::Present1SafePost, nullptr) == V3MF_OK;
-  const bool resizeOk = haveSafe && dxgiApi->hook_safe(resizeAddr, &Overlay::ResizeBuffersSafePre, &Overlay::ResizeBuffersSafePost, nullptr) == V3MF_OK;
-#else
-  const bool presentOk = v3::hooks::Install("dxgi_present", presentAddr,
-                                            reinterpret_cast<void*>(&Overlay::PresentThunk),
-                                            &m_origPresent, v3::hooks::Kind::Safe, &hookErr);
-  const bool present1Ok = present1Addr && present1Addr != presentAddr &&
-                          v3::hooks::Install("dxgi_present1", present1Addr,
-                                             reinterpret_cast<void*>(&Overlay::Present1Thunk),
-                                             &m_origPresent1, v3::hooks::Kind::Safe, &hookErr);
-  const bool resizeOk = v3::hooks::Install("dxgi_resize_buffers", resizeAddr,
-                                           reinterpret_cast<void*>(&Overlay::ResizeBuffersThunk),
-                                           &m_origResizeBuffers, v3::hooks::Kind::Safe, &hookErr);
-#endif
-  m_presentHooked = presentOk || present1Ok;
-
-  probeSwap->Release();
-  probeContext->Release();
-  probeDevice->Release();
-  DestroyWindow(probe);
-  UnregisterClassW(L"IronroadProbeWindow", wc.hInstance);
-
-  if (!m_presentHooked) {
-    if (error) *error = "Present hook installation failed";
-    return false;
-  }
-  V3_INFO("present hook installed (present=%p present1=%p resize=%p resize_ok=%d)",
-          presentAddr, present1Addr, resizeAddr, int(resizeOk));
+  m_installCompleted.store(true, std::memory_order_release);
   return true;
 }
 
@@ -1723,6 +2229,7 @@ void Overlay::SaveSettings() {
     return;
   }
   V3_INFO("settings saved");
+  ScheduleConfigPushToHost();
 }
 
 void Overlay::RequestRoute(int from, int to) {
@@ -1746,6 +2253,7 @@ void Overlay::ClearRoute() {
   // Any freight ribbons that were requested into the shared pool stop being
   // submitted; their slots stay cached for a later identical view.
   m_freightKey.store(0);
+  if (m_mapOverlayAdapter) m_mapOverlayAdapter->ClearView();
 }
 
 void Overlay::SetArrowType(const char* name) {
@@ -1766,40 +2274,44 @@ int Overlay::FindState(const char* key) const {
   return -1;
 }
 
-void Overlay::DeactivateRibbons() {
-  if (NativeWorldRetired()) { m_routeActive = false; return; }
-  for (size_t index : m_ribbons.Active()) {
-    if (index < m_slots.size() && m_slots[index] && m_slots[index]->arrow)
-      *(uint8_t*)((uint8_t*)m_slots[index]->arrow + kOffFlags) &= (uint8_t)~1u;
-  }
-  m_routeActive = false;
-}
-
 void Overlay::ApplyPendingRoute() {
-  if (NativeWorldRetired()) return;
+  if (!m_mapOverlayAdapter || NativeWorldRetired()) return;
   if (!m_visible.load() && m_logisticsSession &&
       IsNativeLogisticsOwner(m_logisticsSession->Status().owner)) {
-    ApplyPendingFreight(); return;
+    ApplyPendingFreight();
+    return;
   }
-  if (m_viewMode != 0) { ApplyPendingFreight(); return; }
-  ReportRibbonBatch("cancelled");
+  if (m_viewMode != 0) {
+    ApplyPendingFreight();
+    return;
+  }
   if (!m_preview) return;
   const uint64_t generation = m_preview->Generation();
   if (generation != m_seenGeneration) {
-    DeactivateRibbons(); m_ribbons.Clear();
-    m_arrow = nullptr; m_slot = nullptr;
+    m_mapOverlayAdapter->ClearView();
+    m_routeActive = false;
     m_seenGeneration = generation;
   }
-  if (!m_visible.load() || !m_settings.nativeEnabled || m_viewMode != 0) return;
+  if (!m_visible.load() || !m_settings.nativeEnabled || m_viewMode != 0) {
+    m_mapOverlayAdapter->ClearView();
+    m_routeActive = false;
+    return;
+  }
   const auto reply = m_preview->Poll();
   if (reply && reply->generation == generation && generation == m_preview->Generation() &&
       reply->generation != m_builtGeneration) {
     const auto& result = reply->value;
-    // A style lookup may become available after the worker finishes. Keep the
-    // completed request without constructing failed objects every frame.
     if (reply->error.empty() && !result.ribbons.empty() && !m_type) return;
-    DeactivateRibbons();
-    m_ribbons.Request(reply->error.empty() ? result.ribbons : RibbonBatch{});
+    v3::map_overlay::MapOverlayViewSubmission sub{};
+    sub.ribbons = reply->error.empty() ? result.ribbons : RibbonBatch{};
+    sub.viewKey = (1ULL << 63) | reply->generation;
+    sub.worldEpoch = m_mapOverlayAdapter->ActiveWorldEpoch();
+    sub.sessionGen = m_mapOverlayAdapter->ActiveSessionGen();
+    sub.visible = true;
+    sub.nativeEnabled = m_settings.nativeEnabled;
+    sub.hideFlows = false;
+    sub.preSortedAndDeduped = false;
+    (void)m_mapOverlayAdapter->SubmitViewBatch(sub);
     m_builtGeneration = reply->generation;
     m_lastBuildMs = result.computeMs;
     const std::string& error = reply->error.empty() ? result.error : reply->error;
@@ -1810,52 +2322,10 @@ void Overlay::ApplyPendingRoute() {
         (unsigned long long)reply->generation, result.from, result.to, result.mode,
         result.rawPoints, result.computeMs, int(result.routeCacheHit), error.c_str());
   }
-  if (m_preview->Generation() != m_builtGeneration) return;
-  LARGE_INTEGER frequency; QueryPerformanceFrequency(&frequency);
-  m_ribbons.Pump(Game::Instance().Frame(), [this](size_t index, const RibbonGeometry& ribbon) {
-    return UploadRibbon(index, ribbon);
-  }, [&frequency] {
-    LARGE_INTEGER now; QueryPerformanceCounter(&now);
-    return double(now.QuadPart) / double(frequency.QuadPart);
-  }, [this, generation] { return generation != m_preview->Generation(); });
-  if (generation != m_preview->Generation()) {
-    DeactivateRibbons(); m_ribbons.Clear(); return;
-  }
-  m_cacheHits = m_ribbons.Hits();
-  m_routeActive = !m_ribbons.Active().empty();
-  for (size_t index : m_ribbons.Active()) {
-    auto& slot = *m_slots[index];
-    *(uint8_t*)((uint8_t*)slot.arrow + kOffFlags) |= 1;
-  }
-  if (m_routeActive) {
-    m_slot = m_slots[m_ribbons.Active().front()].get(); m_arrow = m_slot->arrow;
-  }
-}
-
-void Overlay::ReportRibbonBatch(const char* state) {
-  if (!m_ribbonBatchOpen) return;
-  const auto stats=m_ribbons.Stats();
-  const auto failures=stats.failures-m_ribbonBatchStart.failures;
-  V3_INFO("DRAW PERF paths=%zu uploads=%llu reused=%llu failed=%llu pool=%zu cpu_us=%llu repeats_skipped=%llu "
-          "state=%s gen=%llu world=%llu rev=%llu pending=%zu visible=%zu dropped=%llu native_slots=%zu "
-          "peak_frame_us=%llu peak_step_us=%llu peak_attempts=%u overrun_frames=%llu",
-          m_ribbons.Requested(),
-          (unsigned long long)(stats.attempts-m_ribbonBatchStart.attempts-failures),
-          (unsigned long long)(stats.hits-m_ribbonBatchStart.hits),
-          (unsigned long long)failures,m_ribbons.Size(),
-          (unsigned long long)((stats.seconds-m_ribbonBatchStart.seconds)*1e6),
-          (unsigned long long)stats.repeats,state,(unsigned long long)m_ribbonBatchKey,
-          (unsigned long long)m_ribbonBatchWorld,(unsigned long long)m_ribbonBatchRevision,
-          m_ribbons.Pending(),m_ribbons.Active().size(),
-          (unsigned long long)(stats.dropped-m_ribbonBatchStart.dropped),m_slots.size(),
-          (unsigned long long)(stats.peakFrameSeconds*1e6),
-          (unsigned long long)(stats.peakStepSeconds*1e6),stats.peakFrameAttempts,
-          (unsigned long long)stats.overrunFrames);
-  m_ribbonBatchOpen=false;
 }
 
 void Overlay::ApplyPendingFreight() {
-  if (NativeWorldRetired()) return;
+  if (!m_mapOverlayAdapter || NativeWorldRetired()) return;
   if (!m_logisticsSession) return;
   const auto status = m_logisticsSession->Status();
   auto frame = m_logisticsSession->Frame();
@@ -1864,65 +2334,35 @@ void Overlay::ApplyPendingFreight() {
   if ((!m_visible.load() && !nativeOwner) || !m_settings.nativeEnabled || m_hideFlows.load() || !frame ||
       !m_logisticsSession->FrameIsCurrent(frame, status.applied)) {
     if (currentKey) {
-      ReportRibbonBatch("cancelled");
-      DeactivateRibbons();
+      m_mapOverlayAdapter->ClearView();
       m_freightKey.store(0);
+      m_routeActive = false;
     }
     return;
   }
   if (status.applied != currentKey) {
-    ReportRibbonBatch("superseded");
-    DeactivateRibbons();
-    m_ribbonBatchStart=m_ribbons.Stats(); m_ribbonBatchOpen=true;
-    m_ribbonBatchKey=status.applied; m_ribbonBatchWorld=frame->world;
-    m_ribbonBatchRevision=frame->economyRevision;
-    m_ribbons.Request(frame->ribbons);
-    m_freightKey.store(status.applied);
-    m_lastBuildMs = frame->computeMs;
-    std::snprintf(m_lastResult, sizeof(m_lastResult),
-                  "%s %zu ribbons, %zu records, %.2f ms%s",frame->nativeFacts?"native trade":"model freight",
-                  frame->ribbons.size(),
-                  frame->nativeFacts?frame->nativeFacts->bindings.size():frame->allocation?frame->allocation->shipments.size():size_t(0),
-                  frame->computeMs, status.synthetic ? " (TEST INPUT)" : "");
-    V3_INFO("freight view gen=%llu world=%llu rev=%llu ribbons=%zu compute=%.3f ms synthetic=%d",
-            (unsigned long long)status.applied, (unsigned long long)frame->world,
-            (unsigned long long)frame->economyRevision, frame->ribbons.size(),
-            frame->computeMs, int(status.synthetic));
-  }
-  static const LARGE_INTEGER frequency = []() {
-    LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); return f;
-  }();
-  const uint64_t key = m_freightKey.load();
-  m_ribbons.Pump(Game::Instance().Frame(), [this](size_t index, const RibbonGeometry& ribbon) {
-    return UploadRibbon(index, ribbon);
-  }, [] {
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    return frequency.QuadPart > 0 ? double(now.QuadPart) / double(frequency.QuadPart) : 0.0;
-  }, [this, key, nativeOwner, frame] {
-    return (!m_visible.load() && !nativeOwner) || m_freightKey.load() != key ||
-           !m_logisticsSession->FrameIsCurrent(frame, key);
-  });
-  if (m_freightKey.load() != key || !m_logisticsSession->FrameIsCurrent(frame, key)) {
-    ReportRibbonBatch("cancelled");
-    DeactivateRibbons();
-    m_freightKey.store(0);
-    return;
-  }
-  if (!m_ribbons.Pending()) ReportRibbonBatch("complete");
-  m_cacheHits = m_ribbons.Hits();
-  m_routeActive = !m_ribbons.Active().empty();
-  for (size_t index : m_ribbons.Active()) {
-    auto& slot = *m_slots[index];
-    if (!slot.arrow) continue;
-    *(uint8_t*)((uint8_t*)slot.arrow + kOffFlags) |= 1;
-  }
-  if (m_routeActive) {
-    m_slot = m_slots[m_ribbons.Active().front()].get();
-    m_arrow = m_slot->arrow;
-  } else {
-    m_slot = nullptr;
-    m_arrow = nullptr;
+    v3::map_overlay::MapOverlayViewSubmission sub{};
+    sub.ribbons = frame->ribbons;
+    sub.viewKey = status.applied;
+    sub.worldEpoch = m_mapOverlayAdapter->ActiveWorldEpoch();
+    sub.sessionGen = m_mapOverlayAdapter->ActiveSessionGen();
+    sub.visible = true;
+    sub.nativeEnabled = true;
+    sub.hideFlows = false;
+    sub.preSortedAndDeduped = false;
+    if (m_mapOverlayAdapter->SubmitViewBatch(sub)) {
+      m_freightKey.store(status.applied);
+      m_lastBuildMs = frame->computeMs;
+      std::snprintf(m_lastResult, sizeof(m_lastResult),
+                    "%s %zu ribbons, %zu records, %.2f ms%s", frame->nativeFacts ? "native trade" : "model freight",
+                    frame->ribbons.size(),
+                    frame->nativeFacts ? frame->nativeFacts->bindings.size() : frame->allocation ? frame->allocation->shipments.size() : size_t(0),
+                    frame->computeMs, status.synthetic ? " (TEST INPUT)" : "");
+      V3_INFO("freight view gen=%llu world=%llu rev=%llu ribbons=%zu compute=%.3f ms synthetic=%d",
+              (unsigned long long)status.applied, (unsigned long long)frame->world,
+              (unsigned long long)frame->economyRevision, frame->ribbons.size(),
+              frame->computeMs, int(status.synthetic));
+    }
   }
 }
 
@@ -1989,228 +2429,127 @@ void Overlay::ProbeVariablesIfEnabled(bool force) {
   }
 }
 
-bool Overlay::UploadRibbon(size_t index, const RibbonGeometry& geometry) {
-  if (NativeWorldRetired()) return false;
-  Game& game = Game::Instance();
-  ID3D11Device* activeDevice = m_activeDevice.load();
-  if (m_nativePoolDeviceChanged.load() || !m_deviceReadyForPool.load() || !activeDevice) return false;
-  if (!m_nativePoolDevice) {
-    SIZE_T copied=0;
-    // Capture the same profile-specific device identity used by ValidateNativeArrowLeases.
-    if (!ReadProcessMemory(GetCurrentProcess(),game.Base()+kRvaArrowGraphics,&m_nativePoolGraphics,
-                           sizeof(m_nativePoolGraphics),&copied) ||
-        copied!=sizeof(m_nativePoolGraphics) || !m_nativePoolGraphics) return false;
-    m_nativePoolDevice=activeDevice;
+v3::gfx::GfxFrameContext Overlay::BuildFrameContextFromSwapChain(IDXGISwapChain* swap, UINT flags,
+                                                                 HRESULT hr) const noexcept {
+  v3::gfx::GfxFrameContext ctx{};
+  ctx.swapChain = swap;
+  ctx.presentFlags = flags;
+  ctx.presentResult = hr;
+  if (!swap) return ctx;
+  if (swap == m_swap && m_device) {
+    ctx.device = m_device;
+    ctx.deviceContext = m_context;
+    ctx.hwnd = m_hwnd;
+    ctx.width = m_rtvWidth;
+    ctx.height = m_rtvHeight;
+    return ctx;
   }
-  if (m_nativePoolDevice!=activeDevice) return false;
-  if (!m_retiredSlots.CanUse(index)) return false;
-  if (index >= m_slots.size()) m_slots.resize(index + 1);
-  if (!m_slots[index]) m_slots[index] = std::make_unique<NativeSlot>();
-  auto& slot = *m_slots[index];
-  if (slot.broken) return false;
-  if (!slot.style.empty() && slot.style != geometry.style) return false;
-  if (!slot.arrow) {
-    std::string error;
-    void* type = game.ResolveArrowType(geometry.style.c_str(), &error);
-    if (!type) {
-      V3_WARN("ribbon type unavailable: %s", error.c_str());
-      m_slots[index].reset();
-      return false;
-    }
-    slot.style = geometry.style;
-    slot.arrow = game.CreateSupplyArrow(type);
-    if (!slot.arrow) {
-      m_slots[index].reset();
-      return false;
-    }
-    slot.type = type;
-    float* matrix = (float*)((uint8_t*)slot.arrow + kOffMatrix);
-    std::memset(matrix, 0, 0x40);
-    matrix[0] = matrix[5] = matrix[10] = matrix[15] = 1.0f;
-    *(uint8_t*)((uint8_t*)slot.arrow + kOffFlags) |= 6;
+  ID3D11Device* dev = nullptr;
+  if (SUCCEEDED(swap->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&dev))) && dev) {
+    ctx.device = dev;
+    dev->Release();
   }
-  if (!slot.pointBuffer) {
-    slot.pointBuffer = game.AllocateGameMemory(4096 * sizeof(Vec3), 4);
-    if (!slot.pointBuffer) {
-      // CArrow already exists; keep the slot address alive and retire it from reuse/leases.
-      slot.broken = true;
-      return false;
-    }
+  DXGI_SWAP_CHAIN_DESC desc{};
+  if (SUCCEEDED(swap->GetDesc(&desc))) {
+    ctx.hwnd = desc.OutputWindow;
+    ctx.width = desc.BufferDesc.Width;
+    ctx.height = desc.BufferDesc.Height;
   }
-  // Path and point storage outlive native registration. Compatible slot reuse
-  // relies on the verified SetPath VB/CB replacement paths, never a constructor.
-  std::memcpy(slot.pointBuffer, geometry.points.data(), geometry.points.size() * sizeof(Vec3));
-  slot.path.moveLength = 1.0e9f;
-  slot.path.animationLength = slot.path.clipLength = slot.path.reserved = 0;
-  slot.path.points = {slot.pointBuffer, 4096, (uint32_t)geometry.points.size(), game.GameAllocator()};
-  m_inSetPath = true;
-  const bool set = game.SetPath(slot.arrow, &slot.path);
-  m_inSetPath = false;
-  if (!set) {
-    // SetPath may already have stored &slot.path; never destroy a registered slot.
-    slot.broken = true;
-    return false;
-  }
-  game.EnsureConstants(slot.arrow);
-  ++m_uploadedRoutes;
-  slot.vertex=*(void**)((uint8_t*)slot.arrow+kOffVertexBuffer);
-  slot.constant=*(void**)((uint8_t*)slot.arrow+kOffConstantBuffer);
-  const bool valid = slot.vertex && slot.constant;
-  if (!valid) {
-    V3_ERR("ribbon slot %zu failed VB/CB creation; marking slot broken to preserve &path lifetime", index);
-    slot.broken = true;
-  }
-  return valid;
-}
-
-bool Overlay::RecoverNativeWorld() {
-  ID3D11Device* activeDevice = m_activeDevice.load();
-  if (m_nativePoolDeviceChanged.load() || !m_deviceReadyForPool.load() ||
-      !m_logisticsSession || !activeDevice) return false;
-  const uint64_t world=m_economyWorld.load();
-  const auto status=m_logisticsSession->Status();
-  const auto frame=m_logisticsSession->Frame();
-  const auto current=[&]{return world==m_economyWorld.load() && frame && !status.synthetic &&
-      status.world==world && frame->world==world &&
-      m_logisticsSession->FrameIsCurrent(frame,status.applied);};
-  if (!current()) return false;
-  const uint64_t now=GetTickCount64();
-  if (now-m_nativeRecoveryAttempt<1000) return false;
-  m_nativeRecoveryAttempt=now;
-  const auto reader=[](uint64_t address,void* out,size_t bytes){
-    SIZE_T copied=0;
-    return address && bytes<=UINT64_MAX-address &&
-        ReadProcessMemory(GetCurrentProcess(),(const void*)address,out,bytes,&copied) && copied==bytes;
-  };
-  uint64_t targetGraphics = m_nativePoolGraphics;
-  ID3D11Device* targetDevice = m_nativePoolDevice;
-  if (m_slots.empty()) {
-    if (!reader((uint64_t)Game::Instance().Base()+kRvaArrowGraphics,&targetGraphics,8) || !targetGraphics) return false;
-    targetDevice = activeDevice;
-  }
-  std::vector<NativeArrowLease> leases;
-  for (const auto& slot:m_slots) if (slot && slot->arrow && !slot->broken)
-    leases.push_back({slot->style,(uint64_t)slot->arrow,(uint64_t)slot->type,
-        (uint64_t)&slot->path,(uint64_t)slot->pointBuffer,(uint64_t)slot->vertex,(uint64_t)slot->constant});
-  std::string error;
-  const bool valid=targetDevice==activeDevice && ValidateNativeArrowLeases(reader,
-      (uint64_t)Game::Instance().Base(),targetGraphics,leases,current,&error);
-  if (!valid) {
-    if (error.empty()) error="overlay graphics device changed";
-    if (error!=m_nativeRecoveryError) {
-      m_nativeRecoveryError=error;V3_WARN("native world recovery pending: %s",error.c_str());
-    }
-    return false;
-  }
-  m_nativePoolDevice = targetDevice;
-  m_nativePoolGraphics = targetGraphics;
-  // Only copied numeric work from this world may activate the retained pool.
-  // No constructor, destructor, native lock or resource replacement is needed.
-  m_ribbons.Clear();m_freightKey.store(0);m_routeActive=false;m_arrow=nullptr;m_slot=nullptr;
-  m_type=nullptr;m_renderStyle.clear();m_submitGuard={};
-  Game::Instance().ForgetArrowTypes();
-  m_nativePoolWorld.store(world);
-  if (NativeWorldRetired() || !current()) return false;
-  m_nativeRecoveryError.clear();m_nativeRecoveryStatusDirty.store(true);
-  V3_INFO("native pool recovered world=%llu slots=%zu; old requests cleared",
-          (unsigned long long)world,leases.size());
-  return true;
+  return ctx;
 }
 
 void __fastcall Overlay::PassThunk(void* ctx) {
+  using FnRenderPass = void(__fastcall*)(void*);
   Overlay& o = Instance();
-  if (o.m_inPass) {
-    if (o.m_origPass) ((void(__fastcall*)(void*))o.m_origPass)(ctx);
-    return;
-  }
-  o.m_inPass = true;
-  o.OnRenderPass(ctx);
-  if (o.m_origPass) ((void(__fastcall*)(void*))o.m_origPass)(ctx);
-  o.m_inPass = false;
+  v3::map_overlay::InvokeRenderPassHotPath(
+      o.m_inPass,
+      [&]() { o.OnRenderPass(ctx); },
+      [&]() {
+        auto* orig = reinterpret_cast<FnRenderPass>(v3::map_overlay::RenderPassHookSlot().LoadAcquire());
+        if (orig) orig(ctx);
+      });
 }
 #ifdef FREIGHT_V3MF_PLUGIN
-void Overlay::PassSafePre(V3MF_HookCall* call) {
-  if (!call) return;
-  Overlay& o = Instance();
-  if (o.m_inPass) return;
-  o.m_inPass = true;
-  call->scratch[0] = 1;
-  o.OnRenderPass(reinterpret_cast<void*>(call->args[0]));
-}
-void Overlay::PassSafePost(V3MF_HookCall* call) {
-  if (!call) return;
-  if (call->scratch[0]) Instance().m_inPass = false;
-}
 void Overlay::ResizeBuffersSafePre(V3MF_HookCall* call) {
   if (!call) return;
-  Overlay& o = Instance();
-  auto* self = reinterpret_cast<IDXGISwapChain*>(call->args[0]);
-  if (self && self == o.m_swap) o.ReleaseBackbuffer();
+  try {
+    Overlay& o = Instance();
+    if (!o.m_gfxAdapter) return;
+    v3::gfx::GfxResizeContext rz{};
+    rz.swapChain = reinterpret_cast<void*>(call->args[0]);
+    rz.bufferCount = static_cast<uint32_t>(call->args[1]);
+    rz.width = static_cast<uint32_t>(call->args[2]);
+    rz.height = static_cast<uint32_t>(call->args[3]);
+    rz.format = static_cast<uint32_t>(call->args[4]);
+    rz.flags = static_cast<uint32_t>(call->args[5]);
+    o.m_gfxAdapter->OnResizeBefore(rz);
+  } catch (...) {
+  }
 }
 void Overlay::ResizeBuffersSafePost(V3MF_HookCall* call) {
   if (!call) return;
-  const HRESULT hr = static_cast<HRESULT>(static_cast<uint32_t>(call->ret));
-  if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-    Instance().HandleDeviceLost(reinterpret_cast<IDXGISwapChain*>(call->args[0]));
+  try {
+    Overlay& o = Instance();
+    if (!o.m_gfxAdapter) return;
+    const HRESULT hr = static_cast<HRESULT>(static_cast<uint32_t>(call->ret));
+    v3::gfx::GfxResizeContext rz{};
+    rz.swapChain = reinterpret_cast<void*>(call->args[0]);
+    rz.bufferCount = static_cast<uint32_t>(call->args[1]);
+    rz.width = static_cast<uint32_t>(call->args[2]);
+    rz.height = static_cast<uint32_t>(call->args[3]);
+    rz.format = static_cast<uint32_t>(call->args[4]);
+    rz.flags = static_cast<uint32_t>(call->args[5]);
+    rz.resizeResult = static_cast<int32_t>(hr);
+    o.m_gfxAdapter->OnResizeAfter(rz);
+    if (v3::gfx::IsDeviceLostResult(static_cast<int32_t>(hr))) {
+      o.HandleDeviceLost(reinterpret_cast<IDXGISwapChain*>(call->args[0]));
+    }
+  } catch (...) {
   }
 }
 void Overlay::PresentSafePre(V3MF_HookCall* call) {
   if (!call) return;
-  Overlay& o = Instance();
-  auto* self = reinterpret_cast<IDXGISwapChain*>(call->args[0]);
-  const UINT flags = static_cast<UINT>(call->args[2]);
-  if (o.m_frameTiming) {
-    if (g_frameTimingDepth == 0) o.RecordFrameTiming(self, flags);
-    ++g_frameTimingDepth;
-    call->scratch[0] = 1;
-  }
-  const bool isMain = (o.m_imguiReady && self == o.m_swap) || o.IsMainSwapchain(self);
-  if (!isMain) return;
-  call->scratch[1] = 1;
-  if (!o.m_imguiReady && !o.m_initializing && !o.m_imguiDisabled && GetTickCount64() >= o.m_imguiRetryAt.load()) {
-    o.m_initializing = true;
-    if (!o.InitImGui(self) && !o.m_imguiDisabled) o.m_imguiRetryAt.store(GetTickCount64() + 1000);
-    o.m_initializing = false;
-  } else if (o.m_imguiReady) {
-    o.OnPresent(self);
+  try {
+    Overlay& o = Instance();
+    auto* self = reinterpret_cast<IDXGISwapChain*>(call->args[0]);
+    const UINT flags = static_cast<UINT>(call->args[2]);
+    if (o.m_frameTiming) {
+      if (g_frameTimingDepth == 0) o.RecordFrameTiming(self, flags);
+      ++g_frameTimingDepth;
+      call->scratch[0] = 1;
+    }
+    const bool isMain = (o.m_imguiReady && self == o.m_swap) || o.IsMainSwapchain(self);
+    if (!isMain || !o.m_gfxAdapter) return;
+    call->scratch[1] = 1;
+    o.m_gfxAdapter->OnPresentPre(o.BuildFrameContextFromSwapChain(self, flags));
+  } catch (...) {
   }
 }
 void Overlay::PresentSafePost(V3MF_HookCall* call) {
   if (!call) return;
-  Overlay& o = Instance();
-  if (call->scratch[0] && g_frameTimingDepth > 0) --g_frameTimingDepth;
-  if (!call->scratch[1]) return;
-  const HRESULT hr = static_cast<HRESULT>(static_cast<uint32_t>(call->ret));
-  if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-    o.HandleDeviceLost(reinterpret_cast<IDXGISwapChain*>(call->args[0]));
-  }
-  if (o.m_presentLog < 6) {
-    ++o.m_presentLog;
-    ImDrawData* dd = ImGui::GetCurrentContext() ? ImGui::GetDrawData() : nullptr;
-    const int vtx = dd ? dd->TotalVtxCount : (o.m_imguiReady && !o.m_visible.load() ? 0 : -1);
-    V3_INFO("present #%u hr=0x%08lx imgui=%d vtx=%d", o.m_presentLog, (unsigned long)hr,
-            (int)o.m_imguiReady, vtx);
+  try {
+    Overlay& o = Instance();
+    if (call->scratch[0] && g_frameTimingDepth > 0) --g_frameTimingDepth;
+    if (!call->scratch[1] || !o.m_gfxAdapter) return;
+    auto* self = reinterpret_cast<IDXGISwapChain*>(call->args[0]);
+    const UINT flags = static_cast<UINT>(call->args[2]);
+    const HRESULT hr = static_cast<HRESULT>(static_cast<uint32_t>(call->ret));
+    o.m_gfxAdapter->OnPresentPost(o.BuildFrameContextFromSwapChain(self, flags, hr));
+  } catch (...) {
   }
 }
 void Overlay::Present1SafePre(V3MF_HookCall* call) {
   PresentSafePre(call);
 }
 void Overlay::Present1SafePost(V3MF_HookCall* call) {
-  if (!call) return;
-  Overlay& o = Instance();
-  if (call->scratch[0] && g_frameTimingDepth > 0) --g_frameTimingDepth;
-  if (!call->scratch[1]) return;
-  const HRESULT hr = static_cast<HRESULT>(static_cast<uint32_t>(call->ret));
-  if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-    o.HandleDeviceLost(reinterpret_cast<IDXGISwapChain*>(call->args[0]));
-  }
+  PresentSafePost(call);
 }
 #endif
 
 void Overlay::OnRenderPass(void* ctx) {
   ++m_passCalls;
   Game& game = Game::Instance();
-  if (!game.Ready() || !ctx) return;
+  if (!game.Ready() || !ctx || !m_mapOverlayAdapter) return;
   const int32_t* passWords = (const int32_t*)ctx;
   if (m_passCalls <= 12) {
     int32_t domain, stage; game.ArrowSubmissionScope(&domain, &stage);
@@ -2218,207 +2557,183 @@ void Overlay::OnRenderPass(void* ctx) {
             (unsigned long long)m_passCalls, passWords[0], passWords[2], passWords[4],
             domain, stage, (int)game.IsArrowSubmissionPass(ctx), (unsigned long long)game.Frame());
   }
-  // A frame includes other stages (e.g. 0/3/0) with their own camera/render
-  // state. Selecting the first callback consumed the frame's only submission
-  // before the vanilla arrow stage (observed 0/1/0) ever ran.
   if (!game.IsArrowSubmissionPass(ctx)) return;
-  // An isolated desktop can receive only DXGI_PRESENT_TEST while the map still renders.
-  // Keep a separate clock at the same stage for both closed and open panels.
   if (m_frameTiming) {
     static thread_local uint64_t lastFrame = UINT64_MAX;
     if (lastFrame != game.Frame()) {
       lastFrame = game.Frame();
-      RecordFrameTiming(m_swap,0,true);
+      RecordFrameTiming(m_swap, 0, true);
     }
   }
-  if (m_nativePoolResetPending.load()) {
-    if (!m_deviceReadyForPool.load()) {
-      if (m_nativePoolWorld.exchange(0) != 0) {
-        m_nativeRecoveryStatusDirty.store(true);
-        V3_WARN("native pool waiting for new healthy device");
-      }
-      return;
-    }
-    if (m_nativePoolResetPending.exchange(false)) {
-      // Clear pool exclusively on the render thread once the new healthy device is ready.
-      ResetNativePoolForNewDevice();
-      if (!m_nativePoolResetPending.load() && m_deviceReadyForPool.load()) {
-        m_nativePoolDeviceChanged.store(false);
-      }
-    }
-  }
-  uint64_t graphics=0;SIZE_T graphicsBytes=0;
-  const bool graphicsCurrent=!m_nativePoolDevice ||
-      (ReadProcessMemory(GetCurrentProcess(),game.Base()+kRvaArrowGraphics,&graphics,sizeof(graphics),&graphicsBytes) &&
-       graphicsBytes==sizeof(graphics) && graphics==m_nativePoolGraphics);
-  // Cached geometry also needs this check when the world itself did not change.
-  // A new/lost device must never receive old native buffers through cache hits.
-  ID3D11Device* activeDevice = m_activeDevice.load();
-  if (m_nativePoolDevice && (!graphicsCurrent || m_nativePoolDeviceChanged.load() ||
-                            !m_deviceReadyForPool.load() || !activeDevice ||
-                            m_nativePoolDevice != activeDevice)) {
-    if (m_nativePoolWorld.exchange(0)!=0) {
-      m_nativeRecoveryStatusDirty.store(true);
-      V3_WARN("native pool retired: graphics identity changed, removed or unreadable");
-    }
-    return;
-  }
-  if (NativeWorldRetired() && !RecoverNativeWorld()) return;
+
   const bool nativeOwner = m_logisticsSession &&
       IsNativeLogisticsOwner(m_logisticsSession->Status().owner);
-  if (!m_settings.nativeEnabled || (!m_visible.load() && !nativeOwner)) { ApplyPendingRoute(); return; }
-  ++m_matchingPassCalls;
-  if (m_renderStyle != m_settings.arrowType) {
-    DeactivateRibbons();
-    m_renderStyle = m_settings.arrowType;
-    m_slot = nullptr; m_arrow = nullptr;
-    m_type = nullptr; m_lastTypeAttempt = 0; m_typeFailedFor.clear();
-  }
-  if (m_passCalls <= 3) {
-    const uint32_t* tri = (const uint32_t*)ctx;
-    V3_INFO("arrow pass #%llu entered ctx=%p tri=%u/%u/%u (frame %llu)",
-            (unsigned long long)m_passCalls, ctx, tri[0], tri[2], tri[4],
-            (unsigned long long)game.Frame());
-  }
-
-  // Resolve the arrow type as soon as the renderer is alive so the panel can
-  // report whether the build's asset registry answers before any object is made.
-  if (!m_type) {
-    uint64_t now = GetTickCount64();
-    if (!m_lastTypeAttempt || now - m_lastTypeAttempt >= 15000) {
-      m_lastTypeAttempt = now;
-      std::string err;
-      m_type = game.ResolveArrowType(m_settings.arrowType.c_str(), &err);
-      if (!m_type && m_typeFailedFor != m_settings.arrowType) {
-        m_typeFailedFor = m_settings.arrowType;
-        V3_WARN("arrow type '%s' unavailable (%s); retrying every 15 s. Check embedded "
-                "asset startup registration and game shader errors.",
-                m_settings.arrowType.c_str(), err.c_str());
+  if (m_settings.nativeEnabled && (m_visible.load() || nativeOwner)) {
+    ++m_matchingPassCalls;
+    if (m_renderStyle != m_settings.arrowType) {
+      m_mapOverlayAdapter->ClearView();
+      m_renderStyle = m_settings.arrowType;
+      m_type = nullptr;
+      m_lastTypeAttempt = 0;
+      m_typeFailedFor.clear();
+    }
+    if (m_passCalls <= 3) {
+      const uint32_t* tri = (const uint32_t*)ctx;
+      V3_INFO("arrow pass #%llu entered ctx=%p tri=%u/%u/%u (frame %llu)",
+              (unsigned long long)m_passCalls, ctx, tri[0], tri[2], tri[4],
+              (unsigned long long)game.Frame());
+    }
+    if (!m_type) {
+      uint64_t now = GetTickCount64();
+      if (!m_lastTypeAttempt || now - m_lastTypeAttempt >= 15000) {
+        m_lastTypeAttempt = now;
+        std::string err;
+        m_type = game.ResolveArrowType(m_settings.arrowType.c_str(), &err);
+        if (!m_type && m_typeFailedFor != m_settings.arrowType) {
+          m_typeFailedFor = m_settings.arrowType;
+          V3_WARN("arrow type '%s' unavailable (%s); retrying every 15 s. Check embedded "
+                  "asset startup registration and game shader errors.",
+                  m_settings.arrowType.c_str(), err.c_str());
+        }
       }
     }
-  }
-
-  // Auto-test: build one known short route after the renderer settles, so the
-  // native pipeline is exercised even if nobody touches the panel.
-  if (m_visible.load() && m_viewMode == 0 && m_settings.autoTest && !m_autoTestDone && m_type && m_passCalls > 30) {
-    m_autoTestDone = true;
-    int a = FindState("STATE_HOME_COUNTIES");
-    int b = FindState("STATE_LANCASHIRE");
-    if (a < 0 || b < 0) {
-      a = FindState("STATE_SVEALAND");
-      b = FindState("STATE_GOTALAND");
-    }
-    if (a >= 0 && b >= 0) {
-      m_originState = a;
-      m_destState = b;
-      V3_INFO("auto-test route %s -> %s (disable with auto_test=0)",
-              m_geography->states[a].name.c_str(), m_geography->states[b].name.c_str());
-      RequestRoute(a, b);
-      // Capture the frame a few seconds later so the result is verifiable from
-      // the log directory even without operator interaction.
-      m_autoCaptureAt = GetTickCount64() + 3000;
+    if (m_visible.load() && m_viewMode == 0 && m_settings.autoTest && !m_autoTestDone && m_type && m_passCalls > 30) {
+      m_autoTestDone = true;
+      int a = FindState("STATE_HOME_COUNTIES");
+      int b = FindState("STATE_LANCASHIRE");
+      if (a < 0 || b < 0) {
+        a = FindState("STATE_SVEALAND");
+        b = FindState("STATE_GOTALAND");
+      }
+      if (a >= 0 && b >= 0) {
+        m_originState = a;
+        m_destState = b;
+        V3_INFO("auto-test route %s -> %s (disable with auto_test=0)",
+                m_geography->states[a].name.c_str(), m_geography->states[b].name.c_str());
+        RequestRoute(a, b);
+        m_autoCaptureAt = GetTickCount64() + 3000;
+      }
     }
   }
 
   ApplyPendingRoute();
-  if ((!m_visible.load() && !nativeOwner) || !m_routeActive || !m_arrow) return;
-  const uint64_t freightKey = m_freightKey.load();
-  if (m_viewMode == 0 && (m_visible.load() || !nativeOwner)) {
-    if (!m_preview || m_preview->Generation() != m_builtGeneration) return;
-  } else if (freightKey == 0) {
-    return;
-  } else if (!m_logisticsSession ||
-             !m_logisticsSession->FrameIsCurrent(m_logisticsSession->Frame(), freightKey)) {
-    return;
+
+  int32_t domain = -1, stage = -1;
+  game.ArrowSubmissionScope(&domain, &stage);
+  bool consumedPoolReset = false;
+  v3::map_overlay::MapOverlayRenderPassInput passInput{};
+  passInput.frame = game.Frame();
+  passInput.passContext = *reinterpret_cast<const ArrowPassContext*>(ctx);
+  passInput.expectedDomain = domain;
+  passInput.expectedStage = stage;
+  passInput.currentWorldEpoch = m_economyWorld.load(std::memory_order_acquire);
+  passInput.currentSessionGen =
+      std::max(v3::v3mf_bridge::QueryHostSessionGen(), m_mapOverlayAdapter->ActiveSessionGen());
+  passInput.deviceReady = m_gfxPoolSync.deviceReadyForPool.load(std::memory_order_acquire);
+  passInput.poolResetPending = m_gfxPoolSync.nativePoolResetPending.load(std::memory_order_acquire);
+  passInput.poolDeviceChanged = m_gfxPoolSync.nativePoolDeviceChanged.load(std::memory_order_acquire);
+  passInput.activeDevice = m_gfxPoolSync.activeDevice.load(std::memory_order_acquire);
+  passInput.rawPassContext = ctx;
+  passInput.outConsumedPoolReset = &consumedPoolReset;
+
+  const size_t submitted = m_mapOverlayAdapter->OnRenderPass(passInput);
+  if (consumedPoolReset) {
+    m_type = nullptr;
+    m_renderStyle.clear();
+    m_lastTypeAttempt = 0;
+    m_typeFailedFor.clear();
+    m_gfxPoolSync.nativePoolResetPending.store(false, std::memory_order_release);
+    if (m_gfxPoolSync.deviceReadyForPool.load(std::memory_order_acquire)) {
+      m_gfxPoolSync.nativePoolDeviceChanged.store(false, std::memory_order_release);
+    }
+    m_nativeRecoveryStatusDirty.store(true, std::memory_order_release);
   }
-  int32_t domain, stage; game.ArrowSubmissionScope(&domain, &stage);
-  if (!m_submitGuard.Allow(game.Frame(), *(const ArrowPassContext*)ctx, domain, stage)) {
-    ++m_skippedDuplicate;
-    return;
+
+  const bool nowRetired = m_mapOverlayAdapter->IsWorldRetired();
+  const bool wasRetired = m_lastObservedWorldRetired.exchange(nowRetired, std::memory_order_acq_rel);
+  if (wasRetired != nowRetired) {
+    if (wasRetired && !nowRetired) {
+      m_type = nullptr;
+      m_renderStyle.clear();
+      m_lastTypeAttempt = 0;
+      m_typeFailedFor.clear();
+    }
+    m_nativeRecoveryStatusDirty.store(true, std::memory_order_release);
   }
-  m_submittingOwn = true;
-  size_t submitted=0;
-  for (size_t index : m_ribbons.Active()) {
-    if (NativeWorldRetired()) break;
-    game.Submit(m_slots[index]->arrow, ctx);++submitted;
-  }
-  m_submittingOwn = false;
-  m_lastSubmitFrame = game.Frame();
-  m_lastSubmitCtx = ctx;
-  m_submitted += submitted;
-  uint64_t now = GetTickCount64();
-  if (now - m_lastPassSummary >= 5000) {
-    m_lastPassSummary = now;
-    V3_INFO("SUBMIT scope=%d/%d/%d frame=%llu pass=%llu matching=%llu submitted=%llu uploads=%llu cache=%llu",
-            passWords[0], passWords[2], passWords[4], (unsigned long long)game.Frame(),
-            (unsigned long long)m_passCalls, (unsigned long long)m_matchingPassCalls,
-            (unsigned long long)m_submitted, (unsigned long long)m_uploadedRoutes,
-            (unsigned long long)m_cacheHits);
+  const auto stats = m_mapOverlayAdapter->Stats();
+  m_cacheHits = stats.hits;
+  m_routeActive = (stats.visibleArrowCount > 0);
+  if (submitted > 0) {
+    m_lastSubmitFrame = game.Frame();
+    m_lastSubmitCtx = ctx;
+    m_submitted += submitted;
+    uint64_t now = GetTickCount64();
+    if (now - m_lastPassSummary >= 5000) {
+      m_lastPassSummary = now;
+      V3_INFO("SUBMIT scope=%d/%d/%d frame=%llu pass=%llu matching=%llu submitted=%llu uploads=%llu cache=%llu",
+              passWords[0], passWords[2], passWords[4], (unsigned long long)game.Frame(),
+              (unsigned long long)m_passCalls, (unsigned long long)m_matchingPassCalls,
+              (unsigned long long)m_submitted, (unsigned long long)m_uploadedRoutes,
+              (unsigned long long)m_cacheHits);
+    }
   }
 }
 
 void __fastcall Overlay::SetPathThunk(void* arrow, void* path) {
   Overlay& o = Instance();
-  if (!o.m_inSetPath && o.m_captureRemaining && arrow && path && arrow != o.m_arrow) {
-    o.m_inSetPath = true;
-    ArrowPath* p = (ArrowPath*)path;
-    uint32_t n = p->points.count;
-    if (n >= 2 && p->points.data) {
-      const Vec3* pts = (const Vec3*)p->points.data;
-      const Vec3& a = pts[0];
-      const Vec3& b = pts[n - 1];
-      void* type = *(void**)((uint8_t*)arrow + kOffType);
-      float h0 = o.m_geography->heights.Valid() ? o.m_geography->heights.Sample(a.x, a.z) : 0.0f;
-      float h1 = o.m_geography->heights.Valid() ? o.m_geography->heights.Sample(b.x, b.z) : 0.0f;
-      V3_INFO("CAPTURE setpath obj=%p type=%p n=%u mv=%.1f anim=%.1f clip=%.1f "
-              "first=(%.2f %.2f %.2f) last=(%.2f %.2f %.2f) heightmap=(%.1f %.1f) flags=%02x",
-              arrow, type, n, p->moveLength, p->animationLength, p->clipLength, a.x, a.y, a.z,
-              b.x, b.y, b.z, h0, h1, (unsigned)*(uint8_t*)((uint8_t*)arrow + kOffFlags));
-      --o.m_captureRemaining;
+  try {
+    if (!o.m_inSetPath && o.m_captureRemaining && arrow && path) {
+      o.m_inSetPath = true;
+      ArrowPath* p = (ArrowPath*)path;
+      uint32_t n = p->points.count;
+      if (n >= 2 && p->points.data) {
+        const Vec3* pts = (const Vec3*)p->points.data;
+        const Vec3& a = pts[0];
+        const Vec3& b = pts[n - 1];
+        void* type = *(void**)((uint8_t*)arrow + kOffType);
+        float h0 = o.m_geography->heights.Valid() ? o.m_geography->heights.Sample(a.x, a.z) : 0.0f;
+        float h1 = o.m_geography->heights.Valid() ? o.m_geography->heights.Sample(b.x, b.z) : 0.0f;
+        V3_INFO("CAPTURE setpath obj=%p type=%p n=%u mv=%.1f anim=%.1f clip=%.1f "
+                "first=(%.2f %.2f %.2f) last=(%.2f %.2f %.2f) heightmap=(%.1f %.1f) flags=%02x",
+                arrow, type, n, p->moveLength, p->animationLength, p->clipLength, a.x, a.y, a.z,
+                b.x, b.y, b.z, h0, h1, (unsigned)*(uint8_t*)((uint8_t*)arrow + kOffFlags));
+        --o.m_captureRemaining;
+      }
+      o.m_inSetPath = false;
     }
+  } catch (...) {
     o.m_inSetPath = false;
   }
-  ((FnSetPath)o.m_origSetPath)(arrow, path);
+  auto* orig = reinterpret_cast<FnSetPath>(v3::map_overlay::SetPathHookSlot().LoadAcquire());
+  if (orig) orig(arrow, path);
 }
 
-// Diagnostic hook: observes the game's own append calls (and can piggyback our
-// arrow on a verified native append context). The piggyback is a diagnostic only:
-// correct submission happens from the render-pass hook with the pass's own context.
+// Diagnostic hook: observes the game's own append calls (installed on demand only).
 void __fastcall Overlay::AppendThunk(void* arrow, void* ctx) {
   Overlay& o = Instance();
+  auto* orig = reinterpret_cast<FnAppend>(v3::map_overlay::BucketAppendHookSlot().LoadAcquire());
+  if (!orig) return;
   if (o.m_inAppend || o.m_submittingOwn) {
-    ((FnAppend)o.m_origAppend)(arrow, ctx);
+    orig(arrow, ctx);
     return;
   }
   o.m_inAppend = true;
-  if (o.m_appendLog < 40 && arrow != o.m_arrow) {
-    uint32_t* tri = (uint32_t*)ctx;
-    void* type = arrow ? *(void**)((uint8_t*)arrow + kOffType) : nullptr;
-    V3_INFO("APPEND native arrow=%p type=%p bucket=%d ctx=%u/%u/%u", arrow, type,
-            type ? (int)*(int16_t*)((uint8_t*)type + 0x30) : -1, tri ? tri[0] : 0,
-            tri ? tri[2] : 0, tri ? tri[4] : 0);
-    ++o.m_appendLog;
-  }
-  if (!o.NativeWorldRetired() && o.m_viewMode == 0 && o.m_piggyback && o.m_visible.load() && o.m_settings.nativeEnabled && o.m_routeActive && o.m_arrow &&
-      o.m_preview && o.m_preview->Generation() == o.m_builtGeneration && arrow != o.m_arrow && ctx &&
-      o.m_piggyFrame != Game::Instance().Frame()) {
-    o.m_piggyFrame = Game::Instance().Frame();
-    ((FnAppend)o.m_origAppend)(arrow, ctx);
-    // Diagnostic selection uses the same once-per-frame guard as the pass.
-    int32_t domain, stage; Game::Instance().ArrowSubmissionScope(&domain, &stage);
-    if (o.m_submitGuard.Allow(Game::Instance().Frame(), *(const ArrowPassContext*)ctx, domain, stage)) {
-      for (size_t index : o.m_ribbons.Active()) ((FnAppend)o.m_origAppend)(o.m_slots[index]->arrow, ctx);
-      o.m_lastSubmitFrame = Game::Instance().Frame();
-      o.m_submitted += o.m_ribbons.Active().size();
+  try {
+    if (o.m_appendLog < 40 && arrow) {
+      uint32_t* tri = (uint32_t*)ctx;
+      void* type = *(void**)((uint8_t*)arrow + kOffType);
+      V3_INFO("APPEND native arrow=%p type=%p bucket=%d ctx=%u/%u/%u", arrow, type,
+              type ? (int)*(int16_t*)((uint8_t*)type + 0x30) : -1, tri ? tri[0] : 0,
+              tri ? tri[2] : 0, tri ? tri[4] : 0);
+      ++o.m_appendLog;
     }
-    o.m_inAppend = false;
-    return;
+  } catch (...) {
   }
   o.m_inAppend = false;
-  ((FnAppend)o.m_origAppend)(arrow, ctx);
+  orig(arrow, ctx);
 }
 
-bool Overlay::IsMainSwapchain(IDXGISwapChain* swap) {
+bool Overlay::IsMainSwapchain(IDXGISwapChain* swap) const {
   if (!swap) return false;
   DXGI_SWAP_CHAIN_DESC desc{};
   if (FAILED(swap->GetDesc(&desc)) || !desc.OutputWindow) return false;
@@ -2434,9 +2749,13 @@ bool Overlay::IsMainSwapchain(IDXGISwapChain* swap) {
 HRESULT WINAPI Overlay::ResizeBuffersThunk(IDXGISwapChain* self, UINT bufferCount, UINT width,
                                            UINT height, DXGI_FORMAT format, UINT flags) {
   Overlay& o = Instance();
-  if (self && self == o.m_swap) o.ReleaseBackbuffer();
-  const HRESULT hr = ((FnResizeBuffers)o.m_origResizeBuffers)(self, bufferCount, width, height, format, flags);
-  if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+  v3::gfx::GfxResizeContext rz{self, bufferCount, width, height, uint32_t(format), flags, 0};
+  if (o.m_gfxAdapter) o.m_gfxAdapter->OnResizeBefore(rz);
+  auto* orig = reinterpret_cast<FnResizeBuffers>(g_origResizeBuffersSlot.LoadAcquire());
+  const HRESULT hr = orig ? orig(self, bufferCount, width, height, format, flags) : E_FAIL;
+  rz.resizeResult = static_cast<int32_t>(hr);
+  if (o.m_gfxAdapter) o.m_gfxAdapter->OnResizeAfter(rz);
+  if (v3::gfx::IsDeviceLostResult(static_cast<int32_t>(hr))) {
     o.HandleDeviceLost(self);
   }
   return hr;
@@ -2444,26 +2763,19 @@ HRESULT WINAPI Overlay::ResizeBuffersThunk(IDXGISwapChain* self, UINT bufferCoun
 
 HRESULT WINAPI Overlay::PresentThunk(IDXGISwapChain* self, UINT sync, UINT flags) {
   Overlay& o = Instance();
-  FrameTimingScope timing(g_frameTimingDepth,o.m_frameTiming);
-  if(timing.outer)o.RecordFrameTiming(self,flags);
-  if (!o.m_imguiReady && !o.m_initializing && !o.m_imguiDisabled && GetTickCount64() >= o.m_imguiRetryAt.load()) {
-    if (!o.IsMainSwapchain(self)) return ((FnPresent)o.m_origPresent)(self, sync, flags);
-    o.m_initializing = true;
-    if (!o.InitImGui(self) && !o.m_imguiDisabled) o.m_imguiRetryAt.store(GetTickCount64() + 1000);
-    o.m_initializing = false;
-  } else if (o.m_imguiReady) {
-    o.OnPresent(self);
+  FrameTimingScope timing(g_frameTimingDepth, o.m_frameTiming);
+  if (timing.outer) o.RecordFrameTiming(self, flags);
+  const bool isMain = (o.m_imguiReady && self == o.m_swap) || o.IsMainSwapchain(self);
+  v3::gfx::GfxFrameContext frame{};
+  if (isMain && o.m_gfxAdapter) {
+    frame = o.BuildFrameContextFromSwapChain(self, flags);
+    o.m_gfxAdapter->OnPresentPre(frame);
   }
-  HRESULT hr = ((FnPresent)o.m_origPresent)(self, sync, flags);
-  if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-    o.HandleDeviceLost(self);
-  }
-  if (o.m_presentLog < 6) {
-    ++o.m_presentLog;
-    ImDrawData* dd = ImGui::GetCurrentContext() ? ImGui::GetDrawData() : nullptr;
-    const int vtx = dd ? dd->TotalVtxCount : (o.m_imguiReady && !o.m_visible.load() ? 0 : -1);
-    V3_INFO("present #%u hr=0x%08lx imgui=%d vtx=%d", o.m_presentLog, (unsigned long)hr,
-            (int)o.m_imguiReady, vtx);
+  auto* orig = reinterpret_cast<FnPresent>(g_origPresentSlot.LoadAcquire());
+  const HRESULT hr = orig ? orig(self, sync, flags) : E_FAIL;
+  if (isMain && o.m_gfxAdapter) {
+    frame.presentResult = static_cast<int32_t>(hr);
+    o.m_gfxAdapter->OnPresentPost(frame);
   }
   return hr;
 }
@@ -2471,19 +2783,19 @@ HRESULT WINAPI Overlay::PresentThunk(IDXGISwapChain* self, UINT sync, UINT flags
 HRESULT WINAPI Overlay::Present1Thunk(IDXGISwapChain1* self, UINT sync, UINT flags,
                                       const DXGI_PRESENT_PARAMETERS* params) {
   Overlay& o = Instance();
-  FrameTimingScope timing(g_frameTimingDepth,o.m_frameTiming);
-  if(timing.outer)o.RecordFrameTiming(self,flags);
-  if (!o.m_imguiReady && !o.m_initializing && !o.m_imguiDisabled && GetTickCount64() >= o.m_imguiRetryAt.load()) {
-    if (!o.IsMainSwapchain(self)) return ((FnPresent1)o.m_origPresent1)(self, sync, flags, params);
-    o.m_initializing = true;
-    if (!o.InitImGui(self) && !o.m_imguiDisabled) o.m_imguiRetryAt.store(GetTickCount64() + 1000);
-    o.m_initializing = false;
-  } else if (o.m_imguiReady) {
-    o.OnPresent(self);
+  FrameTimingScope timing(g_frameTimingDepth, o.m_frameTiming);
+  if (timing.outer) o.RecordFrameTiming(self, flags);
+  const bool isMain = (o.m_imguiReady && self == o.m_swap) || o.IsMainSwapchain(self);
+  v3::gfx::GfxFrameContext frame{};
+  if (isMain && o.m_gfxAdapter) {
+    frame = o.BuildFrameContextFromSwapChain(self, flags);
+    o.m_gfxAdapter->OnPresentPre(frame);
   }
-  const HRESULT hr = ((FnPresent1)o.m_origPresent1)(self, sync, flags, params);
-  if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-    o.HandleDeviceLost(self);
+  auto* orig = reinterpret_cast<FnPresent1>(g_origPresent1Slot.LoadAcquire());
+  const HRESULT hr = orig ? orig(self, sync, flags, params) : E_FAIL;
+  if (isMain && o.m_gfxAdapter) {
+    frame.presentResult = static_cast<int32_t>(hr);
+    o.m_gfxAdapter->OnPresentPost(frame);
   }
   return hr;
 }
@@ -2509,13 +2821,15 @@ void Overlay::ReleaseBackbuffer() {
 }
 
 void Overlay::ShutdownImGuiState() {
-  m_deviceReadyForPool.store(false);
-  m_activeDevice.store(nullptr);
-  if (m_hwnd && m_origWndProc) {
+  m_gfxPoolSync.deviceReadyForPool.store(false, std::memory_order_release);
+  m_gfxPoolSync.activeDevice.store(nullptr, std::memory_order_release);
+  if (m_hwnd) {
     KillTimer(m_hwnd, 0x4952);
     KillTimer(m_hwnd, 0x4953);
-    SetWindowLongPtrW(m_hwnd, GWLP_WNDPROC, (LONG_PTR)m_origWndProc);
-    m_origWndProc = nullptr;
+    if (m_origWndProc) {
+      SetWindowLongPtrW(m_hwnd, GWLP_WNDPROC, (LONG_PTR)m_origWndProc);
+      m_origWndProc = nullptr;
+    }
   }
   ReleaseBackbuffer();
   if (ImGui::GetCurrentContext()) {
@@ -2530,26 +2844,16 @@ void Overlay::ShutdownImGuiState() {
   m_swap = nullptr;
   m_hwnd = nullptr;
   m_imguiReady = false;
-  m_wasVisible = false;
-}
-
-void Overlay::ResetNativePoolForNewDevice() {
-  // Never invoke unverified native destructors or reuse dead-device VB/CB handles.
-  ReportRibbonBatch("device-reset");
-  m_freightKey.store(0);
-  m_routeActive = false;
-  m_arrow = nullptr;
-  m_slot = nullptr;
-  m_type = nullptr;
-  m_renderStyle.clear();
-  m_submitGuard = {};
-  Game::Instance().ForgetArrowTypes();
-  m_retiredSlots.Retire(m_slots,m_ribbons);
-  m_nativePoolDevice = nullptr;
-  m_nativePoolGraphics = 0;
-  m_nativePoolWorld.store(0);
-  m_nativeRecoveryError.clear();
-  m_nativeRecoveryStatusDirty.store(true);
+  m_readbackDone = false;
+  m_postLoadWriteDone = false;
+  m_passStableSince = 0;
+  {
+    LockGuard lock(m_publishMutex);
+    m_lastPublished = {};
+    m_lastGoods.clear();
+    m_lastStateId.clear();
+  }
+  m_gfxPoolSync.needUiResync.store(true, std::memory_order_release);
 }
 
 void Overlay::HandleDeviceLost(IDXGISwapChain* swap) {
@@ -2559,11 +2863,12 @@ void Overlay::HandleDeviceLost(IDXGISwapChain* swap) {
     V3_WARN("DXGI device lost/reset (reason=0x%08lx, swap=%p); retiring old native pool", (unsigned long)reason, swap);
   }
   ReleaseBackbuffer();
-  m_deviceReadyForPool.store(false);
-  m_nativePoolResetPending.store(true);
-  m_nativePoolDeviceChanged.store(true);
-  m_nativePoolWorld.store(0);
-  m_nativeRecoveryStatusDirty.store(true);
+  m_gfxPoolSync.MarkDeviceLost();
+  m_nativePoolWorld.store(0, std::memory_order_release);
+  m_nativeRecoveryStatusDirty.store(true, std::memory_order_release);
+  if (m_mapOverlayAdapter) {
+    m_mapOverlayAdapter->OnDeviceLost();
+  }
 }
 
 void Overlay::LogVideoMemory(const char* tag, IDXGISwapChain* swap) {
@@ -2597,44 +2902,11 @@ void Overlay::LogVideoMemory(const char* tag, IDXGISwapChain* swap) {
   dxgiDevice->Release();
 }
 
-void Overlay::ReinitForSwapchain(IDXGISwapChain* swap) {
-  V3_INFO("swap chain changed; reinitializing overlay");
-  // Compare while the old m_device is still referenced (Present thread only; never read
-  // render-thread m_nativePoolDevice or destroy m_slots here).
-  ID3D11Device* nextDevice = nullptr;
-  const bool sameDevice = m_device && swap && SUCCEEDED(swap->GetDevice(__uuidof(ID3D11Device), (void**)&nextDevice)) &&
-                          nextDevice == m_device && SUCCEEDED(m_device->GetDeviceRemovedReason());
-  if (nextDevice) nextDevice->Release();
-  if (!sameDevice) {
-    m_deviceReadyForPool.store(false);
-    m_nativePoolResetPending.store(true);
-    m_nativePoolDeviceChanged.store(true);
-  }
-  m_nativePoolWorld.store(0);
-  m_nativeRecoveryStatusDirty.store(true);
-  ShutdownImGuiState();
-  m_readbackDone = false;
-  m_postLoadWriteDone = false;
-  m_passStableSince = 0;
-  {
-    LockGuard lock(m_publishMutex);
-    m_lastPublished = {};
-    m_lastGoods.clear();
-    m_lastStateId.clear();
-  }
-  // Never clear UI-thread m_writtenGoodsKeys from the Present thread.
-  m_needUiResync.store(true);
-  m_imguiDisabled = false;
-  if (InitImGui(swap)) {
-    m_deviceLostLogged = false;
-    m_imguiRetryAt.store(0);
-  } else if (!m_imguiDisabled) {
-    m_imguiRetryAt.store(GetTickCount64() + 1000);
-  }
-}
+bool Overlay::InitImGuiForFrame(const v3::gfx::GfxFrameContext& frame) {
+  auto* swap = static_cast<IDXGISwapChain*>(frame.swapChain);
+  if (!swap || m_imguiDisabled) return false;
+  if (!IsMainSwapchain(swap)) return false;
 
-bool Overlay::InitImGui(IDXGISwapChain* swap) {
-  if (!swap) return false;
   wchar_t envbuf[8]{};
   if (GetEnvironmentVariableW(L"IRONROAD_NO_IMGUI", envbuf, 8) > 0) {
     m_imguiDisabled = true;
@@ -2642,7 +2914,7 @@ bool Overlay::InitImGui(IDXGISwapChain* swap) {
     return false;
   }
   ID3D11Device* device = nullptr;
-  if (FAILED(swap->GetDevice(__uuidof(ID3D11Device), (void**)&device)) || !device) {
+  if (FAILED(swap->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&device))) || !device) {
     V3_ERR("swap chain has no D3D11 device");
     return false;
   }
@@ -2668,6 +2940,8 @@ bool Overlay::InitImGui(IDXGISwapChain* swap) {
   m_context = context;
   m_swap = swap;
   m_hwnd = desc.OutputWindow;
+  m_rtvWidth = desc.BufferDesc.Width;
+  m_rtvHeight = desc.BufferDesc.Height;
 
   bool win32Init = false, dx11Init = false;
   IMGUI_CHECKVERSION();
@@ -2683,7 +2957,6 @@ bool Overlay::InitImGui(IDXGISwapChain* swap) {
   style.FrameRounding = 3.0f;
   style.Colors[ImGuiCol_WindowBg].w = 0.94f;
 
-  // Prefer a crisp UI font; fall back to the built-in atlas.
   constexpr const char* fontPath = "C:\\Windows\\Fonts\\segoeui.ttf";
   ImFont* font = GetFileAttributesA(fontPath) != INVALID_FILE_ATTRIBUTES
       ? io.Fonts->AddFontFromFileTTF(fontPath, 18.0f) : nullptr;
@@ -2700,8 +2973,8 @@ bool Overlay::InitImGui(IDXGISwapChain* swap) {
     if (win32Init) ImGui_ImplWin32_Shutdown();
     if (ImGui::GetCurrentContext()) ImGui::DestroyContext();
     if (m_context) { m_context->Release(); m_context = nullptr; }
-    m_deviceReadyForPool.store(false);
-    m_activeDevice.store(nullptr);
+    m_gfxPoolSync.deviceReadyForPool.store(false, std::memory_order_release);
+    m_gfxPoolSync.activeDevice.store(nullptr, std::memory_order_release);
     if (m_device) { m_device->Release(); m_device = nullptr; }
     m_swap = nullptr;
     m_hwnd = nullptr;
@@ -2711,20 +2984,20 @@ bool Overlay::InitImGui(IDXGISwapChain* swap) {
   win32Init = true;
   if (!ImGui_ImplDX11_Init(m_device, m_context)) return failInit("ImGui D3D11 backend init failed");
   dx11Init = true;
-  m_emptyUi = GetEnvironmentVariableW(L"IRONROAD_EMPTY_UI", nullptr, 0) > 0;
-  m_noRender = GetEnvironmentVariableW(L"IRONROAD_NO_RENDER", nullptr, 0) > 0;
-  m_readbackWanted = GetEnvironmentVariableW(L"IRONROAD_READBACK", nullptr, 0) > 0;
-  // Product controls belong to the native game UI. This optional ImGui window
-  // is debug-only; the standalone harness explicitly enables it for readback.
-  m_visible.store(GetEnvironmentVariableW(L"IRONROAD_DEBUG_UI", nullptr, 0) > 0 || m_readbackWanted);
-  m_origWndProc = (WNDPROC)SetWindowLongPtrW(m_hwnd, GWLP_WNDPROC, (LONG_PTR)&Overlay::WndProcThunk);
+
+  // Path A (v3mf.gfx.v1) already subclasses GWLP_WNDPROC centrally; only subclass locally in Path B.
+  if (!m_useSharedGfxHost.load(std::memory_order_acquire)) {
+    m_origWndProc = (WNDPROC)SetWindowLongPtrW(m_hwnd, GWLP_WNDPROC, (LONG_PTR)&Overlay::WndProcThunk);
+  }
   if (desktop_test::Install(m_hwnd)) V3_INFO("isolated desktop test input enabled");
   SetTimer(m_hwnd, 0x4952, 500, nullptr);
   SetTimer(m_hwnd, 0x4953, 25, nullptr);
-  m_activeDevice.store(m_device);
-  m_deviceReadyForPool.store(true);
+  m_gfxPoolSync.MarkDeviceReady(m_device);
+  m_deviceLostLogged = false;
   m_imguiReady = true;
-  V3_INFO("ImGui ready (hwnd %p, %ux%u)", m_hwnd, desc.BufferDesc.Width, desc.BufferDesc.Height);
+  V3_INFO("ImGui ready (hwnd %p, %ux%u, backend=%s)", m_hwnd,
+          desc.BufferDesc.Width, desc.BufferDesc.Height,
+          m_gfxAdapter ? m_gfxAdapter->BackendName() : "local");
   return true;
 }
 
@@ -2797,22 +3070,91 @@ void Overlay::DebugReadbackOnce() {
   bb->Release();
 }
 
-void Overlay::OnPresent(IDXGISwapChain* swap) {
-  if (!m_imguiReady) return;
-  if (swap != m_swap) {
-    if (!IsMainSwapchain(swap)) return;
-    ReinitForSwapchain(swap);
-    if (!m_imguiReady) return;
-  }
-  if (m_device && FAILED(m_device->GetDeviceRemovedReason())) {
-    HandleDeviceLost(swap);
-    ID3D11Device* nextDev = nullptr;
-    if (SUCCEEDED(swap->GetDevice(__uuidof(ID3D11Device), (void**)&nextDev)) && nextDev) {
-      const bool different = nextDev != m_device && SUCCEEDED(nextDev->GetDeviceRemovedReason());
-      nextDev->Release();
-      if (different) ReinitForSwapchain(swap);
-    }
+void Overlay::RenderOverlayFrame(const v3::gfx::GfxFrameContext& frame) {
+  auto* swap = static_cast<IDXGISwapChain*>(frame.swapChain);
+  if (!m_imguiReady || !swap || !m_context) return;
+  if (swap != m_swap) m_swap = swap;
+
+  if (m_clearTest) {
+    EnsureBackbufferRtv(swap);
+    if (!m_rtv) return;
+    const float magenta[4] = {1.0f, 0.0f, 1.0f, 1.0f};
+    m_context->OMSetRenderTargets(1, &m_rtv, nullptr);
+    m_context->ClearRenderTargetView(m_rtv, magenta);
     return;
+  }
+
+  ImGui_ImplDX11_NewFrame();
+  ImGui_ImplWin32_NewFrame();
+  ImGui::NewFrame();
+  if (!m_emptyUi) DrawUi();
+  ImGui::Render();
+
+  ImDrawData* dd = ImGui::GetDrawData();
+  if (m_debugFrames < 4) {
+    ++m_debugFrames;
+    if (dd) {
+      V3_INFO("drawdata display=%.0fx%.0f fb=%.2fx%.2f lists=%d vtx=%d idx=%d",
+              dd->DisplaySize.x, dd->DisplaySize.y, dd->FramebufferScale.x, dd->FramebufferScale.y,
+              dd->CmdListsCount, dd->TotalVtxCount, dd->TotalIdxCount);
+      for (int i = 0; i < dd->CmdListsCount && i < 4; ++i) {
+        const ImDrawList* dl = dd->CmdLists[i];
+        V3_INFO("  list %d cmds=%d vtx=%d idx=%d clip=(%.0f,%.0f)-(%.0f,%.0f)", i,
+                dl->CmdBuffer.Size, dl->VtxBuffer.Size, dl->IdxBuffer.Size, dl->CmdBuffer[0].ClipRect.x,
+                dl->CmdBuffer[0].ClipRect.y, dl->CmdBuffer[0].ClipRect.z, dl->CmdBuffer[0].ClipRect.w);
+        for (int c = 0; c < dl->CmdBuffer.Size && c < 3; ++c)
+          V3_INFO("    cmd %d elems=%u", c, dl->CmdBuffer[c].ElemCount);
+      }
+    }
+  }
+
+  if (!m_noRender && dd && dd->CmdListsCount > 0) {
+    EnsureBackbufferRtv(swap);
+    if (m_rtv) {
+      m_context->OMSetRenderTargets(1, &m_rtv, nullptr);
+      m_context->RSSetViewports(1, &m_viewport);
+      ImGui_ImplDX11_RenderDrawData(dd);
+    }
+  }
+
+  if (m_readbackWanted && !m_readbackDone) {
+    m_readbackDone = true;
+    DebugReadbackOnce();
+  }
+  if (desktop_test::TakeCapture() || m_captureFrameRequested) {
+    m_captureFrameRequested = false;
+    DebugReadbackOnce();
+  }
+}
+
+void Overlay::OnHiddenOverlayTransition() {
+  if (m_logisticsWasActive) {
+    QueueLogisticsSelection(false);
+    m_logisticsWasActive = false;
+  }
+  if (m_logisticsSession) {
+    m_logisticsSession->Close(kOwnerDebugPreview);
+    const bool nativeActive = IsNativeLogisticsOwner(m_logisticsSession->Status().owner);
+    if (!nativeActive && !m_settings.probeEconomy) PublishLogisticsDocument(nullptr);
+  }
+}
+
+void Overlay::OnPresentPostFrame(const v3::gfx::GfxFrameContext& frame) {
+  auto* swap = static_cast<IDXGISwapChain*>(frame.swapChain);
+  if (v3::gfx::IsDeviceLostResult(frame.presentResult)) {
+    HandleDeviceLost(swap);
+  }
+  if (m_presentLog < 6) {
+    ++m_presentLog;
+    ImDrawData* dd = ImGui::GetCurrentContext() ? ImGui::GetDrawData() : nullptr;
+    const int vtx = dd ? dd->TotalVtxCount : (m_imguiReady && !m_visible.load() ? 0 : -1);
+    V3_INFO("present #%u hr=0x%08lx imgui=%d vtx=%d", m_presentLog, (unsigned long)frame.presentResult,
+            (int)m_imguiReady, vtx);
+  }
+  if (!m_imguiReady || frame.IsPresentTest()) return;
+
+  if (m_useSharedGfxHost.load(std::memory_order_acquire) && m_frameTiming) {
+    RecordFrameTiming(swap ? swap : m_swap, frame.presentFlags);
   }
   if (!m_passWarned && Game::Instance().Ready() && Game::Instance().Frame() > 300 &&
       m_passCalls == 0) {
@@ -2822,8 +3164,6 @@ void Overlay::OnPresent(IDXGISwapChain* swap) {
             (unsigned long long)Game::Instance().Frame());
   }
   ProbeVariablesIfEnabled();
-  // R17: UI-thread write experiment. After the map has been stable for a few
-  // seconds, queue one publish; the window subclass handles it on the UI thread.
   if (m_settings.nativeVariables && Game::Instance().Ready()) {
     if (m_passCalls > 0) {
       if (!m_passStableSince) m_passStableSince = GetTickCount64();
@@ -2840,92 +3180,46 @@ void Overlay::OnPresent(IDXGISwapChain* swap) {
       m_passStableSince = 0;
     }
   }
-  if (m_clearTest) {
-    EnsureBackbufferRtv(swap);
-    if (!m_rtv) return;
-    const float magenta[4] = {1.0f, 0.0f, 1.0f, 1.0f};
-    m_context->OMSetRenderTargets(1, &m_rtv, nullptr);
-    m_context->ClearRenderTargetView(m_rtv, magenta);
-    Game::Instance().NextFrame();
-    return;
-  }
-
   if (m_autoCaptureAt && GetTickCount64() >= m_autoCaptureAt) {
     m_autoCaptureAt = 0;
     if (m_routeActive) {
       m_captureFrameRequested = true;
       V3_INFO("auto-capture: saving the next frame with the test route");
     } else {
-      m_autoCaptureAt = GetTickCount64() + 1000;  // route not built yet; retry
+      m_autoCaptureAt = GetTickCount64() + 1000;
     }
   }
-
-  if (m_visible.load()) {
-    m_wasVisible = true;
-    ImGui_ImplDX11_NewFrame();
-    ImGui_ImplWin32_NewFrame();
-    ImGui::NewFrame();
-    if (!m_emptyUi) DrawUi();
-    ImGui::Render();
-
-    ImDrawData* dd = ImGui::GetDrawData();
-    if (m_debugFrames < 4) {
-      ++m_debugFrames;
-      if (dd) {
-        V3_INFO("drawdata display=%.0fx%.0f fb=%.2fx%.2f lists=%d vtx=%d idx=%d",
-                dd->DisplaySize.x, dd->DisplaySize.y, dd->FramebufferScale.x, dd->FramebufferScale.y,
-                dd->CmdListsCount, dd->TotalVtxCount, dd->TotalIdxCount);
-        for (int i = 0; i < dd->CmdListsCount && i < 4; ++i) {
-          const ImDrawList* dl = dd->CmdLists[i];
-          V3_INFO("  list %d cmds=%d vtx=%d idx=%d clip=(%.0f,%.0f)-(%.0f,%.0f)", i,
-                  dl->CmdBuffer.Size, dl->VtxBuffer.Size, dl->IdxBuffer.Size, dl->CmdBuffer[0].ClipRect.x,
-                  dl->CmdBuffer[0].ClipRect.y, dl->CmdBuffer[0].ClipRect.z, dl->CmdBuffer[0].ClipRect.w);
-          for (int c = 0; c < dl->CmdBuffer.Size && c < 3; ++c)
-            V3_INFO("    cmd %d elems=%u", c, dl->CmdBuffer[c].ElemCount);
-        }
-      }
-    }
-
-    if (!m_noRender && dd && dd->CmdListsCount > 0) {
-      EnsureBackbufferRtv(swap);
-      if (m_rtv) {
-        m_context->OMSetRenderTargets(1, &m_rtv, nullptr);
-        m_context->RSSetViewports(1, &m_viewport);
-        ImGui_ImplDX11_RenderDrawData(dd);
-      }
-    }
-  } else if (m_wasVisible || m_logisticsWasActive) {
-    // Only transition hidden cleanup on visible -> hidden; steady-state hidden frames stay lock-free.
-    m_wasVisible = false;
-    if (m_logisticsWasActive) {
-      QueueLogisticsSelection(false);
-      m_logisticsWasActive = false;
-    }
-    if (m_logisticsSession) {
-      m_logisticsSession->Close(kOwnerDebugPreview);
-      const bool nativeActive = IsNativeLogisticsOwner(m_logisticsSession->Status().owner);
-      if (!nativeActive && !m_settings.probeEconomy) PublishLogisticsDocument(nullptr);
-    }
-  }
-
-  if (m_readbackWanted && !m_readbackDone) {
-    m_readbackDone = true;
-    DebugReadbackOnce();
-  }
-  if (desktop_test::TakeCapture() || m_captureFrameRequested) {
-    m_captureFrameRequested = false;
-    DebugReadbackOnce();
-  }
-
   if (m_frameTiming || m_visible.load()) {
     const uint64_t nowMs = GetTickCount64();
     if (nowMs - m_lastVramLogAt >= 10000) {
       m_lastVramLogAt = nowMs;
-      LogVideoMemory("present", swap);
+      LogVideoMemory("present", swap ? swap : m_swap);
     }
   }
   Game::Instance().NextFrame();
   LogFlush(false);
+}
+
+void Overlay::ForwardHostWndProc(const v3::gfx::GfxWndProcEvent& ev) {
+  auto hwnd = static_cast<HWND>(ev.hwnd);
+  if (m_useSharedGfxHost.load(std::memory_order_acquire)) {
+    if (desktop_test::Message(hwnd, ev.msg, ev.wparam, ev.lparam)) return;
+    if (ev.msg == WM_APP + 0x51) {
+      OnUiThreadPublish();
+      return;
+    }
+    if (ev.msg == WM_TIMER && ev.wparam == 0x4952) {
+      PollHideFlows();
+      return;
+    }
+    if (ev.msg == WM_TIMER && ev.wparam == 0x4953) {
+      PollNativeMarketPanel();
+      return;
+    }
+  }
+  if (m_imguiReady) {
+    ImGui_ImplWin32_WndProcHandler(hwnd, ev.msg, ev.wparam, ev.lparam);
+  }
 }
 
 bool Overlay::PickState(const char* label, int* value, const char* filterId) {
@@ -2967,7 +3261,11 @@ void Overlay::DrawStatus() {
     ImGui::SameLine(180);
     ImGui::TextUnformatted(v);
   };
-  row("Loader", "version.dll -> freight/freight.dll");
+  row("Loader", v3::v3mf_bridge::IsHostPluginMode()
+                    ? "V3MF v2 plugin -> v3_freight.dll"
+                    : "version.dll -> freight/freight.dll");
+  row("Graphics host", m_gfxAdapter ? m_gfxAdapter->BackendName() : "inactive");
+  row("Map overlay", m_mapOverlayAdapter ? m_mapOverlayAdapter->BackendName() : "inactive");
   row("Build", game.Ready() ? kGameVersion : "unsupported");
   if (!game.Ready()) {
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.55f, 0.45f, 1.0f));
@@ -3155,26 +3453,30 @@ static bool ReadEconomyField(uint64_t address, void* out, size_t size) {
 void __fastcall Overlay::StateUpdateAccessAndImpactThunk(void* stateMarketData) {
   using FnUpdateAccess = void(__fastcall*)(void*);
   auto& self = Instance();
-  auto* orig = reinterpret_cast<FnUpdateAccess>(
-      __atomic_load_n(&g_origStateUpdateAccessAndImpactSlot, __ATOMIC_ACQUIRE));
+  auto* orig = reinterpret_cast<FnUpdateAccess>(g_origStateUpdateAccessAndImpactSlot.LoadAcquire());
   if (orig) orig(stateMarketData);
-  if (!self.m_economyHooksInstalled.load()) return;
-  const auto plan = self.m_economyWrites.CurrentPlan(self.m_economyWorld, self.m_snapshotMailbox);
-  if (!plan || !plan->priceWriteEnabled || !Game::Instance().Ready() || !stateMarketData) return;
-  const uint64_t module = reinterpret_cast<uint64_t>(Game::Instance().Base());
-  const uint64_t smd = reinterpret_cast<uint64_t>(stateMarketData);
-  const GoodsMemoryReader directRead = ReadEconomyField;
-  uint32_t stateId = UINT32_MAX;
-  if (!self.m_economyWrites.ValidateWriteTarget(plan, self.m_economyClock, directRead, module, smd, &stateId)) return;
-  const auto raw = ReadLivePriceImpact(directRead, smd - 0x18, plan->priceImpactModId);
-  if (!raw) return;
   try {
+    if (!self.m_economyHooksInstalled.load()) return;
+    const auto plan = self.m_economyWrites.CurrentPlan(self.m_economyWorld, self.m_snapshotMailbox);
+    if (!plan || !plan->priceWriteEnabled || !Game::Instance().Ready() || !stateMarketData) return;
+    if (v3::v3mf_bridge::IsHostBlockedByMultiplayer()) {
+      self.m_economyWrites.RevokeSession(self.m_economyClock, plan);
+      return;
+    }
+    const uint64_t module = reinterpret_cast<uint64_t>(Game::Instance().Base());
+    const uint64_t smd = reinterpret_cast<uint64_t>(stateMarketData);
+    const GoodsMemoryReader directRead = ReadEconomyField;
+    uint32_t stateId = UINT32_MAX;
+    if (!self.m_economyWrites.ValidateWriteTarget(plan, self.m_economyClock, directRead, module, smd, &stateId)) return;
+    const auto raw = ReadLivePriceImpact(directRead, smd - 0x18, plan->priceImpactModId);
+    if (!raw) return;
     if ((smd & 7) != 0) return;
     if (self.m_economyWrites.CommitPrice(plan, self.m_economyWorld, self.m_snapshotMailbox,
                                          stateId, *raw, *reinterpret_cast<int64_t*>(smd + 0x48)))
       self.m_priceWriteCalls.fetch_add(1, std::memory_order_relaxed);
   } catch (const std::bad_alloc&) {
     V3_WARN("price tracking unavailable; skipping write");
+  } catch (...) {
   }
 }
 
@@ -3182,34 +3484,40 @@ void __fastcall Overlay::StateRebuildOrdersThunk(void* stateMarketData, uint8_t 
   using FnRebuildOrders = void(__fastcall*)(void*, uint8_t);
   using FnGoodsCounterAdd = void(__fastcall*)(void*, const void*, int64_t);
   auto& self = Instance();
-  auto* orig = reinterpret_cast<FnRebuildOrders>(
-      __atomic_load_n(&g_origStateRebuildOrdersSlot, __ATOMIC_ACQUIRE));
+  auto* orig = reinterpret_cast<FnRebuildOrders>(g_origStateRebuildOrdersSlot.LoadAcquire());
   if (orig) orig(stateMarketData, flag);
-  if (!self.m_economyHooksInstalled.load()) return;
-  const auto plan = self.m_economyWrites.CurrentPlan(self.m_economyWorld, self.m_snapshotMailbox);
-  if (!plan || !plan->settleWriteEnabled || plan->transportationGoodId == UINT32_MAX ||
-      !Game::Instance().Ready() || !stateMarketData) return;
-  const uint64_t module = reinterpret_cast<uint64_t>(Game::Instance().Base());
-  const uint64_t smd = reinterpret_cast<uint64_t>(stateMarketData);
-  const GoodsMemoryReader directRead = ReadEconomyField;
-  uint32_t stateId = UINT32_MAX;
-  if (!self.m_economyWrites.ValidateWriteTarget(plan, self.m_economyClock, directRead, module, smd, &stateId)) return;
-  const auto it = plan->states.find(stateId);
-  if (it == plan->states.end() || it->second.settledTransportFixed <= 0) return;
-  const auto injectFixed = LiveTransportOrderFixed(directRead, smd - 0x18, plan->goodCount,
-                                                    plan->transportationGoodId, it->second);
-  if (injectFixed <= 0) return;
-  struct GoodIdStub {
-    uint64_t pad0 = 0;
-    uint64_t pad1 = 0;
-    int32_t id = 0;
-    int32_t pad2 = 0;
-  } stub{0, 0, static_cast<int32_t>(plan->transportationGoodId), 0};
-  auto* addCounter = reinterpret_cast<FnGoodsCounterAdd>(module + kRvaGoodsCounterAdd);
-  if (self.m_economyWrites.CommitTransport(plan, self.m_economyWorld, self.m_snapshotMailbox, [&] {
-        addCounter(reinterpret_cast<void*>(smd + 0x258), &stub, injectFixed);
-        addCounter(reinterpret_cast<void*>(smd + 0x68), &stub, injectFixed);
-      })) self.m_settleWriteCalls.fetch_add(1, std::memory_order_relaxed);
+  try {
+    if (!self.m_economyHooksInstalled.load()) return;
+    const auto plan = self.m_economyWrites.CurrentPlan(self.m_economyWorld, self.m_snapshotMailbox);
+    if (!plan || !plan->settleWriteEnabled || plan->transportationGoodId == UINT32_MAX ||
+        !Game::Instance().Ready() || !stateMarketData) return;
+    if (v3::v3mf_bridge::IsHostBlockedByMultiplayer()) {
+      self.m_economyWrites.RevokeSession(self.m_economyClock, plan);
+      return;
+    }
+    const uint64_t module = reinterpret_cast<uint64_t>(Game::Instance().Base());
+    const uint64_t smd = reinterpret_cast<uint64_t>(stateMarketData);
+    const GoodsMemoryReader directRead = ReadEconomyField;
+    uint32_t stateId = UINT32_MAX;
+    if (!self.m_economyWrites.ValidateWriteTarget(plan, self.m_economyClock, directRead, module, smd, &stateId)) return;
+    const auto it = plan->states.find(stateId);
+    if (it == plan->states.end() || it->second.settledTransportFixed <= 0) return;
+    const auto injectFixed = LiveTransportOrderFixed(directRead, smd - 0x18, plan->goodCount,
+                                                      plan->transportationGoodId, it->second);
+    if (injectFixed <= 0) return;
+    struct GoodIdStub {
+      uint64_t pad0 = 0;
+      uint64_t pad1 = 0;
+      int32_t id = 0;
+      int32_t pad2 = 0;
+    } stub{0, 0, static_cast<int32_t>(plan->transportationGoodId), 0};
+    auto* addCounter = reinterpret_cast<FnGoodsCounterAdd>(module + kRvaGoodsCounterAdd);
+    if (self.m_economyWrites.CommitTransport(plan, self.m_economyWorld, self.m_snapshotMailbox, [&] {
+          addCounter(reinterpret_cast<void*>(smd + 0x258), &stub, injectFixed);
+          addCounter(reinterpret_cast<void*>(smd + 0x68), &stub, injectFixed);
+        })) self.m_settleWriteCalls.fetch_add(1, std::memory_order_relaxed);
+  } catch (...) {
+  }
 }
 
 void Overlay::EnsureEconomyWriteHooks() {
@@ -3222,9 +3530,9 @@ void Overlay::EnsureEconomyWriteHooks() {
   // A concurrent callback can still hold its trampoline after disable. Keep it for retries.
   std::string err;
   auto ensureInstalled = [&](const char* name, void* target, void* thunk,
-                             void*& slot, std::atomic<void*>& mirror) {
-    if (!v3::hooks::Install(name, target, thunk, &slot, v3::hooks::Kind::Raw, &err)) return false;
-    mirror.store(__atomic_load_n(&slot, __ATOMIC_ACQUIRE));
+                             v3::map_overlay::PersistentRawHookSlot& slot, std::atomic<void*>& mirror) {
+    if (!v3::hooks::Install(name, target, thunk, slot.RawSlotAddress(), v3::hooks::Kind::Raw, &err)) return false;
+    mirror.store(slot.LoadAcquire());
     return true;
   };
   if (!ensureInstalled("state_update_access_and_impact", targetAccess,
@@ -3470,47 +3778,63 @@ void Overlay::RefreshEconomyWritePlan(const std::shared_ptr<const EconomySnapsho
   }
 }
 
-void __fastcall Overlay::DestroyNativeWorldThunk(void* nativeWorld) {
-  Overlay& o=Instance();
+void Overlay::HandleDestroyNativeWorld(void* nativeWorld) noexcept {
+  // Decoupled from render-thread arrow pool: only advances economy epoch and posts
+  // atomic control-plane invalidation to m_mapOverlayAdapter (never touches m_slots).
   try {
-    const auto world=o.m_snapshotMailbox.RetireWorld(reinterpret_cast<uint64_t>(nativeWorld),o.m_economyWorld);
-    if(world) {
-      o.m_economyClock.Reset();
-      o.m_economyWrites.Clear();
-      o.ResetCaptureSidecarState();
+    const auto world = m_snapshotMailbox.RetireWorld(reinterpret_cast<uint64_t>(nativeWorld), m_economyWorld);
+    if (world) {
+      m_economyClock.Reset();
+      m_economyWrites.Clear();
+      ResetCaptureSidecarState();
       PublishNativeLogisticsSort(nullptr);
-      o.m_nativeRecoveryStatusDirty.store(true);
+      m_nativeRecoveryStatusDirty.store(true, std::memory_order_release);
+      if (m_mapOverlayAdapter) {
+        m_mapOverlayAdapter->OnDestroyNativeWorld(reinterpret_cast<uint64_t>(nativeWorld), world);
+      }
       V3_INFO("native world retirement event: thread=%lu next world=%llu; source retired before original destruction",
-              GetCurrentThreadId(),(unsigned long long)world);
+              GetCurrentThreadId(), (unsigned long long)world);
     }
-  } catch(...) {
-    ++o.m_economyWorld;o.m_snapshotMailbox.Retire();
-    o.m_economyClock.Reset();
-    o.m_economyWrites.Clear();
-    o.ResetCaptureSidecarState();
+  } catch (...) {
+    const uint64_t world = ++m_economyWorld;
+    m_snapshotMailbox.Retire();
+    m_economyClock.Reset();
+    m_economyWrites.Clear();
+    ResetCaptureSidecarState();
     PublishNativeLogisticsSort(nullptr);
+    if (m_mapOverlayAdapter) {
+      m_mapOverlayAdapter->OnDestroyNativeWorld(reinterpret_cast<uint64_t>(nativeWorld), world);
+    }
     V3_WARN("native world retirement handoff failed; old requests discarded");
   }
-  if (o.m_origDestroyNativeWorld)
-    reinterpret_cast<void(__fastcall*)(void*)>(o.m_origDestroyNativeWorld)(nativeWorld);
+}
+
+void __fastcall Overlay::DestroyNativeWorldThunk(void* nativeWorld) {
+  Instance().HandleDestroyNativeWorld(nativeWorld);
+  auto* orig = reinterpret_cast<void(__fastcall*)(void*)>(g_origDestroyNativeWorldSlot.LoadAcquire());
+  if (orig) orig(nativeWorld);
 }
 #ifdef FREIGHT_V3MF_PLUGIN
 void Overlay::DestroyNativeWorldSafePre(V3MF_HookCall* call) {
   if (!call) return;
-  Overlay::DestroyNativeWorldThunk(reinterpret_cast<void*>(call->args[0]));
+  Instance().HandleDestroyNativeWorld(reinterpret_cast<void*>(call->args[0]));
 }
 #endif
 
 void __fastcall Overlay::AccessScopeEndThunk(void* scope) {
-  auto& o=Instance();
-  const uint64_t caller=reinterpret_cast<uint64_t>(__builtin_return_address(0))-
-      reinterpret_cast<uint64_t>(Game::Instance().Base());
-  if(caller==kRvaCommandScopeReturn && o.m_nativeCaptureHooked.load()) {
-    try {o.CopyAtNativeScopeEnd(caller);}
-    catch(const std::exception& e){o.m_economyClock.Retry();o.m_economyWrites.Clear();V3_WARN("completed command copy failed: %s",e.what());}
-    catch(...){o.m_economyClock.Retry();o.m_economyWrites.Clear();V3_WARN("completed command copy failed");}
+  auto& o = Instance();
+  try {
+    const uint64_t caller = reinterpret_cast<uint64_t>(__builtin_return_address(0)) -
+        reinterpret_cast<uint64_t>(Game::Instance().Base());
+    if (caller == kRvaCommandScopeReturn && o.m_nativeCaptureHooked.load()) {
+      try { o.CopyAtNativeScopeEnd(caller); }
+      catch (const std::exception& e) { o.m_economyClock.Retry(); o.m_economyWrites.Clear(); V3_WARN("completed command copy failed: %s", e.what()); }
+      catch (...) { o.m_economyClock.Retry(); o.m_economyWrites.Clear(); V3_WARN("completed command copy failed"); }
+    }
+  } catch (...) {
   }
-  reinterpret_cast<void(__fastcall*)(void*)>(o.m_origAccessScopeEnd)(scope);
+  auto* orig = reinterpret_cast<void(__fastcall*)(void*)>(g_origAccessScopeEndSlot.LoadAcquire());
+  if (orig) orig(scope);
 }
 
 void Overlay::RequestNativeSnapshot(bool refresh) {
@@ -3550,8 +3874,7 @@ void Overlay::CopyAtNativeScopeEnd(uint64_t caller) {
   const auto start=GetTickCount64();std::string why;
   uint64_t generation=0;
   const auto config=m_economyWrites.Configuration(generation);
-  bool hostMp = false;
-  const bool hostBlocksWrite = v3::v3mf_bridge::QueryHostIsMultiplayer(&hostMp) && hostMp;
+  const bool hostBlocksWrite = v3::v3mf_bridge::IsHostBlockedByMultiplayer();
   const bool active=!hostBlocksWrite && m_economyHooksInstalled.load() &&
       (config.economyBeta>0 || config.economySettle) &&
       ValidateEconomySession(memory,base,access->world);
@@ -3607,9 +3930,15 @@ void Overlay::CopyAtNativeScopeEnd(uint64_t caller) {
   if(m_snapshotMailbox.Publish(request,copy,[&]{
     restoreStartUs=NowQpcUs();
     PriceRestoreStats restoreStats{};
-    const auto restored = m_economyWrites.RestorePrices(memory, base, m_economyWorld, access->world,
-                                                           copy->snapshot->nativeTrade->stateCapacities,
-                                                           &restoreStats);
+    size_t restored = 0;
+    if (v3::v3mf_bridge::IsHostBlockedByMultiplayer()) {
+      restoreStats.refusedSession = 1;
+      m_economyWrites.RevokeSession(m_economyClock);
+    } else {
+      restored = m_economyWrites.RestorePrices(memory, base, m_economyWorld, access->world,
+                                               copy->snapshot->nativeTrade->stateCapacities,
+                                               &restoreStats);
+    }
     restoreDoneUs=NowQpcUs();
     if (restored || restoreStats.skippedUnreliable || restoreStats.missingState ||
         restoreStats.casFailed || restoreStats.refusedSession) {
@@ -3905,6 +4234,9 @@ void Overlay::ApplyEconomyWorld(uint64_t world,const char* why) {
     m_lastNativeCaptureError.clear();
   }
   m_freightKey.store(0);
+  if (m_mapOverlayAdapter) {
+    m_mapOverlayAdapter->OnDestroyNativeWorld(0, world);
+  }
   std::snprintf(m_lastResult, sizeof(m_lastResult), "idle");
   PublishLogisticsDocument(nullptr);
 }
@@ -3941,12 +4273,23 @@ void Overlay::PollNativeMarketPanel() {
         !m_goodsMetadataUnavailable.load());
   if(previousStateContext!=m_nativeStateOwner.Context()){
     std::string error;
-    bool ready=SetGuiVariable(Game::Instance().Base(),"ironroad_state_controls_id_v1","ironroad-state-unavailable",&error) &&
-       SetGuiVariable(Game::Instance().Base(),"ironroad_state_context_v1",m_nativeStateOwner.Context(),&error);
+    bool wroteAny = false;
+    bool ready=SetGuiVariable(Game::Instance().Base(),"ironroad_state_controls_id_v1","ironroad-state-unavailable",&error);
+    wroteAny = wroteAny || ready;
+    if (ready) {
+      ready = SetGuiVariable(Game::Instance().Base(),"ironroad_state_context_v1",m_nativeStateOwner.Context(),&error);
+      wroteAny = wroteAny || ready;
+    }
     for(const auto& key:m_nativeStateOwner.FilterKeys())
-      if(ready)ready=SetGuiVariable(Game::Instance().Base(),key,m_nativeStateOwner.Context()+":all",&error);
-    if(ready)
-      SetGuiVariable(Game::Instance().Base(),"ironroad_state_controls_id_v1",m_nativeStateOwner.ReadyId(),&error);
+      if(ready) {
+        ready=SetGuiVariable(Game::Instance().Base(),key,m_nativeStateOwner.Context()+":all",&error);
+        wroteAny = wroteAny || ready;
+      }
+    if(ready) {
+      if (SetGuiVariable(Game::Instance().Base(),"ironroad_state_controls_id_v1",m_nativeStateOwner.ReadyId(),&error))
+        wroteAny = true;
+    }
+    if (wroteAny) v3::v3mf_bridge::NotifyGuiDirty();
     if(!error.empty())V3_WARN("native state controls unavailable: %s",error.c_str());
   }
   // Diagnostic only (no view authorisation): the vanilla panel resolves its market
@@ -3966,8 +4309,10 @@ void Overlay::PollNativeMarketPanel() {
   if (m_hoverContext!=context && (!m_hoverContext.empty() || context!="ironroad-hover-inactive")) {
     m_hoverContext=context;
     std::string error;
-    m_hoverContextReady=SetGuiVariable(Game::Instance().Base(),"ironroad_hover_context_v1",context,&error);
-    if(m_hoverContextReady)m_hoverContextReady=SetGuiVariable(Game::Instance().Base(),"ironroad_market_color_v1",context+":all",&error);
+    const bool ctxOk = SetGuiVariable(Game::Instance().Base(),"ironroad_hover_context_v1",context,&error);
+    m_hoverContextReady = ctxOk &&
+        SetGuiVariable(Game::Instance().Base(),"ironroad_market_color_v1",context+":all",&error);
+    if (ctxOk) v3::v3mf_bridge::NotifyGuiDirty();
     if (!m_hoverContextReady) V3_WARN("native hover context unavailable: %s",error.c_str());
   }
   auto variableKeys=m_nativeStateOwner.FilterKeys();
@@ -4039,7 +4384,7 @@ void Overlay::PollHideFlows() {
 }
 
 void Overlay::OnUiThreadPublish() {  std::array<std::string, 9> values;
-  if (m_needUiResync.exchange(false)) {
+  if (m_gfxPoolSync.needUiResync.exchange(false, std::memory_order_acq_rel)) {
     m_writtenGoodsKeys.clear();
     LockGuard lock(m_publishMutex);
     m_lastPublished = {};
@@ -4133,6 +4478,7 @@ void Overlay::OnUiThreadPublish() {  std::array<std::string, 9> values;
     if(!SetGuiVariable(Game::Instance().Base(),"ironroad_goods_context_v1",m_nativeMarketOwner.Context(),&error))
       V3_WARN("native goods ready context failed: %s",error.c_str());
   }
+  bool staleCleared = false;
   if (frame && !current()) {
     for (size_t i=0;i<values.size();++i) {
       if (i==6 || i==7)continue;
@@ -4143,25 +4489,28 @@ void Overlay::OnUiThreadPublish() {  std::array<std::string, 9> values;
       bool ok=SetGuiVariable(Game::Instance().Base(),keys[i],unavailable,&error);
       if (ok && displayUnavailable.size()<16 && displayUnavailable!=unavailable)
         ok=SetGuiVariable(Game::Instance().Base(),keys[i],displayUnavailable,&error);
-      if (!ok)
-        V3_WARN("UI-thread stale summary clear failed: %s",error.c_str());
+      if (ok) staleCleared = true;
+      else V3_WARN("UI-thread stale summary clear failed: %s",error.c_str());
     }
     std::string error;
-    SetGuiVariable(Game::Instance().Base(),"ironroad_goods_context_v1","ironroad-rows-unavailable",&error);
-    SetGuiVariable(Game::Instance().Base(),"ironroad_state_rows_id_v1","ironroad-state-unavailable",&error);
+    if (SetGuiVariable(Game::Instance().Base(),"ironroad_goods_context_v1","ironroad-rows-unavailable",&error))
+      staleCleared = true;
+    if (SetGuiVariable(Game::Instance().Base(),"ironroad_state_rows_id_v1","ironroad-state-unavailable",&error))
+      staleCleared = true;
     LockGuard lock(m_publishMutex);m_lastPublished={};m_lastGoods.clear();
   }
   if(published && current() && !NativeWorldRetired() && (!stateDocument || stateCurrent())){
     PublishNativeLogisticsSort(sortDocument.get());
     RefreshNativeLogisticsSort();
   }
-  if (published) v3::v3mf_bridge::NotifyGuiDirty();
+  if (published || staleCleared) v3::v3mf_bridge::NotifyGuiDirty();
   V3_INFO("UI-thread variables published");
   if (m_settings.testHideVariable && !m_hideTestWritten) {
     std::string error;
     if (SetGuiVariable(Game::Instance().Base(), "ironroad_hide_flows",
                        "1               ", &error)) {
       m_hideTestWritten = true;
+      v3::v3mf_bridge::NotifyGuiDirty();
       V3_INFO("TEST ironroad_hide_flows written from UI thread");
     } else {
       V3_WARN("TEST ironroad_hide_flows failed: %s", error.c_str());
@@ -4254,6 +4603,7 @@ void Overlay::DrawDiagnostics() {
       bool piggy = m_piggyback;
       if (ImGui::Checkbox("Diagnostic: piggyback on a native append", &piggy)) {
         m_piggyback = piggy;
+        if (piggy) EnsureDiagnosticArrowHooks();
         SaveSettings();
       }
       bool autoTest = m_settings.autoTest;
@@ -4400,19 +4750,24 @@ void Overlay::DrawDiagnostics() {
 
     ImGui::Separator();
     if (ImGui::CollapsingHeader("Diagnostics", ImGuiTreeNodeFlags_DefaultOpen)) {
+      const auto mapStats = m_mapOverlayAdapter ? m_mapOverlayAdapter->Stats() : v3::map_overlay::MapOverlayStats{};
       ImGui::Text("frame %llu   pass calls %llu   submitted %llu   dup-skipped %llu",
                   (unsigned long long)Game::Instance().Frame(), (unsigned long long)m_passCalls,
-                  (unsigned long long)m_submitted, (unsigned long long)m_skippedDuplicate);
+                  (unsigned long long)m_submitted, (unsigned long long)mapStats.skippedDuplicatePasses);
       ImGui::Text("route uploads %llu   build %.2f ms   capture left %u",
                   (unsigned long long)m_uploadedRoutes, m_lastBuildMs, m_captureRemaining);
       ImGui::Text("cache hits %llu; authored graph %zu junctions / %zu strips",
                   (unsigned long long)m_cacheHits, m_geography->splines.nodes.size(), m_geography->splines.edges.size());
-      ImGui::Text("path points %u   visible %s   native pool %zu / 8192",
-                  m_slot ? m_slot->path.points.count : 0, m_routeActive ? "yes" : "no", m_slots.size());
-      ImGui::Text("ribbons %zu ready / %zu pending; %llu failed / %llu dropped; upload %.3f ms",
-                  m_ribbons.Active().size(), m_ribbons.Pending(),
-                  (unsigned long long)m_ribbons.Failures(), (unsigned long long)m_ribbons.Dropped(),
-                  m_ribbons.FrameSeconds() * 1000.0);
+      ImGui::Text("visible %s   native pool %llu active / %llu retired (quota left %llu / 8192)",
+                  m_routeActive ? "yes" : "no",
+                  (unsigned long long)mapStats.activeSlotCount,
+                  (unsigned long long)mapStats.retiredSlotsCount,
+                  (unsigned long long)mapStats.remainingPoolQuota);
+      ImGui::Text("ribbons %llu ready / %llu pending; %llu failed / %llu dropped; upload %.3f ms",
+                  (unsigned long long)mapStats.visibleArrowCount,
+                  (unsigned long long)mapStats.pendingUploads,
+                  (unsigned long long)mapStats.failures, (unsigned long long)mapStats.dropped,
+                  mapStats.buildSeconds * 1000.0);
       ImGui::Text("graph %zu nodes / %zu edges   mode %s", m_geography->provinces.nodes.size(),
                   m_geography->provinces.edges.size(), m_settings.routeMode == 2 ? "authored" : (m_settings.routeMode == 1 ? "province" : "straight"));
       ImGui::TextWrapped("last: %s", m_lastResult);
@@ -4493,6 +4848,9 @@ void Overlay::DrawUi() {
   }
   ImGui::End();ImGui::PopStyleColor(2);
   m_visible.store(open);
+  if (m_gfxAdapter && m_gfxAdapter->IsVisible() != open) {
+    m_gfxAdapter->SetVisible(open);
+  }
   const bool active=open && (m_viewMode==1 || m_viewMode==2);
   if (active!=m_logisticsWasActive) QueueLogisticsSelection(active);
   m_logisticsWasActive=active;
@@ -4516,19 +4874,9 @@ LRESULT CALLBACK Overlay::WndProcThunk(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
     o.PollNativeMarketPanel();
     return 0;
   }
-  if (o.m_imguiReady) {
-    ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
-  }
-  if (msg == WM_KEYDOWN && wp == VK_INSERT) {
-    const bool next = !o.m_visible.load();
-    o.m_visible.store(next);
-    if (!next) o.ClearRoute();
-    return 0;
-  }
-  if (o.m_visible.load() && o.m_imguiReady) {
-    ImGuiIO& io = ImGui::GetIO();
-    if (IsMouseMessage(msg) && io.WantCaptureMouse) return 0;
-    if ((msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_CHAR) && io.WantTextInput) return 0;
+  if (o.m_gfxAdapter) {
+    const auto res = o.m_gfxAdapter->OnWndProc({hwnd, msg, wp, lp});
+    if (res.handled) return res.lresult;
   }
   return CallWindowProcW(o.m_origWndProc, hwnd, msg, wp, lp);
 }

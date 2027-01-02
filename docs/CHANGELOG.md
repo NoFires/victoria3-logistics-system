@@ -4,12 +4,13 @@
 
 按里程碑记录影响玩家和开发者的变化。R 编号代表项目轮次。适配版本见[引擎说明](ENGINE_RE_NOTES.md)，当前限制见[实测结果](RESULTS.md)。
 
-## 未发布 · R315 · 2027-01-01
+## 未发布 · R315 · 2027-01-01 至 2027-01-02
 
-- **V3ModFramework 插件模式迁移（保留独立过渡版 `version.dll + freight/freight.dll`）**：新增 `native/build.ps1 -Plugin` 与 `tools/package_release.py --plugin`，输出 `V3Performance/plugins/v3_freight/{v3_freight.dll, plugin.json, LICENSE, THIRD_PARTY_NOTICES.txt}`；动态加载 `d3d11.dll`、`D3DCOMPILER_47.dll`、`dwmapi.dll`（`LOAD_LIBRARY_SEARCH_SYSTEM32`）以满足严格 PE 导入白名单，并校验磁盘 `v3mf_plugin_manifest`、导出非转发与 `game_builds` 字符串格式。
-- **钩子与双 UI 保留**：新增 `hook_backend.h` 统一适配 V3MF `hook_safe`/`hook_raw` 与独立 MinHook（禁 `MH_EnableHook(MH_ALL_HOOKS)` 与热路径 `MH_RemoveHook`）；插件模式下原版市场/州物流面板（含 GORA 1.4.9）与 ImGui 调试 UI（`VK_INSERT`）均完整保留。
-- **插件目录自包含与无损迁移**：可编辑资源（`assets/`、`native-gui/` 含 `.defaults/`、`data/`、`EDITING_RESOURCES.txt` 与内容寻址 `*.zip`）全部经 `api->plugin_dir_utf8()` 落于插件目录；首次启动自动只读无损迁移旧 `binaries\freight\` 中用户修改过的 `freight.ini`/`assets/`/`native-gui/` 并写 `.legacy_migrated` 标记防重置复活（不改旧目录）。
-- **安全边界与只读服务桥接**：`1.15.3` 联机拒写升级为双状态位 fail-closed 校验（`0x05C9D578` `mp_role` + `0x05C9D6D0` `GameIsMultiplayer`）；预注册只读无锁固定槽池 `freight.shadow_valuation.v1` 服务（v2 成交价仍冻结）。限制：需待 `NoFires/victoria3-performance-improvement` Draft PR #33 Phase 0 两阶段启动落地后，插件模式才能保证 `MountData` 必在 VFS 枚举前挂入。
+- **V3ModFramework (V3MF v2) 两阶段启动与双清单对齐（保留独立过渡版 `version.dll + freight/freight.dll`）**：双清单升级为 `min_api_version=2`、`V3MF_FLAG_REQUIRE_BUILD | V3MF_FLAG_EARLY_INIT`（`early_init: true`、`require_build: true`）、`capabilities=["hook","gfx","config","content"]`（PE `"hook,gfx,config,content"`）与 `optional_dependencies=["v3_memory","v3_simulation","v3_rendering"]`；Phase 1（`is_early_init_phase`）复用宿主 `api->exe_sha256()` 跳过 100 MB 磁盘哈希、只读无损迁移旧 `binaries\freight\`（写 `.legacy_migrated` 不改旧目录）并拆出 `PrepareEmbeddedPreVfs` 仅挂 `MountData`/`PreEnumerateAssets`（`InstallSafe`）；Phase 2（`V3MF_EVENT_MAIN_READY`）解包 `data/`、初始化 Overlay 与只读 `freight.shadow_valuation.v1`（第二版成交价保持冻结），并订阅 `V3MF_EVENT_SESSION_RESET`/`SERVICE_REMOVED`/`CONFIG_CHANGED`/`PROCESS_EXIT`。
+- **双后端服务适配与平滑降级**：新增双后端适配层优先接入 `v3mf.gfx.v1`（共享 DXGI/`WndProc`/`VK_INSERT`，插件持自有 `ImGuiContext`，隐藏零构帧）、`v3mf.map_overlay.v1`（声明式视图批次/帧预算/会话代号）、`v3mf.vfs.v1` + `v3perf.game.v1::invalidate_vfs_neg_cache()`、`v3mf.config.v1`（10 项玩家设置经 `.v3mf_config_seeded` 两态无损播种，不覆盖老玩家已关的经济开关）及 `v3perf.{session,gui,game}.v1`（直引 `v3mf_services.h` 修正 `uint8_t` ABI）；服务缺失/撤销或独立版平滑降级回本地后端（`LOAD_LIBRARY_SEARCH_SYSTEM32` 动态加载 `d3d11.dll`/`D3DCOMPILER_47.dll`/`dwmapi.dll`、0 静态图形导入、8,192 槽 `RibbonCache` + 设备丢失永久保活 `RetiredArrowSlots`、`freight.ini`）。`hook_backend.h` 统一 `InstallSafe`/`Raw` 封装；原版市场/州面板（含 GORA 1.4.9）与排序热路径补齐静态原子槽、异常隔离与 `NotifyGuiDirty()`。
+- **插件目录自包含、安全边界与去嵌套**：可编辑资源（`assets/`、`native-gui/` 含 `.defaults/`、`data/`、`EDITING_RESOURCES.txt` 与 `*.zip`）全部经 `api->plugin_dir_utf8()` 落于插件目录，检查点直落 `<pluginDir>/state/<world_key>/` 消除冗余 `freight\` 嵌套；所有经济写/恢复入口叠加 `v3perf.session.v1` 与 `1.15.3` 双状态位（`0x05C9D578` `mp_role` + `0x05C9D6D0` `GameIsMultiplayer`）fail-closed 拒写。
+- **双包打包、PE 能力门控、零源码目录切换与 CI**：`native/build.ps1 -Plugin`、`deploy.ps1 -Plugin`（仅事务替换/卸载 4 受管文件并保留用户数据）与 `tools/package_release.py --plugin` 支持 `-FrameworkDirName`/`--framework-dir`（默认 `V3Performance`，下一期可零源码改切 `V3ModFramework`）；`package_release.py --plugin` 产出独立校验单 `SHA256SUMS-plugin.txt`、支持可选 `--v3mf-sdk` 联动 `v3mf_build.py --check-plugin` 并对齐 PR #33 `gfx` 双清单能力门控与全部 v2 清单校验；`release_notes.py` 新增可选 `--plugin-archive`（保持 4 参向后兼容）；`.github/workflows/release.yml` 在 PR 与发版均构建、核验并上传独立与插件双包。
+- **验证边界**：纯 Python 打包/PE 门控/发布说明/文档测试已离线通过；完整 DLL 编译、C++ 单测与真产物 `--check-plugin`/`doctor D004` 依赖 MSYS2 UCRT64 或 Win64 CI；插件模式两阶段启动耗时、`MountData`/VFS 与 `cp_window()` 实机时序及 A01–A27 联验尚未实机执行，公开发布版本仍为 `v0.1.1`。
 
 ## 未发布 · R314 · 2026-12-31
 
