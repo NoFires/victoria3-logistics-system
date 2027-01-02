@@ -37,6 +37,18 @@ if (-not (Test-Path -LiteralPath $gpp)) {
   throw "MSYS2 UCRT64 g++.exe not found in '$tools'. Pass -Toolchain, set V3_TOOLCHAIN, or write the path to .local/toolchain.txt."
 }
 $env:Path = "$tools;$env:Path"
+$ccache = $null
+if ($env:CCACHE_DISABLE -ne '1') {
+  $ccCandidate = Join-Path $tools 'ccache.exe'
+  if (Test-Path -LiteralPath $ccCandidate -PathType Leaf) {
+    $ccache = $ccCandidate
+  } else {
+    $ccCmd = Get-Command ccache.exe -ErrorAction SilentlyContinue
+    if (-not $ccCmd) { $ccCmd = Get-Command ccache -ErrorAction SilentlyContinue }
+    if ($ccCmd) { $ccache = $ccCmd.Source }
+  }
+}
+if ($ccache) { Write-Host "Using ccache: $ccache" }
 
 $build = Join-Path $here 'build'
 $dist = Join-Path $root 'dist'
@@ -69,11 +81,17 @@ $cxxflags = @(
   "-I$here\src", "-I$here\third_party\imgui", "-I$here\third_party\imgui\backends",
   "-I$here\third_party\v3mf", "-I$here\third_party\v3mf\sdk"
 )
+$pluginVerHeader = $null
 if ($Plugin) {
   # Use a generated header via -include so FREIGHT_PLUGIN_VERSION is a valid C string literal
   # identically under both Windows PowerShell 5.1 and PowerShell 7+ (no quote-stripping mismatch).
+  # Rewrite only when content changes so -ResourcesOnly does not falsely flag objects as stale.
   $pluginVerHeader = Join-Path $build 'freight_plugin_version.h'
-  [IO.File]::WriteAllText($pluginVerHeader, "#pragma once`n#define FREIGHT_PLUGIN_VERSION `"$PluginVersion`"`n", [Text.UTF8Encoding]::new($false))
+  $verHeaderText = "#pragma once`n#define FREIGHT_PLUGIN_VERSION `"$PluginVersion`"`n"
+  if (-not (Test-Path -LiteralPath $pluginVerHeader -PathType Leaf) -or
+      [IO.File]::ReadAllText($pluginVerHeader) -ne $verHeaderText) {
+    [IO.File]::WriteAllText($pluginVerHeader, $verHeaderText, [Text.UTF8Encoding]::new($false))
+  }
   $cxxflags += @('-DFREIGHT_V3MF_PLUGIN', '-include', $pluginVerHeader)
 } else {
   $cxxflags += "-I$here\third_party\minhook"
@@ -81,6 +99,102 @@ if ($Plugin) {
 
 if ($Profile -eq '1.15.3') { $cxxflags += '-DFREIGHT_PROFILE_1153' }
 $objects = @()
+$compileJobs = New-Object System.Collections.ArrayList
+
+function Format-WindowsArg([string]$arg) {
+  if ($arg.Length -eq 0) { return '""' }
+  if ($arg -notmatch '[\s"]') { return $arg }
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.Append('"')
+  $bsCount = 0
+  foreach ($ch in $arg.ToCharArray()) {
+    if ($ch -eq '\') {
+      $bsCount++
+    } elseif ($ch -eq '"') {
+      if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount * 2); $bsCount = 0 }
+      [void]$sb.Append('\"')
+    } else {
+      if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount); $bsCount = 0 }
+      [void]$sb.Append($ch)
+    }
+  }
+  if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount * 2) }
+  [void]$sb.Append('"')
+  return $sb.ToString()
+}
+
+function Invoke-CompileJobs($jobs) {
+  if ($jobs.Count -eq 0) { return }
+  $maxJobs = [Math]::Max(2, [Math]::Min(8, [Environment]::ProcessorCount))
+  Write-Host ("Compiling {0} translation units (parallel jobs={1})..." -f $jobs.Count, $maxJobs)
+  $active = New-Object System.Collections.ArrayList
+  $failures = New-Object System.Collections.ArrayList
+  $nextIdx = 0
+  try {
+    while ($nextIdx -lt $jobs.Count -or $active.Count -gt 0) {
+      while ($nextIdx -lt $jobs.Count -and $active.Count -lt $maxJobs) {
+        $job = $jobs[$nextIdx]
+        $nextIdx++
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $job.Exe
+        $psi.Arguments = (($job.Args | ForEach-Object { Format-WindowsArg $_ }) -join ' ')
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $proc = New-Object System.Diagnostics.Process
+        $proc.StartInfo = $psi
+        if (-not $proc.Start()) {
+          $proc.Dispose()
+          throw "Failed to start compiler for $($job.Src)"
+        }
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        [void]$active.Add([pscustomobject]@{
+          Job     = $job
+          Proc    = $proc
+          OutTask = $outTask
+          ErrTask = $errTask
+        })
+      }
+      $completed = New-Object System.Collections.ArrayList
+      foreach ($item in $active) {
+        if ($item.Proc.HasExited) { [void]$completed.Add($item) }
+      }
+      if ($completed.Count -eq 0) {
+        Start-Sleep -Milliseconds 15
+        continue
+      }
+      foreach ($item in $completed) {
+        [void]$active.Remove($item)
+        try {
+          $item.Proc.WaitForExit()
+          $stdoutText = $item.OutTask.GetAwaiter().GetResult()
+          $stderrText = $item.ErrTask.GetAwaiter().GetResult()
+          $exitCode = $item.Proc.ExitCode
+          Write-Host $item.Job.Label
+          if ($stdoutText) { Write-Host $stdoutText.TrimEnd("`r", "`n") }
+          if ($stderrText) { Write-Host $stderrText.TrimEnd("`r", "`n") }
+          if ($exitCode -ne 0) {
+            [void]$failures.Add("$($item.Job.Src) (exit $exitCode)")
+          }
+        } finally {
+          $item.Proc.Dispose()
+        }
+      }
+    }
+  } finally {
+    foreach ($item in $active) {
+      try {
+        if (-not $item.Proc.HasExited) { $item.Proc.Kill() }
+      } catch {}
+      $item.Proc.Dispose()
+    }
+  }
+  if ($failures.Count -gt 0) {
+    throw ("compile failed: " + ($failures -join '; '))
+  }
+}
 
 function Compile-Cxx($src, $obj) {
   if ($ResourcesOnly) {
@@ -88,6 +202,9 @@ function Compile-Cxx($src, $obj) {
     $v3mfHeaderDir = Join-Path $here 'third_party\v3mf'
     if (Test-Path -LiteralPath $v3mfHeaderDir) {
       $headerFiles += @(Get-ChildItem $v3mfHeaderDir -Recurse -File | Where-Object { $_.Extension -in @('.h', '.hpp') })
+    }
+    if ($pluginVerHeader -and (Test-Path -LiteralPath $pluginVerHeader -PathType Leaf)) {
+      $headerFiles += @(Get-Item -LiteralPath $pluginVerHeader)
     }
     $newestHeader = $headerFiles | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
     if (-not (Test-Path -LiteralPath $obj) -or
@@ -98,9 +215,15 @@ function Compile-Cxx($src, $obj) {
     $script:objects += $obj
     return
   }
-  Write-Host "CXX $src"
-  & $gpp @cxxflags -c $src -o $obj
-  if ($LASTEXITCODE -ne 0) { throw "compile failed: $src" }
+  $exe = if ($ccache) { $ccache } else { $gpp }
+  $cmdArgs = if ($ccache) { @($gpp) + $cxxflags + @('-c', $src, '-o', $obj) } else { $cxxflags + @('-c', $src, '-o', $obj) }
+  [void]$script:compileJobs.Add([pscustomobject]@{
+    Label = "CXX $src"
+    Exe   = $exe
+    Args  = $cmdArgs
+    Src   = $src
+    Obj   = $obj
+  })
   $script:objects += $obj
 }
 function Compile-C($src, $obj) {
@@ -111,9 +234,16 @@ function Compile-C($src, $obj) {
     $script:objects += $obj
     return
   }
-  Write-Host "CC  $src"
-  & $gcc -O2 "-ffile-prefix-map=$root=." -D_WIN32_WINNT=0x0A00 "-I$here\third_party\minhook" -c $src -o $obj
-  if ($LASTEXITCODE -ne 0) { throw "compile failed: $src" }
+  $cflags = @('-O2', "-ffile-prefix-map=$root=.", '-D_WIN32_WINNT=0x0A00', "-I$here\third_party\minhook", '-c', $src, '-o', $obj)
+  $exe = if ($ccache) { $ccache } else { $gcc }
+  $cmdArgs = if ($ccache) { @($gcc) + $cflags } else { $cflags }
+  [void]$script:compileJobs.Add([pscustomobject]@{
+    Label = "CC  $src"
+    Exe   = $exe
+    Args  = $cmdArgs
+    Src   = $src
+    Obj   = $obj
+  })
   $script:objects += $obj
 }
 
@@ -153,6 +283,7 @@ if ($Plugin) {
   Compile-C "$here\third_party\minhook\src\trampoline.c"  "$build\mh_trampoline.o"
   Compile-C "$here\third_party\minhook\src\hde\hde64.c"   "$build\hde64.o"
 }
+Invoke-CompileJobs $compileJobs
 
 & $python (Join-Path $root 'tools\package_runtime.py') --output $build
 if ($LASTEXITCODE -ne 0) { throw 'embedded runtime packaging failed' }
@@ -187,7 +318,7 @@ if ($Plugin) {
     name                  = 'V3 Freight Logistics'
     version               = $PluginVersion
     author                = 'NoFires'
-    description           = 'Victoria 3 freight logistics plugin for V3ModFramework'
+    description           = 'Victoria 3 Freight Logistics & Ironroad Native Plugin'
     dll                   = 'v3_freight.dll'
     dll_sha256            = $sha
     min_api_version       = 2

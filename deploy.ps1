@@ -178,6 +178,16 @@ if ($Plugin) {
   if ((Test-Path -LiteralPath $targetPluginDll -PathType Leaf) -and -not (Test-FreightDll $targetPluginDll $coreMarker)) {
     throw "A foreign v3_freight.dll already exists at '$targetPluginDll'; it was not overwritten."
   }
+  if (Test-FreightDll $dll $proxyMarker) {
+    throw "Legacy standalone Ironroad version.dll detected at '$dll'. Run deploy.ps1 -Uninstall first to avoid double-loading conflicts."
+  }
+  $legacyVersionOrig = Join-Path $bin 'version_orig.dll'
+  if (Test-FreightDll $legacyVersionOrig $proxyMarker) {
+    Write-Warning "Legacy standalone Ironroad proxy backup detected at '$legacyVersionOrig'. Verify it is not chained to avoid double-loading."
+  }
+  if (Test-FreightDll $core $coreMarker) {
+    Write-Warning "Legacy standalone Ironroad core detected at '$core'. Run deploy.ps1 -Uninstall (or remove it after migration) to avoid double-loading."
+  }
 
   $plan = @()
   foreach ($name in $managedNames) {

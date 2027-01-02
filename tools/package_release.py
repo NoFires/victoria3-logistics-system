@@ -490,6 +490,11 @@ def verify_plugin_bundle(
         raise ValueError(
             f"PE v3mf_plugin_manifest version {pe_manifest['version']!r} != plugin.json version {manifest.get('version')!r}"
         )
+    if "author" in manifest:
+        if not isinstance(manifest["author"], str) or pe_manifest.get("author") != manifest["author"]:
+            raise ValueError(
+                f"PE v3mf_plugin_manifest author {pe_manifest.get('author')!r} != plugin.json author {manifest.get('author')!r}"
+            )
 
     pe_min_api = int(pe_manifest["min_api_version"])
     if not (1 <= pe_min_api <= PLUGIN_HOST_API_VERSION):
@@ -565,6 +570,13 @@ def verify_plugin_bundle(
             raise ValueError(
                 f"v3_freight v2 contract requires capabilities {sorted(PLUGIN_EXPECTED_CAPABILITIES)}, "
                 f"got {sorted(pe_caps)}"
+            )
+        static_gfx_dlls = sorted(
+            {d for d in imports if d.lower() in PLUGIN_CAPABILITY_SYSTEM_DLLS.get("gfx", frozenset())}
+        )
+        if static_gfx_dlls:
+            raise ValueError(
+                f"v3_freight v2 contract forbids static graphics DLL imports (use dynamic loading): {static_gfx_dlls}"
             )
 
     bad_forbidden = sorted({d for d in imports if d.lower() in PLUGIN_FORBIDDEN_RUNTIME_DLLS})

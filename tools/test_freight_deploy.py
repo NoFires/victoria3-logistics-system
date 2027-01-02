@@ -48,7 +48,7 @@ def _make_plugin_manifest(dll_bytes: bytes, version: str = "0.1.1") -> bytes:
     return (json.dumps(obj, indent=2) + "\n").encode("utf-8")
 
 
-def _test_plugin_deployment(repo: Path, script: Path, game: Path, binary: Path, env: dict, core: bytes):
+def _test_plugin_deployment(repo: Path, script: Path, game: Path, binary: Path, env: dict, proxy: bytes, core: bytes):
     def deploy(*args, succeeds=True):
         result = subprocess.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
@@ -105,7 +105,27 @@ def _test_plugin_deployment(repo: Path, script: Path, game: Path, binary: Path, 
     assert (target_dir / "v3_freight.dll").read_bytes() == b"MZ\0foreign non-freight dll"
     (target_dir / "v3_freight.dll").unlink()
 
-    # Clean install of 4 managed files.
+    # Legacy standalone Ironroad version.dll must block -Plugin install to prevent double-loading.
+    host_version.write_bytes(b"MZ\0" + proxy + b"legacy-standalone")
+    blocked = deploy("-Plugin", succeeds=False)
+    blocked_out = (blocked.stdout + blocked.stderr).decode("utf-8", errors="replace")
+    assert "Uninstall" in blocked_out and "double-loading" in blocked_out, blocked_out
+    assert not (target_dir / "v3_freight.dll").exists() and not list(target_dir.iterdir())
+    host_version.write_bytes(host_version_bytes)
+
+    # Legacy version_orig.dll and freight/freight.dll emit explicit double-loading warnings without deleting them.
+    legacy_orig = binary / "version_orig.dll"
+    legacy_core = binary / "freight/freight.dll"
+    legacy_orig.write_bytes(b"MZ\0" + proxy + b"legacy-orig")
+    legacy_core.write_bytes(b"MZ\0" + core + b"legacy-core")
+    warned = deploy("-Plugin")
+    warned_out = (warned.stdout + warned.stderr).decode("utf-8", errors="replace")
+    assert "version_orig.dll" in warned_out and "freight.dll" in warned_out and "double-loading" in warned_out, warned_out
+    assert legacy_orig.exists() and legacy_core.exists()
+    legacy_orig.unlink()
+    legacy_core.unlink()
+
+    # Clean install (and idempotent re-verify) of 4 managed files.
     deploy("-Plugin")
     assert (target_dir / "v3_freight.dll").read_bytes() == plugin_dll_v1
     assert (target_dir / "plugin.json").read_bytes() == manifest_v1
@@ -344,7 +364,7 @@ def run():
         assert ini.read_bytes() == b"keep=1"
 
         # V3MF v2 plugin deployment sandbox suite (V3Performance + V3ModFramework).
-        _test_plugin_deployment(repo, script, game, binary, env, core)
+        _test_plugin_deployment(repo, script, game, binary, env, proxy, core)
         print("PASS sandbox deployment: standalone + V3MF v2 plugin install, upgrade, uninstall, rollback, user-file preservation, V3ModFramework switch")
 
 

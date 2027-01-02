@@ -485,6 +485,7 @@ def test_package_plugin_release() -> None:
                 "id": "v3_freight",
                 "name": "V3 Freight Logistics",
                 "version": "0.1.1",
+                "author": "NoFires",
                 "dll": PLUGIN_DLL_NAME,
                 "dll_sha256": hashlib.sha256(target_dll_bytes).hexdigest(),
                 "min_api_version": 2,
@@ -577,7 +578,8 @@ def test_package_plugin_release() -> None:
         ):
             verify_plugin_bundle(dll_bytes, build_manifest(**ok_overrides), "ok-variant")
 
-        # Dual-manifest gfx allows all four capability-gated graphics DLLs.
+        # Dual-manifest gfx allows all four capability-gated graphics DLLs in generic mode,
+        # while v3_freight's locked v2 contract forbids static graphics imports (must load dynamically).
         gfx_dll = _build_pe64(
             core_payload,
             rcdata=rcdata,
@@ -585,7 +587,27 @@ def test_package_plugin_release() -> None:
             imports=good_imports + ["d3d11.dll", "dxgi.dll", "D3DCOMPILER_47.dll", "dwmapi.dll"],
             manifest=good_pe_manifest,
         )
-        verify_plugin_bundle(gfx_dll, build_manifest(gfx_dll), "dual-gfx-allowed")
+        gfx_manifest = build_manifest(gfx_dll)
+        verify_plugin_bundle(gfx_dll, gfx_manifest, "dual-gfx-allowed")
+        for gfx_lib in ("d3d11.dll", "dxgi.dll", "D3DCOMPILER_47.dll", "dwmapi.dll"):
+            static_gfx_dll = _build_pe64(
+                core_payload,
+                rcdata=rcdata,
+                exports=good_exports,
+                imports=good_imports + [gfx_lib],
+                manifest=good_pe_manifest,
+            )
+            try:
+                verify_plugin_bundle(
+                    static_gfx_dll,
+                    build_manifest(static_gfx_dll),
+                    f"v2-static-gfx-{gfx_lib}",
+                    require_v2_contract=True,
+                )
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"Expected ValueError for static graphics import {gfx_lib} under v2 contract")
 
         # Dual-manifest without gfx passes with base system DLLs only.
         no_gfx_pm = {**good_pe_manifest, "capabilities": "hook,config,content"}
@@ -729,6 +751,8 @@ def test_package_plugin_release() -> None:
         (plugin_dir / PLUGIN_DLL_NAME).write_bytes(dll_bytes)
         for bad_omit, bad_field in (
             ((), {"dll_sha256": "0" * 64}),
+            ((), {"author": "WrongAuthor"}),
+            ((), {"author": 123}),
             ((), {"min_api_version": 1}),
             ((), {"min_api_version": True}),
             ((), {"early_init": False}),
