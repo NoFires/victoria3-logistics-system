@@ -30,6 +30,8 @@
 #include "native_economy_write.h"
 #include "shadow_state_store.h"
 #include "v3mf_config_bridge.h"
+#include "v3mf_panel_adapter.h"
+#include "v3mf_plugin.h"
 #include <condition_variable>
 #include <deque>
 #include <thread>
@@ -93,6 +95,12 @@ struct Settings : EconomySettings {
   // Debug-only observation of the verified MarketPanel::GetMarket getter.
   // Default off until panel identity/thread/lifetime are verified in game.
   bool probePanelMarket = false;
+  // Advanced INI-only V3MF graphics host policy: auto | on | off (default auto).
+  // In plugin mode, auto/on prefers v3mf.gfx.v1 so Present hooks do not collide with
+  // v3mf-overlay; off forces local DXGI hooks (Path B) as an emergency fallback.
+  std::string v3mfGfxHost = "auto";
+  // Advanced INI-only toggle for optional PR #40 v3mf.panel.v1 initial visibility (default off).
+  bool v3mfPanel = false;
 };
 
 class Overlay {
@@ -122,16 +130,26 @@ class Overlay {
   bool InstallLocalDxgiHooks(std::string* error);
   void EnsureDiagnosticArrowHooks();
   void InstallConfigBridge(const V3MF_API* api);
-  void ApplyLiveConfigBridgeValues(const ConfigBridgeValues& updated);
+  void ApplyLiveConfigBridgeValues(const ConfigBridgeValues& updated, bool syncIniToDisk = true);
   void QueueLiveConfigBridgeValues(const ConfigBridgeValues& updated);
   void DrainPendingConfigBridgeValues();
+  void DrainPendingConfigReload();
   void ScheduleConfigPushToHost();
+  void OnHostPluginsLoaded(const V3MF_API* api) noexcept;
+  void OnHostConfigReload() noexcept;
+  std::string FormatDiagCommand(const char* args) noexcept;
+  void PushPanelSummarySnapshot(const std::shared_ptr<const LogisticsDocument>& document) noexcept;
+  void RefreshPanelSummarySnapshotFromCurrentState() noexcept;
+  void WriteDiagnosticsSummaryToLog() noexcept;
   static void OnPluginsLoadedConfigEvent(const char* eventName, void* data, void* user);
   static void OnConfigChangedEvent(const char* eventName, void* data, void* user);
   static void PushConfigOnMainThunk(void* user);
   static void HostSessionResetDispatch(uint64_t sessionGen, uint32_t reason);
   static void HostServiceRemovedDispatch(const char* serviceName);
   static void HostProcessExitDispatch(int32_t exitCode);
+  static void HostPluginsLoadedDispatch(const V3MF_API* api);
+  static void HostConfigReloadDispatch();
+  static std::string HostDiagCommandDispatch(const char* args);
 
   v3::gfx::GfxFrameContext BuildFrameContextFromSwapChain(IDXGISwapChain* swap, UINT flags,
                                                           HRESULT hr = S_OK) const noexcept;
@@ -300,6 +318,16 @@ class Overlay {
   std::mutex m_pendingConfigBridgeMutex;
   ConfigBridgeValues m_pendingConfigBridge{};
   std::atomic<bool> m_pendingConfigBridgeDirty{false};
+  std::atomic<bool> m_configReloadPending{false};
+
+  // Optional PR #40 v3mf.panel.v1 read-only diagnostic panel & memory diagnostics cache.
+  V3mfPanelAdapter m_panelAdapter;
+  std::atomic<uint64_t> m_panelSnapshotSeq{0};
+  uint64_t m_lastPanelPushAt = 0;
+  uint64_t m_lastRamDiagAt = 0;
+  bool m_hasCachedRamDiag = false;
+  v3::v3mf_bridge::HostProcessMemoryStats m_cachedRamDiag{};
+  std::atomic<uint8_t> m_diagGfxHostMode{0}; // 0=auto, 1=on, 2=off
 
   // GUI variable probe state (read-only, debug only).
   uint64_t m_lastVarProbe = 0;

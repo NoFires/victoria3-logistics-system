@@ -235,6 +235,7 @@ if ($Plugin) {
   }
 
   Write-Host "Installed Freight V3MF v2 plugin -> $targetPluginDir (dll_sha256=$actualSrcDllHash)"
+  Write-Host 'Capabilities declared: hook,gfx,config,content,gui (optional gui powers v3mf.panel.v1 via v3mf-overlay; denying gui still loads safely).'
   Write-Host 'Host version.dll, other plugins, freight.ini, editable resources, state checkpoints and markers were preserved.'
   Write-Host "Uninstall: powershell -ExecutionPolicy Bypass -File deploy.ps1 -Plugin -FrameworkDirName $FrameworkDirName -Uninstall"
   exit 0

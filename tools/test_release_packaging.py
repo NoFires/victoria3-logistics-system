@@ -16,20 +16,25 @@ from make_arrow_colors import asset_text
 from native_gui import TAB_OVERRIDE, localization_files
 from package_release import (
     CORE_MARKER,
+    IMAGE_FILE_DLL,
+    MAX_PE_IMAGE_BYTES,
     PLUGIN_ARC_DIR,
     PLUGIN_CAPABILITY_SYSTEM_DLLS,
     PLUGIN_DLL_NAME,
+    PLUGIN_EXPECTED_CAPABILITIES,
     PLUGIN_SUMS_NAME,
     PROXY_MARKER,
     STANDALONE_SUMS_NAME,
     V3MF_FLAG_EARLY_INIT,
     V3MF_FLAG_REQUIRE_BUILD,
+    _parse_pe64_dirs,
     archive_name,
     extract_profile_hashes,
     package_plugin_release,
     package_release,
     plugin_arc_dir,
     verify_plugin_bundle,
+    verify_v3mf_sdk_headers,
 )
 from package_runtime import DATA_FILES
 from release_notes import render
@@ -45,16 +50,20 @@ def _build_pe64(
     imports: list[str] | None = None,
     forwarded_exports: set[str] | None = None,
     manifest: dict | None = None,
+    characteristics: int = 0x2022,
+    e_lfanew: int = 0x40,
+    num_sections_override: int | None = None,
 ) -> bytes:
     """Build a minimal PE32+ image with optional RT_RCDATA, exports, manifest, and imports."""
     image_base = 0x180000000
-    dos = bytearray(0x40)
+    dos = bytearray(max(0x40, e_lfanew))
     dos[:2] = b"MZ"
-    struct.pack_into("<I", dos, 0x3C, 0x40)
+    struct.pack_into("<I", dos, 0x3C, e_lfanew)
     opt_size = 112 + 16 * 8
     has_meta = exports is not None or imports is not None or manifest is not None
     num_sections = 1 + (1 if rcdata is not None else 0) + (1 if has_meta else 0)
-    pe_hdr = b"PE\x00\x00" + struct.pack("<HHIIIHH", machine, num_sections, 0, 0, 0, opt_size, 0x2022)
+    hdr_num_sections = num_sections if num_sections_override is None else num_sections_override
+    pe_hdr = b"PE\x00\x00" + struct.pack("<HHIIIHH", machine, hdr_num_sections, 0, 0, 0, opt_size, characteristics)
     opt = bytearray(opt_size)
     struct.pack_into("<H", opt, 0, 0x20B)  # PE32+
     struct.pack_into("<Q", opt, 24, image_base)
@@ -309,8 +318,12 @@ def test_package_release() -> None:
             parsed[name] = digest
         assert parsed == expected
 
-        # Reject non-PE or x86 bootstrap DLLs.
-        for bad_proxy in (b"not a freight proxy", _build_pe64(PROXY_MARKER, machine=0x014C)):
+        # Reject non-PE, x86, or non-DLL bootstrap binaries.
+        for bad_proxy in (
+            b"not a freight proxy",
+            _build_pe64(PROXY_MARKER, machine=0x014C),
+            _build_pe64(PROXY_MARKER, characteristics=0x0022),
+        ):
             (dist / "version.dll").write_bytes(bad_proxy)
             try:
                 package_release(tag="v0.1.1", dist_dir=dist, output_dir=out, license_path=lic, notices_path=notices)
@@ -379,7 +392,8 @@ def test_release_notes() -> None:
     assert plugin_zip in dual
     assert "SHA256SUMS.txt" in dual and "SHA256SUMS-plugin.txt" in dual
     assert "binaries/V3Performance/plugins/v3_freight/" in dual
-    assert "hook,gfx,config,content" in dual
+    assert "`hook,gfx,config,content,gui`" in dual
+    assert "`hook,gfx,config,content`" not in dual
     assert "README.md#v3modframework-v3mf-v2-插件安装" in dual
     assert "README.en.md#v3modframework-v3mf-v2-plugin-installation" in dual
     assert "。）。" not in dual and ".)." not in dual
@@ -451,10 +465,28 @@ def test_release_notes() -> None:
             )
 
 
+def _populate_mock_sdk_headers(sdk_root: Path, repo_root: Path = ROOT) -> int:
+    """Copy mirrored V3MF headers from native/third_party/v3mf/ into a mock <sdk>/{include,sdk}/ tree."""
+    local_dir = repo_root / "native" / "third_party" / "v3mf"
+    inc_dir = sdk_root / "include"
+    sdk_dir = sdk_root / "sdk"
+    inc_dir.mkdir(parents=True, exist_ok=True)
+    sdk_dir.mkdir(parents=True, exist_ok=True)
+    count = 0
+    for entry in sorted(local_dir.iterdir(), key=lambda p: p.name.lower()):
+        if not entry.is_file() or entry.suffix.lower() not in (".h", ".hpp"):
+            continue
+        dst_dir = inc_dir if entry.name in ("v3mf.h", "v3mf.hpp") else sdk_dir
+        (dst_dir / entry.name).write_bytes(entry.read_bytes())
+        count += 1
+    return count
+
+
 def test_package_plugin_release() -> None:
     assert PLUGIN_CAPABILITY_SYSTEM_DLLS == {
         "gfx": frozenset({"d3d11.dll", "dxgi.dll", "d3dcompiler_47.dll", "dwmapi.dll"})
     }
+    assert PLUGIN_EXPECTED_CAPABILITIES == frozenset({"hook", "gfx", "config", "content", "gui"})
     with tempfile.TemporaryDirectory(prefix="freight-plugin-release-test-") as tmp:
         base = Path(tmp)
         plugin_dir = base / "dist-plugin" / "V3Performance" / "plugins" / "v3_freight"
@@ -471,7 +503,7 @@ def test_package_plugin_release() -> None:
             "flags": v2_flags,
             "min_api_version": 2,
             "game_builds": "release/1.15.3;6b0d428d-612f000",
-            "capabilities": "hook,gfx,config,content",
+            "capabilities": "hook,gfx,config,content,gui",
         }
         dll_bytes = _build_pe64(
             core_payload, rcdata=rcdata, exports=good_exports, imports=good_imports, manifest=good_pe_manifest
@@ -491,9 +523,9 @@ def test_package_plugin_release() -> None:
                 "min_api_version": 2,
                 "early_init": True,
                 "require_build": True,
-                "capabilities": ["hook", "gfx", "config", "content"],
+                "capabilities": ["hook", "gfx", "config", "content", "gui"],
                 "dependencies": [],
-                "optional_dependencies": ["v3_memory", "v3_simulation", "v3_rendering"],
+                "optional_dependencies": ["v3_memory", "v3_simulation", "v3_rendering", "v3mf-overlay"],
                 "game_builds": "release/1.15.3;6b0d428d-612f000",
                 "load_order": 200,
             }
@@ -572,7 +604,7 @@ def test_package_plugin_release() -> None:
 
         # Comma-separated string capabilities, reordered game_builds, and list game_builds are accepted.
         for ok_overrides in (
-            {"capabilities": "hook,gfx,config,content"},
+            {"capabilities": "hook,gfx,config,content,gui"},
             {"game_builds": "6b0d428d-612f000;release/1.15.3"},
             {"game_builds": ["release/1.15.3", "6b0d428d-612f000"]},
         ):
@@ -665,7 +697,8 @@ def test_package_plugin_release() -> None:
             else:
                 raise AssertionError(f"Expected ValueError for mismatched gfx ({pe_caps!r} vs {json_caps!r})")
 
-        # package_plugin_release() enforces the locked v3_freight v2 contract even when both manifests agree.
+        # package_plugin_release() enforces the locked 5-capability v3_freight v2 contract
+        # (rejecting legacy 4-capability bundles without 'gui' as well as escalated 'patch').
         for degraded_pm, degraded_json in (
             ({**good_pe_manifest, "min_api_version": 1}, {"min_api_version": 1}),
             ({**good_pe_manifest, "flags": V3MF_FLAG_REQUIRE_BUILD}, {"early_init": False}),
@@ -674,8 +707,12 @@ def test_package_plugin_release() -> None:
             ({**good_pe_manifest, "capabilities": "hook"}, {"capabilities": ["hook"]}),
             ({**good_pe_manifest, "capabilities": "hook,gfx,config"}, {"capabilities": ["hook", "gfx", "config"]}),
             (
-                {**good_pe_manifest, "capabilities": "hook,gfx,config,content,patch"},
-                {"capabilities": ["hook", "gfx", "config", "content", "patch"]},
+                {**good_pe_manifest, "capabilities": "hook,gfx,config,content"},
+                {"capabilities": ["hook", "gfx", "config", "content"]},
+            ),
+            (
+                {**good_pe_manifest, "capabilities": "hook,gfx,config,content,gui,patch"},
+                {"capabilities": ["hook", "gfx", "config", "content", "gui", "patch"]},
             ),
         ):
             degraded_dll = _build_pe64(
@@ -704,6 +741,38 @@ def test_package_plugin_release() -> None:
                 raise AssertionError(
                     f"Expected ValueError from locked v2 contract for pm={degraded_pm} json={degraded_json}"
                 )
+
+        # PE COFF header hardening aligned with v3mf_manager.py:parse_pe_summary(plugin=True).
+        for bad_pe_label, bad_pe_bytes in (
+            ("non-dll", _build_pe64(core_payload, rcdata=rcdata, exports=good_exports, imports=good_imports, manifest=good_pe_manifest, characteristics=0x0022)),
+            ("zero-sections", _build_pe64(core_payload, rcdata=rcdata, exports=good_exports, imports=good_imports, manifest=good_pe_manifest, num_sections_override=0)),
+            ("too-many-sections", _build_pe64(core_payload, rcdata=rcdata, exports=good_exports, imports=good_imports, manifest=good_pe_manifest, num_sections_override=97)),
+            ("small-lfanew", _build_pe64(core_payload, rcdata=rcdata, exports=good_exports, imports=good_imports, manifest=good_pe_manifest, e_lfanew=0x20)),
+            ("truncated-pe", b"MZ" + b"\x00" * 0x80),
+        ):
+            assert not (0x0022 & IMAGE_FILE_DLL)
+            try:
+                _parse_pe64_dirs(bad_pe_bytes, bad_pe_label)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"Expected ValueError from PE COFF hardening for {bad_pe_label}")
+            if bad_pe_label == "non-dll":
+                try:
+                    verify_plugin_bundle(bad_pe_bytes, build_manifest(bad_pe_bytes), bad_pe_label, require_v2_contract=True)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("Expected verify_plugin_bundle to reject non-DLL PE image")
+
+        oversized_pe = b"MZ" + b"\x00" * MAX_PE_IMAGE_BYTES
+        try:
+            _parse_pe64_dirs(oversized_pe, "oversized-pe")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Expected ValueError for PE image exceeding 128 MiB limit")
+        del oversized_pe
 
         # Restore baseline DLL + manifest before running remaining negative checks.
         (plugin_dir / PLUGIN_DLL_NAME).write_bytes(dll_bytes)
@@ -783,13 +852,16 @@ def test_package_plugin_release() -> None:
             else:
                 raise AssertionError(f"Expected ValueError for bad manifest omit={bad_omit} field={bad_field}")
 
-        # Zero-source framework directory switch: --framework-dir V3ModFramework + --v3mf-sdk hook.
+        # Zero-source framework directory switch: --framework-dir V3ModFramework + --v3mf-sdk hook
+        # (including full 22-header SHA-256 verification against <sdk>/{include,sdk}/).
         v3mf_dir = base / "dist-v3mf" / "V3ModFramework" / "plugins" / "v3_freight"
         v3mf_dir.mkdir(parents=True)
         (v3mf_dir / PLUGIN_DLL_NAME).write_bytes(dll_bytes)
         v3mf_manifest = write_manifest(target_dir=v3mf_dir)
         mock_sdk = base / "mock_v3mf_sdk"
         (mock_sdk / "tools").mkdir(parents=True)
+        copied_headers = _populate_mock_sdk_headers(mock_sdk, ROOT)
+        assert copied_headers == 22, f"Expected 22 mirrored V3MF SDK headers, found {copied_headers}"
         marker_file = base / "sdk_checked.txt"
         (mock_sdk / "tools" / "v3mf_build.py").write_text(
             "import json, sys\n"
@@ -800,6 +872,7 @@ def test_package_plugin_release() -> None:
             "print(json.dumps({'ok': True, 'plugin_dir': target}))\n",
             encoding="utf-8",
         )
+        assert len(verify_v3mf_sdk_headers(mock_sdk, ROOT)) == 22
         v3mf_zip, v3mf_sums = package_plugin_release(
             tag="v0.1.1",
             dist_dir=base / "dist-v3mf",
@@ -820,6 +893,80 @@ def test_package_plugin_release() -> None:
                 f"{v3mf_arc}/THIRD_PARTY_NOTICES.txt",
             ]
             assert zf.read(f"{v3mf_arc}/plugin.json") == v3mf_manifest
+
+        # Standalone CLI --check-sdk-headers --v3mf-sdk verification.
+        hdr_cli = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(ROOT / "tools/package_release.py"),
+                "--check-sdk-headers",
+                "--v3mf-sdk",
+                str(mock_sdk),
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        assert "verified 22 V3MF SDK headers" in hdr_cli.stdout
+
+        # Header drift detection: SHA-256 mismatch, extra local header, missing local header, missing dir.
+        panel_hdr = mock_sdk / "sdk" / "v3mf_panel.h"
+        orig_panel_bytes = panel_hdr.read_bytes()
+        panel_hdr.write_bytes(orig_panel_bytes + b"\n// drift\n")
+        try:
+            package_plugin_release(
+                tag="v0.1.1",
+                dist_dir=base / "dist-v3mf",
+                output_dir=base / "bad_hdr_sha",
+                repo_root=ROOT,
+                framework_dir="V3ModFramework",
+                v3mf_sdk=mock_sdk,
+            )
+        except ValueError as exc:
+            assert "sha256_mismatch" in str(exc) and "v3mf_panel.h" in str(exc)
+        else:
+            raise AssertionError("Expected ValueError for V3MF SDK header SHA-256 mismatch")
+
+        panel_hdr.unlink()
+        try:
+            verify_v3mf_sdk_headers(mock_sdk, ROOT)
+        except ValueError as exc:
+            assert "extra=" in str(exc) and "v3mf_panel.h" in str(exc)
+        else:
+            raise AssertionError("Expected ValueError when local mirror has an extra header")
+        panel_hdr.write_bytes(orig_panel_bytes)
+
+        future_hdr = mock_sdk / "sdk" / "v3mf_future.h"
+        future_hdr.write_text("#pragma once\n", encoding="utf-8")
+        try:
+            verify_v3mf_sdk_headers(mock_sdk, ROOT)
+        except ValueError as exc:
+            assert "missing=" in str(exc) and "v3mf_future.h" in str(exc)
+        else:
+            raise AssertionError("Expected ValueError when local mirror is missing an upstream SDK header")
+        future_hdr.unlink()
+
+        no_headers_sdk = base / "no_headers_sdk"
+        (no_headers_sdk / "tools").mkdir(parents=True)
+        (no_headers_sdk / "tools" / "v3mf_build.py").write_text(
+            "import json\nprint(json.dumps({'ok': True}))\n", encoding="utf-8"
+        )
+        try:
+            package_plugin_release(
+                tag="v0.1.1",
+                dist_dir=base / "dist-v3mf",
+                output_dir=base / "bad_no_headers",
+                repo_root=ROOT,
+                framework_dir="V3ModFramework",
+                v3mf_sdk=no_headers_sdk,
+            )
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError("Expected FileNotFoundError when --v3mf-sdk lacks include/ or sdk/")
 
         # CLI --plugin --framework-dir V3ModFramework --v3mf-sdk end-to-end test.
         cli_out = base / "out_v3mf_cli"
@@ -863,6 +1010,7 @@ def test_package_plugin_release() -> None:
 
         fail_sdk = base / "fail_v3mf_sdk"
         (fail_sdk / "tools").mkdir(parents=True)
+        _populate_mock_sdk_headers(fail_sdk, ROOT)
         (fail_sdk / "tools" / "v3mf_build.py").write_text(
             "import json, sys\n"
             "print(json.dumps({'ok': False, 'errors': ['synthetic failure']}))\n"
@@ -890,6 +1038,7 @@ def test_package_plugin_release() -> None:
         ):
             bad_sdk = base / bad_sdk_name
             (bad_sdk / "tools").mkdir(parents=True)
+            _populate_mock_sdk_headers(bad_sdk, ROOT)
             (bad_sdk / "tools" / "v3mf_build.py").write_text(bad_script, encoding="utf-8")
             try:
                 package_plugin_release(
@@ -905,35 +1054,35 @@ def test_package_plugin_release() -> None:
             else:
                 raise AssertionError(f"Expected fail-closed ValueError for {bad_sdk_name}")
 
-        try:
-            package_plugin_release(
-                tag="v0.1.1",
-                dist_dir=base / "dist-v3mf",
-                output_dir=base / "bad_sdk",
-                repo_root=ROOT,
-                framework_dir="V3ModFramework",
-                v3mf_sdk=base / "missing_sdk",
-            )
-        except FileNotFoundError:
-            pass
-        else:
-            raise AssertionError("Expected FileNotFoundError when --v3mf-sdk checker is absent")
+        missing_checker_sdk = base / "missing_checker_sdk"
+        _populate_mock_sdk_headers(missing_checker_sdk, ROOT)
+        for missing_sdk_path in (base / "missing_sdk", missing_checker_sdk):
+            try:
+                package_plugin_release(
+                    tag="v0.1.1",
+                    dist_dir=base / "dist-v3mf",
+                    output_dir=base / "bad_sdk",
+                    repo_root=ROOT,
+                    framework_dir="V3ModFramework",
+                    v3mf_sdk=missing_sdk_path,
+                )
+            except FileNotFoundError:
+                pass
+            else:
+                raise AssertionError(f"Expected FileNotFoundError when --v3mf-sdk is incomplete: {missing_sdk_path}")
 
-        bad_cli = subprocess.run(
-            [
-                sys.executable,
-                "-B",
-                str(ROOT / "tools/package_release.py"),
-                "--tag",
-                "v0.1.1",
-                "--framework-dir",
-                "V3ModFramework",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
-        assert bad_cli.returncode != 0, "--framework-dir without --plugin must be rejected"
+        for bad_args in (
+            ["--tag", "v0.1.1", "--framework-dir", "V3ModFramework"],
+            ["--check-sdk-headers"],
+            ["--check-sdk-headers", "--v3mf-sdk", str(mock_sdk), "--plugin", "--tag", "v0.1.1"],
+        ):
+            bad_cli = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "tools/package_release.py"), *bad_args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            assert bad_cli.returncode != 0, f"Invalid CLI args must be rejected: {bad_args}"
 
 
 def main() -> int:

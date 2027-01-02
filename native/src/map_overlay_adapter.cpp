@@ -890,10 +890,12 @@ namespace {
 class V3mfMapOverlayAdapter final : public IMapOverlayAdapter {
  public:
   V3mfMapOverlayAdapter(const V3MF_MapOverlay* service, MapOverlayFrameBudget budget,
-                        uint64_t initialWorldEpoch, uint64_t initialSessionGen, uint32_t viewId)
+                        uint64_t initialWorldEpoch, uint64_t initialSessionGen, uint32_t viewId,
+                        bool hostGfxCouplesMapOverlayLost = false)
       : m_service(service),
         m_budget(budget),
         m_viewId(viewId == 0u ? 1u : viewId),
+        m_hostGfxCouplesMapOverlayLost(hostGfxCouplesMapOverlayLost),
         m_targetWorldEpoch(initialWorldEpoch),
         m_syncedWorldEpoch(initialWorldEpoch),
         m_targetSessionGen(initialSessionGen),
@@ -1019,11 +1021,14 @@ class V3mfMapOverlayAdapter final : public IMapOverlayAdapter {
 
       if (m_deviceLostPending.load(std::memory_order_acquire)) {
         if (!m_deviceLostNotifiedToHost.exchange(true, std::memory_order_acq_rel)) {
-          (void)svc->notify_device_lost();
+          if (!m_hostGfxCouplesMapOverlayLost) {
+            (void)svc->notify_device_lost();
+          }
           m_deviceResets.fetch_add(1, std::memory_order_relaxed);
           m_lastMaterializedCount = 0;
           m_lastPendingCount = 0;
           m_viewSyncedToHost = false;
+          m_visibleArrowCount.store(0, std::memory_order_relaxed);
           RefreshHostStats(svc);
         }
         if (!input.deviceReady || input.activeDevice == nullptr) {
@@ -1063,17 +1068,14 @@ class V3mfMapOverlayAdapter final : public IMapOverlayAdapter {
         if (targetSession > prevSyncedSession) {
           const int resetRc = svc->notify_session_reset(targetSession);
           if (resetRc == V3MF_EBUSY) {
-            // Host already advanced global session_gen past targetSession; sync from
-            // host stats instead of stalling forever in retired state.
+            // Host already advanced global session_gen past targetSession; do NOT copy
+            // stats.generation (which reports host overlay_gen, not session_gen). Pass
+            // session_gen = 0 ("current session" per v3mf_map_overlay.h) until a future
+            // notify_session_reset succeeds.
+            m_useCurrentHostSessionGen = true;
             RefreshHostStats(svc);
-            uint64_t hostGen = 0;
-            {
-              std::lock_guard<std::mutex> lock(m_statsMutex);
-              hostGen = m_lastHostStats.generation;
-            }
-            m_effectiveHostSessionGen = (hostGen > targetSession) ? hostGen : 0u;
           } else if (resetRc == V3MF_OK) {
-            m_effectiveHostSessionGen = targetSession;
+            m_useCurrentHostSessionGen = false;
           } else {
             m_worldRecoveryFailures.fetch_add(1, std::memory_order_relaxed);
             return 0u;
@@ -1337,11 +1339,10 @@ class V3mfMapOverlayAdapter final : public IMapOverlayAdapter {
     std::vector<size_t> pointOffsets;
     pointOffsets.reserve(submission.ribbons.size());
 
-    // When the host already advanced global session_gen (V3MF_EBUSY on notify_session_reset),
-    // submit with the aligned host generation (or 0 = current session) instead of a stale value.
-    const uint64_t hostSessionGen =
-        (m_effectiveHostSessionGen > submission.sessionGen) ? m_effectiveHostSessionGen
-                                                            : submission.sessionGen;
+    // Per v3mf_map_overlay.h, session_gen == 0 denotes the host's active session.
+    // Use 0 whenever notify_session_reset returned V3MF_EBUSY so device-lost
+    // overlay_gen increments never cause spurious V3MF_EBUSY rejections.
+    const uint64_t hostSessionGen = m_useCurrentHostSessionGen ? 0u : submission.sessionGen;
 
     uint64_t invalidSkipped = 0;
     for (const auto& r : submission.ribbons) {
@@ -1439,6 +1440,7 @@ class V3mfMapOverlayAdapter final : public IMapOverlayAdapter {
   std::atomic<bool> m_active{false};
   MapOverlayFrameBudget m_budget{};
   uint32_t m_viewId = 1u;
+  bool m_hostGfxCouplesMapOverlayLost = false;
 
   // Render-thread exclusive state.
   ArrowSubmissionGuard m_submitGuard;
@@ -1449,7 +1451,7 @@ class V3mfMapOverlayAdapter final : public IMapOverlayAdapter {
   size_t m_lastMaterializedCount = 0;
   size_t m_lastPendingCount = 0;
   uint64_t m_lastSubmittedFrame = ~uint64_t(0);
-  uint64_t m_effectiveHostSessionGen = 0;
+  bool m_useCurrentHostSessionGen = false;
 
   // Cross-thread control plane.
   std::atomic<bool> m_deviceLostPending{false};
@@ -1502,7 +1504,8 @@ std::unique_ptr<IMapOverlayAdapter> CreateV3mfMapOverlayAdapter(
   }
   return std::make_unique<V3mfMapOverlayAdapter>(
       svc, options.localConfig.budget, options.localConfig.initialWorldEpoch,
-      options.localConfig.initialSessionGen, options.v3mfViewId);
+      options.localConfig.initialSessionGen, options.v3mfViewId,
+      options.hostGfxCouplesMapOverlayLost);
 }
 
 ResilientMapOverlayAdapter::ResilientMapOverlayAdapter(MapOverlayFactoryOptions options)

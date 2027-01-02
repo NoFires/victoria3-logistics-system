@@ -39,7 +39,7 @@ Victoria 3 Logistics System 在《维多利亚 3》的原版市场与州面板�
 
 ### 实测范围与已知限制（公开版 `v0.1.1` · 主干 R315 / V3MF v2）
 
-下表汇总归档版本 **`v0.1`（R301）** 在 Steam Windows x64 `1.15.3` 上的实际验证范围与尚未通过或未覆盖的限制。当前已发布版本为 **`v0.1.1`**（含 `proxy.cpp` 64 位截断修复与默认开启单机经济）；未发布主干 **R305–R315** 新增停写恢复改进、按游戏周调度、独立国内报价（只读试算）、影子闭环与 **V3MF v2 插件迁移**（当前默认 `preferV3mfGfxService = false`、`preferV3mfMapOverlayService = false`，保留本地受保护 DXGI / `CArrow`），尚待统一重绑 A01–A27 实机验收，详见[实测结果](docs/RESULTS.md)与[当前优先级](docs/STATUS.md)。
+下表汇总归档版本 **`v0.1`（R301）** 在 Steam Windows x64 `1.15.3` 上的实际验证范围与尚未通过或未覆盖的限制。当前已发布版本为 **`v0.1.1`**（含 `proxy.cpp` 64 位截断修复与默认开启单机经济）；未发布主干 **R305–R315** 新增停写恢复改进、按游戏周调度、独立国内报价（只读试算）、影子闭环、**V3MF v2 插件迁移与深度适配**（对齐 `v0.6.0` / PR #39 / PR #40：默认 `v3mf_gfx_host=auto` 共享 `v3mf.gfx.v1`、`preferV3mfMapOverlayService = false` 保持本地 8,192 槽 `CArrow`、可选 `v3mf.panel.v1` 只读诊断面板与 `v3mf.memory.v1` 诊断）以及[经济 v2 路线图](docs/ECONOMY_ROADMAP_V2.md)与[仓储系统设计](docs/WAREHOUSE_DESIGN.md)的离线 C++20 原型，尚待统一重绑 A01–A27 实机验收，详见[实测结果](docs/RESULTS.md)与[当前优先级](docs/STATUS.md)。
 
 | 场景 | 已验证范围 | 已知限制与待补验项 |
 |---|---|---|
@@ -148,7 +148,7 @@ Victoria 3\binaries\
 > **共存前置条件与当前限制**：
 > - **仅搭配 V3 Performance 标准玩家版**：Freight 与 V3 Performance 的 **`-TaskTiming` 性能剖析构建严格不兼容**（双方在 `0x036AF950` / `0x00CB3DD0` 存在重叠入口挂钩）。
 > - 主干 R305–R311 已与 V3 Performance `0.5.4` 完成[短程单机默认双开、切速与只读对照](docs/RESULTS.md#r305-经济修复与联合验证)；R312 进一步支持读取 `V3Performance\chain_dll.txt` 自定义链名。默认链会推迟 9 秒初始化图形界面，其他启动速度和长期经济效果待验证。仅需只读时，在 `freight.ini` 中设置 `economy_beta=0`、`economy_settle=0`。
-> - **版本与验收提示**：`proxy.cpp` 的 `GetFileVersionInfoByHandle` 64 位参数截断缺陷已在 `v0.1.1` 及之后版本修复并通过隔离加载器回归（含 `version_orig.dll` 改名加载测试），早期 `v0.1` 归档包仍含该缺陷，串联共存请使用 `v0.1.1`+；**当前已发布包（`v0.1.1`）尚未包含 R305–R315 及 V3MF v2 插件迁移改动**。未发布主干已完成 V3MF v2 两阶段启动、双后端服务适配（默认 `preferV3mfGfxService = false`、`preferV3mfMapOverlayService = false`，保留本地受保护 DXGI / `CArrow`）、PE 能力门控与双包 CI（同时完整保留独立过渡版），实机插件联验与 A01–A27 统一重绑尚未完成；宿主侧 PR #33/#38 已合入并发布 `v0.6.0`，`gfx.c` 主交换链过滤与静默设备重置修复追踪在 [PR #39](https://github.com/NoFires/victoria3-performance-improvement/pull/39)。试用前请备份 `binaries\` 与存档。详见[已有其他 version.dll](docs/TROUBLESHOOTING.md#已有其他-versiondll)。
+> - **版本与验收提示**：`proxy.cpp` 的 `GetFileVersionInfoByHandle` 64 位参数截断缺陷已在 `v0.1.1` 及之后版本修复并通过隔离加载器回归（含 `version_orig.dll` 改名加载测试），早期 `v0.1` 归档包仍含该缺陷，串联共存请使用 `v0.1.1`+；**当前已发布包（`v0.1.1`）尚未包含 R305–R315 及 V3MF v2 插件迁移改动**。未发布主干已完成 V3MF v2 两阶段启动、双后端服务适配（对接已合入的 `v0.6.0` / PR #39 / PR #40：插件模式默认 `v3mf_gfx_host=auto` 优先 `v3mf.gfx.v1` 与 `v3mf-overlay` 零冲突共存，`v3mf_gfx_host=off` 可强制回退本地 DXGI；`preferV3mfMapOverlayService` 仍锁死 `false` 保留本地 8,192 槽 `CArrow`；新增可选 `v3mf.panel.v1` 只读面板与 `v3mf.memory.v1` 诊断）、PE 能力门控与双包 CI（同时完整保留独立过渡版），实机插件联验与 A01–A27 统一重绑尚未完成。试用前请备份 `binaries\` 与存档。详见[已有其他 version.dll](docs/TROUBLESHOOTING.md#已有其他-versiondll)。
 
 ### V3ModFramework (V3MF v2) 插件安装
 
@@ -156,8 +156,8 @@ Victoria 3\binaries\
 
 1. **下载与核对**：在发版页下载 `Victoria3-Logistics-System-<tag>-v3mf-plugin-win64-v3-1.15.3.zip` 与配套 **`SHA256SUMS-plugin.txt`**（与独立包的 `SHA256SUMS.txt` 独立，互不覆盖）。
 2. **解压与放置**：关闭游戏和启动器，将压缩包解压到游戏目录外，将 `V3Performance\plugins\v3_freight\` 复制到 `<Victoria 3>\binaries\V3Performance\plugins\v3_freight\`（包含 `v3_freight.dll`、`plugin.json`、`LICENSE`、`THIRD_PARTY_NOTICES.txt` 共 4 个文件；源码部署可运行 `powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -Plugin -GameRoot $game`）。下一期框架目录更名为 `V3ModFramework` 时，构建/部署/打包仅需传 `-FrameworkDirName V3ModFramework` / `--framework-dir V3ModFramework`，无需修改源码。
-3. **首次授权与旧数据迁移**：首次加载前在 V3MF 管理器中审核并授予插件声明的能力 `hook,gfx,config,content`。插件保留原版市场/州物流面板（含 GORA 1.4.9）与 `Insert` 调试 UI，通过双后端适配器优先接入 `v3mf.vfs.v1`/`v3mf.config.v1` 与 `v3perf.{session,gui,game}.v1`（`v3mf.gfx.v1`/`v3mf.map_overlay.v1` 当前默认关闭，待 `V3Performance` PR #39 发版与接线后再启用共享渲染，其余服务缺失时自动降级为本地后端）；可编辑资源、日志、`freight.ini` 与 `state\` 均收敛在插件目录，首次启动只读无损迁移旧 `binaries\freight\` 中用户改过的文件（写 `.legacy_migrated`，不改动旧目录），并经 `.v3mf_config_seeded` 无损播种设置项而不覆盖老玩家已关闭的经济开关。
-4. **当前实测边界**：公开发布包仍为 `v0.1.1`（尚未含插件包）；V3MF v2 插件包随后续 CI 标签发布，两阶段启动实机耗时、`MountData`/VFS 时序与 A01–A27 联验尚未完成，第二版成交价仍冻结。
+3. **首次授权与旧数据迁移**：首次加载前在 V3MF 管理器中审核并授予插件声明的能力 `hook,gfx,config,content,gui`（`gui` 仅用于可选 `v3mf.panel.v1` 只读诊断面板，由可选依赖 `v3mf-overlay` 提供且 0 引擎 Hook；拒授 `gui` 不阻断插件加载并静默降级）。插件保留原版市场/州物流面板（含 GORA 1.4.9）与 `Insert` 调试 UI，优先接入 `v3mf.vfs.v1`/`v3mf.config.v1`/`v3mf.gfx.v1`（`v3mf_gfx_host=auto`，可设 `off` 回退本地 DXGI）、`v3mf.memory.v1`/`v3mf.gui_vars.v1`/`v3mf.panel.v1` 与 `v3perf.{session,gui,game}.v1`（`v3mf.map_overlay.v1` 因上游暂无生产 `CArrowObject` 后端仍保持 `false`，使用本地受保护 8,192 槽 `CArrow`；其余服务缺失时自动降级，控制台可用只读命令 `freight [status | panel [show|hide|toggle|status]]`）；可编辑资源、日志、`freight.ini` 与 `state\` 均收敛在插件目录，首次启动只读无损迁移旧 `binaries\freight\` 中用户改过的文件（写 `.legacy_migrated`，不改动旧目录），并经 `.v3mf_config_seeded` 无损播种设置项而不覆盖老玩家已关闭的经济开关。
+4. **当前实测边界**：公开发布包仍为 `v0.1.1`（尚未含插件包）；V3MF v2 插件包随后续 CI 标签发布，两阶段启动实机耗时、`MountData`/VFS 时序、与 `v3mf-overlay` 同屏共存及 A01–A27 联验尚未完成，第二版成交价仍冻结。
 
 ### 启动与验证
 
@@ -278,7 +278,7 @@ economy_settle=1
 
 | 模块 | 职责与实现要点 | 对应文档 |
 |---|---|---|
-| **引导、V3MF v2 插件与 VFS 挂载** | 独立过渡版由 `version.dll` 转发 17 个导出加载 `freight\freight.dll`；V3MF v2 插件版通过两阶段启动（`early_init` → `V3MF_EVENT_MAIN_READY`）优先对接 `v3mf.vfs.v1` / `v3mf.config.v1` 与 `v3perf.{session,gui,game}.v1`（`v3mf.gfx.v1` / `v3mf.map_overlay.v1` 默认关闭，待 PR #39 发版与接线，保持本地受保护 DXGI / `CArrow`），在 VFS 冻结前挂载箭头、着色器与原版 GUI | [架构与货流口径](docs/ARCHITECTURE.md) |
+| **引导、V3MF v2 插件与 VFS 挂载** | 独立过渡版由 `version.dll` 转发 17 个导出加载 `freight\freight.dll`；V3MF v2 插件版通过两阶段启动（`early_init` → `V3MF_EVENT_MAIN_READY` → `V3MF_EVENT_PLUGINS_LOADED`）优先对接 `v3mf.vfs.v1` / `v3mf.config.v1` / `v3mf.gfx.v1`（默认 `v3mf_gfx_host=auto`）/ `v3mf.panel.v1`（可选只读）/ `v3mf.memory.v1` 与 `v3perf.{session,gui,game}.v1`（`v3mf.map_overlay.v1` 锁死 `false`，保持本地 8,192 槽 `CArrow`），在 VFS 冻结前挂载箭头、着色器与原版 GUI | [架构与货流口径](docs/ARCHITECTURE.md) |
 | **国际贸易还原** | 读取原版逐州出口记录与原版所选航线（`1.15.3` 按交易方国家选路），保持 `1` 商品单位 = `100,000` 定点单位，不以静态图重算海路 | [架构与货流口径](docs/ARCHITECTURE.md) |
 | **国内货流与容量求解** | 同市场、同商品最小费用最大流分解国内货流（陆地/铁路/海运/内河与沿岸/港内接驳分费率）；容量层按非铁路净基建与可用运力拆分收发优先（P1）与过境（P2） | [经济设计](docs/ECONOMY_DESIGN.md) |
 | **接入度与五因拆解** | 计算双向物流接入度 `LA` 并守恒拆解为 `UpstreamShortage`、`Disconnected`、`SeaAccessCap`、`LandCapacityCap`、`TransitCapacityCap` 五项原因与双语提示 | [经济设计](docs/ECONOMY_DESIGN.md) |
@@ -301,7 +301,7 @@ CI 发布提供两套互补的 Windows x64 玩家包（校验单分开命名，�
 
 - **V3MF v2 插件包**（随后续标签发布）：`Victoria3-Logistics-System-<tag>-v3mf-plugin-win64-v3-1.15.3.zip` + `SHA256SUMS-plugin.txt`（解压复制到 `binaries\`，不含 `version.dll`，共 4 文件）：
   - `V3Performance/plugins/v3_freight/v3_freight.dll`（动态加载图形系统库、通过 `v0.6.0` `gfx` 双清单能力门控与 10 项 RCDATA 校验）
-  - `V3Performance/plugins/v3_freight/plugin.json`（`min_api_version: 2`、`early_init: true`、`require_build: true`、`capabilities: ["hook","gfx","config","content"]`）
+  - `V3Performance/plugins/v3_freight/plugin.json`（`min_api_version: 2`、`early_init: true`、`require_build: true`、`capabilities: ["hook","gfx","config","content","gui"]`、`optional_dependencies` 含 `"v3mf-overlay"`）
   - `V3Performance/plugins/v3_freight/LICENSE` 与 `THIRD_PARTY_NOTICES.txt`
 
 *(源码部署可使用仓库根目录的 [deploy.ps1](deploy.ps1)，独立版默认，插件版加 `-Plugin [-FrameworkDirName V3Performance|V3ModFramework]`。)*
@@ -319,7 +319,9 @@ CI 发布提供两套互补的 Windows x64 玩家包（校验单分开命名，�
 | [实测结果与已知限制](docs/RESULTS.md) | `v0.1` 玩家包实机检查、R300 容量反例、经济停写残差与 A25 性能实测 |
 | [验收规程](docs/BENCHMARKING.md) | A01–A27 检查表、隔离实机测试规范、A25 QPC 计时与经济试验方法 |
 | [架构与货流口径](docs/ARCHITECTURE.md) | 模块数据流、国际/国内数量口径、线宽与图例规则、线程与三层缓存边界 |
-| [经济设计](docs/ECONOMY_DESIGN.md) | 原版 `1.15` 参数参考、州容量与 P1/P2 优先级、LA 公式、方案 3B 护栏、第二版规划 |
+| [经济设计](docs/ECONOMY_DESIGN.md) | 原版 `1.15` 参数参考、州容量与 P1/P2 优先级、LA 公式、方案 3B 护栏、第一版边界 |
+| [经济系统深度完善路线图 (v2+)](docs/ECONOMY_ROADMAP_V2.md) | 第一版诊断、四阶段演进与 7 项 Stage 3 硬门控、BSP 连续加权水注、三层耦合与离线 C++20 原型 |
+| [仓储系统可行性与架构设计](docs/WAREHOUSE_DESIGN.md) | 跨周战备缓冲模型、正交库容、反刷钱与腐损黑洞防御、多分支伴生持久化、跨模块契约与离线引擎原型 |
 | [引擎适配与构建身份](docs/ENGINE_RE_NOTES.md) | `1.15.3` / `1.15.1` 交付哈希、能力边界、GUI 变量桥接、CArrow 生命周期与迁移流程 |
 | [总计划](docs/MASTER_PLAN.md) | 产品目标、文档裁决顺序、已确认取舍、§2.4 原始资料按主题重读表与 P0–P7 门槛 |
 | [贡献指南](docs/CONTRIBUTING.md) | 预检与共享 claim、仓库外备份、工具链、离线/完整回归命令、`tools/` 分类与发布检查 |

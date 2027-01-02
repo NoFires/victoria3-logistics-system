@@ -1027,7 +1027,12 @@ void TestWave2PathAV3mfGfxLifecycleAndFallback() {
     GfxPoolSyncFlags poolSync;
     bool imguiWantsMouse = true;
     bool imguiWantsKeyboard = true;
+    bool dev1Removed = false;
     std::vector<std::string> events;
+    void* swap1 = reinterpret_cast<void*>(0xE101);
+    void* dev1 = reinterpret_cast<void*>(0xE201);
+    void* ctx1 = reinterpret_cast<void*>(0xE301);
+    void* hwnd1 = reinterpret_cast<void*>(0xE401);
 
     GfxHostFactoryOptions opt;
     opt.preferV3mfGfxService = true;
@@ -1046,6 +1051,7 @@ void TestWave2PathAV3mfGfxLifecycleAndFallback() {
     cb.onNewFrameAndRender = [&](const GfxFrameContext&) { events.push_back("render"); };
     cb.queryWantCaptureMouse = [&]() { return imguiWantsMouse; };
     cb.queryWantCaptureKeyboard = [&]() { return imguiWantsKeyboard; };
+    cb.isDeviceRemoved = [&](void* dev) { return dev == dev1 && dev1Removed; };
 
     Require(facade.Activate(cb, &poolSync), "Path-A V3mfGfxHostAdapter activates");
     Require(facade.BackendKind() == GfxBackendKind::V3mfSharedHost && facade.IsActive() &&
@@ -1053,11 +1059,6 @@ void TestWave2PathAV3mfGfxLifecycleAndFallback() {
             "Path-A V3mfGfxHostAdapter is active");
     Require(host.activeSubscriptions.load() == 6, "all 6 v3mf.gfx.v1 subscriptions registered");
     Require(env.loadCalls.empty(), "Path-A performs ZERO local d3d11/d3dcompiler/dwmapi probes");
-
-    void* swap1 = reinterpret_cast<void*>(0xE101);
-    void* dev1 = reinterpret_cast<void*>(0xE201);
-    void* ctx1 = reinterpret_cast<void*>(0xE301);
-    void* hwnd1 = reinterpret_cast<void*>(0xE401);
 
     // Hidden frame: initializes device, zero NewFrame/RenderDrawData.
     host.DispatchPresent(swap1, dev1, ctx1, hwnd1, 0, 0, 1);
@@ -1116,16 +1117,19 @@ void TestWave2PathAV3mfGfxLifecycleAndFallback() {
             "Path-A resize(is_before=0) restores Ready");
 
     // Device lost callback tears down RTV/ImGui and sets all 4 pool sync flags.
+    dev1Removed = true;
     host.deviceFn(1, host.deviceUser);
     Require(facade.DeviceState() == GfxDeviceState::DeviceLost &&
                 !poolSync.deviceReadyForPool.load() && poolSync.nativePoolResetPending.load() &&
                 poolSync.nativePoolDeviceChanged.load() && poolSync.needUiResync.load(),
             "Path-A device_reset(is_lost=1) sets all 4 pool reset flags");
     host.deviceFn(0, host.deviceUser);
-    // Dead dev1 must still be rejected; fresh dev2 rebuilds cleanly on next Present.
+    Require(facade.Stats().hostDeviceResetReadyCount == 1,
+            "Path-A device_reset(is_lost=0) increments hostDeviceResetReadyCount");
+    // Genuinely removed dev1 must still be rejected; fresh dev2 rebuilds cleanly on next Present.
     host.DispatchPresent(swap1, dev1, ctx1, hwnd1, 0, 0, 4);
     Require(facade.DeviceState() == GfxDeviceState::DeviceLost && !poolSync.deviceReadyForPool.load(),
-            "Path-A refuses to reuse dead device after device_reset");
+            "Path-A refuses to reuse genuinely removed device even after device_reset(0)");
     void* dev2 = reinterpret_cast<void*>(0xE202);
     host.DispatchPresent(swap1, dev2, ctx1, hwnd1, 0, 0, 5);
     Require(facade.DeviceState() == GfxDeviceState::Ready && poolSync.deviceReadyForPool.load() &&
@@ -1467,6 +1471,272 @@ void TestPr2Regressions() {
   }
 }
 
+void TestPr39GfxCoexistenceAndRecovery() {
+  // A2-4.1: PR #39 silent same-frame [1, 0] device swap + COM heap address reuse revival.
+  // Also verifies a genuinely removed device (isDeviceRemoved == true) is still rejected.
+  {
+    FakeV3mfGfxHost host;
+    host.Bind();
+    MockLibraryEnv env;
+    GfxPoolSyncFlags poolSync;
+    void* swap1 = reinterpret_cast<void*>(0x6101);
+    void* devSameAddr = reinterpret_cast<void*>(0x6201);
+    void* ctx1 = reinterpret_cast<void*>(0x6301);
+    void* hwnd1 = reinterpret_cast<void*>(0x6401);
+    bool deviceCurrentlyRemoved = false;
+    int initCalls = 0;
+    int renderCalls = 0;
+
+    GfxHostFactoryOptions opt;
+    opt.preferV3mfGfxService = true;
+    opt.hasGfxCapability = true;
+    opt.v3mfGfxService = &host.table;
+    opt.localConfig.initialVisible = true;
+    opt.localConfig.libraryLoaderOps = env.MakeOps();
+
+    ResilientGfxHostAdapter facade(opt);
+    GfxHostCallbacks cb;
+    cb.onInitDevice = [&](const GfxFrameContext&) {
+      ++initCalls;
+      return true;
+    };
+    cb.onNewFrameAndRender = [&](const GfxFrameContext&) { ++renderCalls; };
+    cb.isDeviceRemoved = [&](void* dev) { return dev == devSameAddr && deviceCurrentlyRemoved; };
+    Require(facade.Activate(cb, &poolSync), "A2-4.1 facade activates");
+
+    host.DispatchPresent(swap1, devSameAddr, ctx1, hwnd1, 0, 0, 1);
+    Require(initCalls == 1 && renderCalls == 1 && poolSync.deviceReadyForPool.load() &&
+                poolSync.activeDevice.load() == devSameAddr,
+            "A2-4.1 initial device ready and rendering");
+
+    // Silent [1, 0] back-to-back where devSameAddr is still genuinely removed -> MUST reject.
+    deviceCurrentlyRemoved = true;
+    host.deviceFn(1, host.deviceUser);
+    host.deviceFn(0, host.deviceUser);
+    Require(facade.Stats().hostDeviceResetReadyCount == 1,
+            "A2-4.1 silent [1, 0] records OnHostDeviceRebuilt");
+    host.DispatchPresent(swap1, devSameAddr, ctx1, hwnd1, 0, 0, 2);
+    Require(facade.DeviceState() == GfxDeviceState::DeviceLost &&
+                !poolSync.deviceReadyForPool.load() && renderCalls == 1 &&
+                facade.Stats().deadDeviceRejectedCount >= 1,
+            "A2-4.1 genuinely removed device is still rejected after OnHostDeviceRebuilt");
+
+    // New healthy COM device allocated at the exact same address devSameAddr -> MUST revive.
+    deviceCurrentlyRemoved = false;
+    host.deviceFn(1, host.deviceUser);
+    host.deviceFn(0, host.deviceUser);
+    Require(facade.Stats().hostDeviceResetReadyCount == 2,
+            "A2-4.1 second silent [1, 0] increments hostDeviceResetReadyCount");
+    host.DispatchPresent(swap1, devSameAddr, ctx1, hwnd1, 0, 0, 3);
+    Require(facade.DeviceState() == GfxDeviceState::Ready && initCalls == 2 && renderCalls == 2 &&
+                poolSync.deviceReadyForPool.load() && poolSync.activeDevice.load() == devSameAddr &&
+                facade.Stats().deviceResetCount == 1,
+            "A2-4.1 fresh healthy device reusing COM pointer address revives on same frame");
+
+    facade.Deactivate();
+    host.Unbind();
+  }
+
+  // A2-4.2: Explicit POST DXGI_ERROR_DEVICE_REMOVED -> device_reset(1) -> subsequent frame hr>=0
+  // -> device_reset(0) -> healthy same-address device rebuilds cleanly.
+  {
+    FakeV3mfGfxHost host;
+    host.Bind();
+    MockLibraryEnv env;
+    GfxPoolSyncFlags poolSync;
+    void* swap1 = reinterpret_cast<void*>(0x6501);
+    void* devAddr = reinterpret_cast<void*>(0x6601);
+    void* ctx1 = reinterpret_cast<void*>(0x6701);
+    void* hwnd1 = reinterpret_cast<void*>(0x6801);
+    bool removed = false;
+    int renderCalls = 0;
+
+    GfxHostFactoryOptions opt;
+    opt.preferV3mfGfxService = true;
+    opt.hasGfxCapability = true;
+    opt.v3mfGfxService = &host.table;
+    opt.localConfig.initialVisible = true;
+    opt.localConfig.libraryLoaderOps = env.MakeOps();
+
+    ResilientGfxHostAdapter facade(opt);
+    GfxHostCallbacks cb;
+    cb.onInitDevice = [](const GfxFrameContext&) { return true; };
+    cb.onNewFrameAndRender = [&](const GfxFrameContext&) { ++renderCalls; };
+    cb.isDeviceRemoved = [&](void* d) { return d == devAddr && removed; };
+    Require(facade.Activate(cb, &poolSync), "A2-4.2 facade activates");
+
+    host.DispatchPresent(swap1, devAddr, ctx1, hwnd1, 0, 0, 1);
+    Require(renderCalls == 1 && facade.DeviceState() == GfxDeviceState::Ready,
+            "A2-4.2 healthy before explicit POST device removal");
+
+    // Frame 2: Present POST reports DXGI_ERROR_DEVICE_REMOVED and host pumps device_reset(1).
+    removed = true;
+    host.DispatchPresent(swap1, devAddr, ctx1, hwnd1, 0, kDxgiErrorDeviceRemoved, 2);
+    host.deviceFn(1, host.deviceUser);
+    Require(facade.DeviceState() == GfxDeviceState::DeviceLost &&
+                !poolSync.deviceReadyForPool.load() && poolSync.nativePoolResetPending.load() &&
+                poolSync.nativePoolDeviceChanged.load() && poolSync.needUiResync.load(),
+            "A2-4.2 explicit POST DEVICE_REMOVED enters DeviceLost and marks pool sync flags");
+
+    // Frame 3: Still removed before device_reset(0) -> rejected.
+    host.DispatchPresent(swap1, devAddr, ctx1, hwnd1, 0, kDxgiErrorDeviceRemoved, 3);
+    Require(facade.DeviceState() == GfxDeviceState::DeviceLost &&
+                !poolSync.deviceReadyForPool.load(),
+            "A2-4.2 stays in DeviceLost while device remains removed");
+
+    // Frame 4: New healthy device rebuilt at devAddr; POST succeeds (hr==0) and host emits [0].
+    removed = false;
+    host.DispatchPresent(swap1, devAddr, ctx1, hwnd1, 0, 0, 4);
+    Require(facade.DeviceState() == GfxDeviceState::DeviceLost,
+            "A2-4.2 before host device_reset(0), blacklisted address stays blocked");
+    host.deviceFn(0, host.deviceUser);
+    Require(facade.Stats().hostDeviceResetReadyCount == 1,
+            "A2-4.2 explicit recovery frame emits device_reset(0)");
+
+    // Frame 5: Next PRE rebuilds and renders immediately on the same address.
+    const int rendersBeforeRevive = renderCalls;
+    host.DispatchPresent(swap1, devAddr, ctx1, hwnd1, 0, 0, 5);
+    Require(facade.DeviceState() == GfxDeviceState::Ready && poolSync.deviceReadyForPool.load() &&
+                poolSync.activeDevice.load() == devAddr && renderCalls == rendersBeforeRevive + 1,
+            "A2-4.2 explicit POST removal recovers cleanly after device_reset(0)");
+
+    facade.Deactivate();
+    host.Unbind();
+  }
+
+  // A2-4.3: OnResizeThunk(is_before == 0) catches DEVICE_REMOVED via ProbeCurrentDeviceHealth()
+  // immediately with zero 1-frame lag even though PR #39 does not pass ResizeBuffers HRESULT.
+  {
+    FakeV3mfGfxHost host;
+    host.Bind();
+    MockLibraryEnv env;
+    GfxPoolSyncFlags poolSync;
+    void* swap1 = reinterpret_cast<void*>(0x6901);
+    void* dev1 = reinterpret_cast<void*>(0x6A01);
+    void* ctx1 = reinterpret_cast<void*>(0x6B01);
+    void* hwnd1 = reinterpret_cast<void*>(0x6C01);
+    bool removed = false;
+    int lostCbCalls = 0;
+
+    GfxHostFactoryOptions opt;
+    opt.preferV3mfGfxService = true;
+    opt.hasGfxCapability = true;
+    opt.v3mfGfxService = &host.table;
+    opt.localConfig.initialVisible = true;
+    opt.localConfig.libraryLoaderOps = env.MakeOps();
+
+    ResilientGfxHostAdapter facade(opt);
+    GfxHostCallbacks cb;
+    cb.onInitDevice = [](const GfxFrameContext&) { return true; };
+    cb.onDeviceLost = [&](void*, int32_t) { ++lostCbCalls; };
+    cb.isDeviceRemoved = [&](void* d) { return d == dev1 && removed; };
+    Require(facade.Activate(cb, &poolSync), "A2-4.3 facade activates");
+
+    host.DispatchPresent(swap1, dev1, ctx1, hwnd1, 0, 0, 1);
+    Require(facade.DeviceState() == GfxDeviceState::Ready, "A2-4.3 initialized Ready");
+
+    // Healthy resize keeps Ready and triggers zero false DeviceLost.
+    host.resizeFn(1920, 1080, 1, host.resizeUser);
+    host.resizeFn(1920, 1080, 0, host.resizeUser);
+    Require(facade.DeviceState() == GfxDeviceState::Ready && lostCbCalls == 0 &&
+                poolSync.deviceReadyForPool.load(),
+            "A2-4.3 healthy resize stays Ready without false DeviceLost");
+
+    // Device gets removed during ResizeBuffers while PR #39 resize callback carries no HRESULT.
+    host.resizeFn(2560, 1440, 1, host.resizeUser);
+    Require(facade.DeviceState() == GfxDeviceState::Resizing, "A2-4.3 enters Resizing");
+    removed = true;
+    host.resizeFn(2560, 1440, 0, host.resizeUser);
+    Require(facade.DeviceState() == GfxDeviceState::DeviceLost && lostCbCalls == 1 &&
+                !poolSync.deviceReadyForPool.load() && poolSync.nativePoolResetPending.load() &&
+                poolSync.nativePoolDeviceChanged.load() && poolSync.needUiResync.load(),
+            "A2-4.3 OnResizeThunk(is_before==0) probes device health and enters DeviceLost immediately");
+
+    facade.Deactivate();
+    host.Unbind();
+  }
+
+  // A2-4.4: Path-A hidden overlay leaves WM_MOUSEMOVE and unrelated messages unconsumed so a
+  // lower-priority downstream subscriber (order=100, e.g. PR #40 v3mf-overlay) receives input.
+  {
+    FakeV3mfGfxHost host;
+    host.Bind();
+    MockLibraryEnv env;
+    GfxPoolSyncFlags poolSync;
+    void* swap1 = reinterpret_cast<void*>(0x6D01);
+    void* dev1 = reinterpret_cast<void*>(0x6E01);
+    void* ctx1 = reinterpret_cast<void*>(0x6F01);
+    void* hwnd1 = reinterpret_cast<void*>(0x7001);
+    bool freightImGuiWantsCapture = true;
+
+    GfxHostFactoryOptions opt;
+    opt.preferV3mfGfxService = true;
+    opt.hasGfxCapability = true;
+    opt.v3mfGfxService = &host.table;
+    opt.v3mfPresentOrder = 0;
+    opt.v3mfWndProcOrder = 0;
+    opt.localConfig.initialVisible = false;
+    opt.localConfig.libraryLoaderOps = env.MakeOps();
+
+    ResilientGfxHostAdapter facade(opt);
+    GfxHostCallbacks cb;
+    cb.onInitDevice = [](const GfxFrameContext&) { return true; };
+    cb.onForwardImGuiInput = [](const GfxWndProcEvent& ev) {
+      // Only consume Freight's own WM_APP+0x51 message; never consume mouse/keyboard here.
+      return ev.msg == 0x8051u;
+    };
+    cb.queryWantCaptureMouse = [&]() { return freightImGuiWantsCapture; };
+    cb.queryWantCaptureKeyboard = [&]() { return freightImGuiWantsCapture; };
+    Require(facade.Activate(cb, &poolSync), "A2-4.4 facade activates");
+    host.DispatchPresent(swap1, dev1, ctx1, hwnd1, 0, 0, 1);
+
+    int downstreamReceived = 0;
+    auto routeWithDownstream = [&](uint32_t msg, uintptr_t wp) {
+      V3MF_GfxInputResult res{};
+      // Order 0: Freight Path-A subscriber.
+      host.wndprocFn(hwnd1, msg, wp, 0, &res, host.wndprocUser);
+      // Order 100: Simulated v3mf-overlay subscriber runs only if order 0 did not set consumed.
+      if (!res.consumed) {
+        ++downstreamReceived;
+      }
+      return res;
+    };
+
+    // Hidden Freight must leave WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_CHAR unconsumed.
+    auto rMove = routeWithDownstream(kWmMouseFirst, 0);
+    auto rClick = routeWithDownstream(kWmMouseFirst + 1u, 0);
+    auto rChar = routeWithDownstream(kWmChar, 'x');
+    Require(!rMove.consumed && !rMove.want_capture_mouse && !rMove.want_capture_keyboard,
+            "A2-4.4 hidden Path-A does not consume WM_MOUSEMOVE");
+    Require(!rClick.consumed && !rChar.consumed && downstreamReceived == 3,
+            "A2-4.4 hidden Path-A forwards WM_MOUSEMOVE/click/char to order=100 v3mf-overlay");
+
+    // Freight's own WM_APP+0x51 is consumed before downstream.
+    auto rApp = routeWithDownstream(0x8051u, 0);
+    Require(rApp.consumed == 1 && downstreamReceived == 3,
+            "A2-4.4 Freight private WM_APP+0x51 is consumed without leaking downstream");
+
+    // Visible Freight with ImGui capture disabled still lets downstream v3mf-overlay see input.
+    Require(host.hotkeyFn(kVkInsert, V3MF_GFX_MOD_NONE, 1, host.hotkeyUser) == 1 &&
+                facade.IsVisible(),
+            "A2-4.4 toggle Freight visible");
+    freightImGuiWantsCapture = false;
+    auto rVisiblePass = routeWithDownstream(kWmMouseFirst, 0);
+    Require(!rVisiblePass.consumed && downstreamReceived == 4,
+            "A2-4.4 visible Freight not capturing mouse still passes WM_MOUSEMOVE downstream");
+
+    // Visible Freight with ImGui actively capturing consumes input as expected.
+    freightImGuiWantsCapture = true;
+    auto rVisibleCap = routeWithDownstream(kWmMouseFirst + 1u, 0);
+    Require(rVisibleCap.consumed == 1 && rVisibleCap.want_capture_mouse == 1 &&
+                downstreamReceived == 4,
+            "A2-4.4 visible capturing Freight consumes mouse click");
+
+    facade.Deactivate();
+    host.Unbind();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1479,6 +1749,7 @@ int main() {
   TestConcurrentServiceRevocationStress();
   TestWave2PathAV3mfGfxLifecycleAndFallback();
   TestPr2Regressions();
-  std::puts("PASS: gfx_host_adapter dynamic System32 loading, resize order/non-fatal recovery, DeviceLost->Rebuild, same-device reset, hidden zero-frame, hotkey/capture arbitration, Wave-2 Path-A v3mf.gfx.v1 lifecycle/revocation fallback, and concurrency stress");
+  TestPr39GfxCoexistenceAndRecovery();
+  std::puts("PASS: gfx_host_adapter dynamic System32 loading, resize order/non-fatal recovery, DeviceLost->Rebuild, PR39 [1,0] same-address revival & resize health probe, same-device reset, hidden zero-frame, hotkey/capture coexistence arbitration, Wave-2 Path-A v3mf.gfx.v1 lifecycle/revocation fallback, and concurrency stress");
   return 0;
 }

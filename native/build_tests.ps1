@@ -235,7 +235,7 @@ if (-not $CoreOnly) {
   Add-LinkJob 'desktop_test_input_tests.exe' (@($deskObj) + $desktopHooks) @('-municode', '-luser32')
 }
 
-# Phase 1b: Bucket A (25 single-TU tests).
+# Phase 1b: Bucket A (26 single-TU tests).
 $bucketATests = @(
   'readback_format_tests', 'frame_timing_tests', 'native_access_tests',
   'native_port_approach_tests', 'native_snapshot_tests', 'native_vfs_tests',
@@ -245,7 +245,7 @@ $bucketATests = @(
   'native_economy_tests', 'publish_key_tests', 'state_panel_tests',
   'state_market_tests', 'goods_catalog_tests', 'market_panel_tests',
   'arrow_geometry_tests', 'arrow_scope_tests', 'arrow_lease_tests',
-  'freight_quote_tests'
+  'freight_quote_tests', 'test_economy_v2_model'
 )
 foreach ($name in $bucketATests) {
   $obj = Add-CompileJob 'a' $gppExe $flagsA "test\$name.cpp"
@@ -270,10 +270,10 @@ foreach ($srcName in @('util', 'log', 'route_data', 'freight', 'freight_engine',
   $dSrcObjs[$srcName] = Add-CompileJob 'd' $gppExe $flagsD "src\$srcName.cpp"
 }
 
-# Bucket D single-TU tests (5).
+# Bucket D single-TU tests (6).
 foreach ($name in @('domestic_shadow_economy_tests', 'shadow_state_store_tests',
                     'shadow_session_tests', 'native_economy_write_tests',
-                    'economy_controls_tests')) {
+                    'economy_controls_tests', 'test_warehouse_model')) {
   $obj = Add-CompileJob 'd' $gppExe $flagsD "test\$name.cpp"
   Add-LinkJob "$name.exe" @($obj) @()
 }
@@ -324,6 +324,10 @@ Add-LinkJob 'gfx_host_adapter_tests.exe' @($gfxTestObj, $gfxSrcObj) @()
 $mapTestObj = Add-CompileJob 'e' $gppExe $flagsE 'test\map_overlay_adapter_tests.cpp'
 $mapSrcObj  = Add-CompileJob 'e' $gppExe $flagsE 'src\map_overlay_adapter.cpp'
 Add-LinkJob 'map_overlay_adapter_tests.exe' @($mapTestObj, $mapSrcObj) @()
+
+$panelTestObj = Add-CompileJob 'e' $gppExe $flagsE 'test\v3mf_panel_adapter_tests.cpp'
+$panelSrcObj  = Add-CompileJob 'e' $gppExe $flagsE 'src\v3mf_panel_adapter.cpp'
+Add-LinkJob 'v3mf_panel_adapter_tests.exe' @($panelTestObj, $panelSrcObj) @()
 
 $migTestObj = Add-CompileJob 'e' $gppExe $flagsE 'test\editable_resources_migration_tests.cpp'
 Add-LinkJob 'editable_resources_migration_tests.exe' @($migTestObj, $dSrcObjs['util']) $libsD
@@ -396,9 +400,11 @@ Run-TestExe 'logistics_capacity_tests'
 Run-TestExe 'freight_quote_tests'
 Run-TestExe 'domestic_shadow_economy_tests'
 Run-TestExe 'shadow_state_store_tests'
+Run-TestExe 'test_warehouse_model'
 Run-TestExe 'shadow_session_tests'
 Run-TestExe 'native_economy_write_tests'
 Run-TestExe 'economy_controls_tests'
+Run-TestExe 'test_economy_v2_model'
 Run-TestExe 'freight_engine_tests'
 Run-TestExe 'logistics_session_tests'
 Run-TestExe 'native_trade_view_tests'
@@ -411,6 +417,7 @@ Run-TestExe 'v3mf_plugin_tests'
 Run-TestExe 'v3mf_config_bridge_tests'
 Run-TestExe 'gfx_host_adapter_tests'
 Run-TestExe 'map_overlay_adapter_tests'
+Run-TestExe 'v3mf_panel_adapter_tests'
 Run-TestExe 'editable_resources_migration_tests'
 $runSw.Stop()
 Write-Host ("Phase 3 run: done in {0:F2}s" -f $runSw.Elapsed.TotalSeconds)

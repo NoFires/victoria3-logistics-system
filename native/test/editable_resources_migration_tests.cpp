@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <string>
 #include <thread>
@@ -64,6 +65,7 @@ struct MockVfsState {
   std::string reportUnmountedId;
   bool servicePresent = true;
   bool corruptStructSize = false;
+  std::function<void()> onFailMountHook;
 
   void Reset() {
     std::lock_guard<std::mutex> lock(mu);
@@ -78,6 +80,7 @@ struct MockVfsState {
     reportUnmountedId.clear();
     servicePresent = true;
     corruptStructSize = false;
+    onFailMountHook = nullptr;
   }
 };
 
@@ -87,18 +90,31 @@ int MockVfsMountMemory(const char*, const void*, size_t, uint32_t) { return V3MF
 int MockVfsMountDirectory(const char*, const char*, uint32_t) { return V3MF_OK; }
 
 int MockVfsMountArchive(const char* mountId, const char* absUtf8, uint32_t flags) {
-  std::lock_guard<std::mutex> lock(g_mockVfs.mu);
-  ++g_mockVfs.mountCalls;
-  if (!mountId || !mountId[0] || !absUtf8 || !absUtf8[0]) return V3MF_EARG;
-  if (!g_mockVfs.failMountId.empty() && g_mockVfs.failMountId == mountId) {
-    return g_mockVfs.failMountRc;
+  std::function<void()> failHook;
+  int failRc = V3MF_OK;
+  bool shouldFail = false;
+  {
+    std::lock_guard<std::mutex> lock(g_mockVfs.mu);
+    ++g_mockVfs.mountCalls;
+    if (!mountId || !mountId[0] || !absUtf8 || !absUtf8[0]) return V3MF_EARG;
+    if (!g_mockVfs.failMountId.empty() && g_mockVfs.failMountId == mountId) {
+      shouldFail = true;
+      failRc = g_mockVfs.failMountRc;
+      failHook = g_mockVfs.onFailMountHook;
+    } else {
+      if (g_mockVfs.mounts.count(mountId) && !(flags & V3MF_VFS_FLAG_OVERRIDE)) {
+        return V3MF_EEXIST;
+      }
+      const uint32_t isMounted =
+          (!g_mockVfs.reportUnmountedId.empty() && g_mockVfs.reportUnmountedId == mountId) ? 0u : 1u;
+      g_mockVfs.mounts[mountId] = {absUtf8, flags | V3MF_VFS_FLAG_READONLY, isMounted, 128u};
+      return V3MF_OK;
+    }
   }
-  if (g_mockVfs.mounts.count(mountId) && !(flags & V3MF_VFS_FLAG_OVERRIDE)) {
-    return V3MF_EEXIST;
+  if (shouldFail) {
+    if (failHook) failHook();
+    return failRc;
   }
-  const uint32_t isMounted =
-      (!g_mockVfs.reportUnmountedId.empty() && g_mockVfs.reportUnmountedId == mountId) ? 0u : 1u;
-  g_mockVfs.mounts[mountId] = {absUtf8, flags | V3MF_VFS_FLAG_READONLY, isMounted, 128u};
   return V3MF_OK;
 }
 
@@ -342,6 +358,87 @@ void TestEmbeddedVfsPathAAndFallback() {
     reader.join();
     Check(ctrl.Backend() == EmbeddedVfsBackend::LocalMountHook && localInstallCalls.load() == 1,
           "concurrent removal lands cleanly on Path B once");
+  }
+
+  // 6. Phase 1 early-init withdrawal of v3mf.vfs.v1:
+  //    (a) Withdrawn immediately after Phase 1 Activate (before MountData runs or Phase 2 starts):
+  //        clears borrowed V3MF_Vfs*, keeps single local hook installation, idempotent on repeat
+  //        removal, and subsequent MountData/InvalidateNegCache uses fallback with 0 calls to old table.
+  //    (b) Withdrawn mid-Activate (simulated via callback when gui registration fails):
+  //        Activate sees service generation mismatch, never calls unmount_owner() on withdrawn table,
+  //        installs local hooks exactly once, and cleanly transitions to LocalMountHook.
+  {
+    g_mockVfs.Reset();
+    V3MF_API api = MakeMockVfsApi();
+    EmbeddedVfsMountController ctrl;
+    int localInstallCalls = 0;
+    int fallbackNegCalls = 0;
+    std::string err;
+    Check(ctrl.Activate(
+        &api, assetsZip, guiZip,
+        {[&](std::string*) { ++localInstallCalls; return true; },
+         [&]() { ++fallbackNegCalls; }},
+        &err), "Phase 1 Activate succeeds");
+    Check(ctrl.Backend() == EmbeddedVfsBackend::V3mfVfsService && localInstallCalls == 1,
+          "Phase 1 active with Path A + single local MountData hook");
+
+    const int tableCallsBefore = g_mockVfs.mountCalls + g_mockVfs.queryCalls +
+                                 g_mockVfs.unmountCalls + g_mockVfs.negCacheCalls;
+    // Phase 1 withdrawal arrives before Phase 2 / MountData.
+    Check(ctrl.OnServiceRemoved(V3MF_VFS_SERVICE, &err), "Phase 1 OnServiceRemoved handled");
+    Check(ctrl.Backend() == EmbeddedVfsBackend::LocalMountHook && localInstallCalls == 1,
+          "Phase 1 withdrawal transitions to LocalMountHook without duplicate hook install");
+    Check(!ctrl.AssetsMountedViaVfs() && !ctrl.GuiMountedViaVfs(),
+          "Phase 1 withdrawal clears VFS registration flags");
+    Check(fallbackNegCalls == 1, "Phase 1 withdrawal triggers fallback neg-cache invalidation");
+
+    // Repeated withdrawal is safe and idempotent.
+    Check(ctrl.OnServiceRemoved("V3MF.VFS.V1", &err), "repeat Phase 1 OnServiceRemoved idempotent");
+    Check(ctrl.Backend() == EmbeddedVfsBackend::LocalMountHook && localInstallCalls == 1,
+          "repeat Phase 1 withdrawal keeps single local hook");
+
+    // Later MountData post-mount invalidation and GORA mount never touch withdrawn V3MF_Vfs table.
+    Check(!ctrl.TryMountArchiveViaVfs(embedded_vfs::kGoraMountId, goraZip),
+          "post-withdrawal GORA VFS call rejected cleanly");
+    ctrl.InvalidateNegCache();
+    Check(fallbackNegCalls == 3, "post-withdrawal InvalidateNegCache routes to fallback");
+    const int tableCallsAfter = g_mockVfs.mountCalls + g_mockVfs.queryCalls +
+                                g_mockVfs.unmountCalls + g_mockVfs.negCacheCalls;
+    Check(tableCallsAfter == tableCallsBefore, "zero calls to withdrawn V3MF_Vfs table after Phase 1 removal");
+  }
+
+  // 6(b). Withdrawn mid-Activate (during gui registration failure):
+  //       Activate observes service generation mismatch, never calls unmount_owner() on the
+  //       withdrawn table, installs local hooks exactly once, and lands cleanly on LocalMountHook.
+  {
+    g_mockVfs.Reset();
+    V3MF_API api = MakeMockVfsApi();
+    EmbeddedVfsMountController ctrl;
+    int localInstallCalls = 0;
+    int fallbackNegCalls = 0;
+    std::string err;
+    g_mockVfs.failMountId = embedded_vfs::kGuiMountId;
+    g_mockVfs.failMountRc = V3MF_EFAIL;
+    g_mockVfs.onFailMountHook = [&]() {
+      // Simulate V3MF_EVENT_SERVICE_REMOVED arriving mid-Activate before rollback runs.
+      Check(ctrl.OnServiceRemoved(V3MF_VFS_SERVICE), "mid-Activate OnServiceRemoved handled");
+    };
+
+    Check(ctrl.Activate(
+        &api, assetsZip, guiZip,
+        {[&](std::string*) { ++localInstallCalls; return true; },
+         [&]() { ++fallbackNegCalls; }},
+        &err), "mid-Activate withdrawal still completes on Path B local hooks");
+    Check(ctrl.Backend() == EmbeddedVfsBackend::LocalMountHook && ctrl.LocalHooksInstalled(),
+          "mid-Activate withdrawal lands on LocalMountHook");
+    Check(localInstallCalls == 1,
+          "mid-Activate withdrawal installs local MountData hooks exactly once");
+    Check(g_mockVfs.unmountCalls == 0,
+          "mid-Activate withdrawal never calls unmount_owner() on withdrawn V3MF_Vfs table");
+    Check(!ctrl.AssetsMountedViaVfs() && !ctrl.GuiMountedViaVfs(),
+          "mid-Activate withdrawal clears all VFS registration flags");
+    Check(fallbackNegCalls == 1,
+          "mid-Activate withdrawal triggers fallback neg-cache invalidation once");
   }
 }
 

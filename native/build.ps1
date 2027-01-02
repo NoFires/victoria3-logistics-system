@@ -4,6 +4,7 @@ param([switch]$Clean, [switch]$ResourcesOnly, [switch]$Offline, [switch]$Plugin,
       [ValidateSet('1.15.1','1.15.3')][string]$Profile = '1.15.3',
       [string]$PluginVersion = '0.1.1',
       [string]$FrameworkDirName = 'V3Performance',
+      [string]$V3mfSdk = '',
       [string]$Toolchain = $env:V3_TOOLCHAIN)
 
 $ErrorActionPreference = 'Stop'
@@ -268,6 +269,7 @@ Compile-Cxx "$here\src\logistics_panel.cpp"       "$build\logistics_panel.o"
 Compile-Cxx "$here\src\gfx_host_adapter.cpp"      "$build\gfx_host_adapter.o"
 Compile-Cxx "$here\src\map_overlay_adapter.cpp"   "$build\map_overlay_adapter.o"
 Compile-Cxx "$here\src\v3mf_config_bridge.cpp"    "$build\v3mf_config_bridge.o"
+Compile-Cxx "$here\src\v3mf_panel_adapter.cpp"    "$build\v3mf_panel_adapter.o"
 Compile-Cxx "$here\src\overlay.cpp"               "$build\overlay.o"
 Compile-Cxx "$here\third_party\imgui\imgui.cpp"         "$build\imgui.o"
 Compile-Cxx "$here\third_party\imgui\imgui_draw.cpp"    "$build\imgui_draw.o"
@@ -324,9 +326,9 @@ if ($Plugin) {
     min_api_version       = 2
     early_init            = $true
     require_build         = $true
-    capabilities          = @('hook', 'gfx', 'config', 'content')
+    capabilities          = @('hook', 'gfx', 'config', 'content', 'gui')
     dependencies          = @()
-    optional_dependencies = @('v3_memory', 'v3_simulation', 'v3_rendering')
+    optional_dependencies = @('v3_memory', 'v3_simulation', 'v3_rendering', 'v3mf-overlay')
     game_builds           = $gameBuilds
     load_order            = 200
   }
@@ -334,6 +336,17 @@ if ($Plugin) {
   $utf8NoBom = [Text.UTF8Encoding]::new($false)
   $manifestPath = Join-Path $pluginDir 'plugin.json'
   [IO.File]::WriteAllText($manifestPath, $manifestJson, $utf8NoBom)
+
+  if ($V3mfSdk) {
+    & $python -B (Join-Path $root 'tools\package_release.py') --check-sdk-headers --v3mf-sdk $V3mfSdk
+    if ($LASTEXITCODE -ne 0) { throw "V3MF SDK header verification failed against '$V3mfSdk'" }
+    $v3mfBuildScript = Join-Path $V3mfSdk 'tools\v3mf_build.py'
+    if (-not (Test-Path -LiteralPath $v3mfBuildScript -PathType Leaf)) {
+      throw "v3mf_build.py not found under -V3mfSdk '$V3mfSdk'"
+    }
+    & $python -B -X utf8 $v3mfBuildScript --check-plugin $pluginDir
+    if ($LASTEXITCODE -ne 0) { throw "v3mf_build.py --check-plugin failed for '$pluginDir'" }
+  }
 
   foreach ($path in @($out, $manifestPath)) {
     $item = Get-Item -LiteralPath $path

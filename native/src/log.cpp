@@ -2,6 +2,7 @@
 #include "util.h"
 
 #include <windows.h>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include "mutex.h"
@@ -14,6 +15,48 @@ std::string g_buffer;
 std::wstring g_path;
 ULONGLONG g_lastFlush = 0;
 bool g_ready = false;
+std::atomic<HostLogMirrorFn> g_hostLogMirror{nullptr};
+std::atomic<ULONGLONG> g_lastWarnMirrorTick{0};
+constexpr ULONGLONG kWarnMirrorIntervalMs = 2000;
+constexpr int kV3mfLogError = 1;
+constexpr int kV3mfLogWarn = 2;
+
+void MaybeMirrorToHost(LogLevel level, const char* msg) noexcept {
+  if (!msg || !msg[0]) return;
+  if (level != LogLevel::Error && level != LogLevel::Warn) return;
+  const HostLogMirrorFn mirror = g_hostLogMirror.load(std::memory_order_acquire);
+  if (!mirror) return;
+
+  thread_local bool inMirror = false;
+  if (inMirror) return;
+
+  int v3mfLevel = kV3mfLogError;
+  if (level == LogLevel::Warn) {
+    v3mfLevel = kV3mfLogWarn;
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG prev = g_lastWarnMirrorTick.load(std::memory_order_acquire);
+    while (true) {
+      if (prev != 0 && now >= prev && (now - prev) < kWarnMirrorIntervalMs) {
+        return;
+      }
+      if (g_lastWarnMirrorTick.compare_exchange_weak(
+              prev, now == 0 ? 1 : now,
+              std::memory_order_acq_rel, std::memory_order_acquire)) {
+        break;
+      }
+    }
+  }
+
+  struct MirrorGuard {
+    bool& flag;
+    ~MirrorGuard() noexcept { flag = false; }
+  } guard{inMirror};
+  inMirror = true;
+  try {
+    mirror(v3mfLevel, msg);
+  } catch (...) {
+  }
+}
 
 const char* LevelTag(LogLevel l) {
   switch (l) {
@@ -73,6 +116,7 @@ void LogLine(LogLevel level, const char* fmt, ...) {
   std::snprintf(line, sizeof(line), "[%8llu] %s %s\n",
                 (unsigned long long)GetTickCount64(), LevelTag(level), msg);
   Append(line, level == LogLevel::Error);
+  MaybeMirrorToHost(level, msg);
 }
 
 void LogFlush(bool force) {
@@ -93,6 +137,13 @@ void LogFlush(bool force) {
 }
 
 const std::wstring& LogPath() { return g_path; }
+
+void SetHostLogMirror(HostLogMirrorFn fn) noexcept {
+  g_hostLogMirror.store(fn, std::memory_order_release);
+  if (!fn) {
+    g_lastWarnMirrorTick.store(0, std::memory_order_release);
+  }
+}
 
 }  // namespace v3
 

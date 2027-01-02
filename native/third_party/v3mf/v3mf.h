@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: MIT
  *
  * Clean-room C11 stable ABI header compatible with MSVC, Clang, Zig CC, and MinGW GCC.
- * Designed for seamless coexistence with V3Performance v0.5.4+ (via chain_dll.txt / version_orig.dll),
+ * Designed for seamless hosting inside bundled V3Performance,
  * standalone version.dll proxy startup, and external launcher remote injection.
  */
 #ifndef V3MF_H

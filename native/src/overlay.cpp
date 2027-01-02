@@ -20,6 +20,7 @@
 
 #include "hook_backend.h"
 #include "v3mf_plugin.h"
+#include "../third_party/v3mf/v3mf_gfx.h"
 #ifdef FREIGHT_V3MF_PLUGIN
 #include "../third_party/v3mf/v3mf.h"
 #endif
@@ -100,10 +101,59 @@ v3::map_overlay::PersistentRawHookSlot g_origResizeBuffersSlot;
 bool IsValidGfxServiceTable(const V3MF_API* api, const void** outSvc) {
   if (outSvc) *outSvc = nullptr;
   if (!api || !V3MF_HAS(api, get_service)) return false;
-  const void* svc = api->get_service(v3::gfx::kV3mfGfxServiceName);
-  if (!svc) return false;
+  const auto* svc = static_cast<const V3MF_Gfx*>(api->get_service(v3::gfx::kV3mfGfxServiceName));
+  if (!v3mf_gfx_valid(svc)) return false;
   if (outSvc) *outSvc = svc;
   return true;
+}
+
+std::string NormalizeGfxHostMode(std::string value, bool* outValid) {
+  if (outValid) *outValid = true;
+  value = TrimAscii(std::move(value));
+  for (char& ch : value) {
+    if (ch >= 'A' && ch <= 'Z') ch = char(ch + ('a' - 'A'));
+  }
+  if (value.empty() || value == "auto") return "auto";
+  if (value == "on" || value == "1" || value == "true") return "on";
+  if (value == "off" || value == "0" || value == "false") return "off";
+  if (outValid) *outValid = false;
+  return "auto";
+}
+
+uint8_t EncodeGfxHostMode(const std::string& mode) noexcept {
+  if (mode == "on") return 1u;
+  if (mode == "off") return 2u;
+  return 0u;
+}
+
+const char* DecodeGfxHostMode(uint8_t encoded) noexcept {
+  switch (encoded) {
+    case 1u: return "on";
+    case 2u: return "off";
+    default: return "auto";
+  }
+}
+
+const char* PanelAdapterStateName(PanelAdapterState state) noexcept {
+  switch (state) {
+    case PanelAdapterState::Attached: return "attached";
+    case PanelAdapterState::Unavailable: return "unavailable";
+    default: return "detached";
+  }
+}
+
+bool HasExclusiveHostRawHook(const V3MF_API* api, void* target) noexcept {
+#ifdef FREIGHT_V3MF_PLUGIN
+  if (!api || !target || !V3MF_HAS(api, query_hook)) return false;
+  V3MF_HookInfo info{};
+  info.struct_size = uint32_t(sizeof(info));
+  return api->query_hook(target, &info) == V3MF_OK &&
+         info.kind == V3MF_HOOK_RAW && info.state != 0;
+#else
+  (void)api;
+  (void)target;
+  return false;
+#endif
 }
 
 v3::map_overlay::RawHookInstallerOps MakeRawHookInstallerOps() {
@@ -1266,6 +1316,341 @@ void Overlay::HostProcessExitDispatch(int32_t exitCode) {
   Instance().OnProcessExit(exitCode);
 }
 
+void Overlay::HostPluginsLoadedDispatch(const V3MF_API* api) {
+  Instance().OnHostPluginsLoaded(api);
+}
+
+void Overlay::HostConfigReloadDispatch() {
+  Instance().OnHostConfigReload();
+}
+
+std::string Overlay::HostDiagCommandDispatch(const char* args) {
+  return Instance().FormatDiagCommand(args);
+}
+
+void Overlay::OnHostPluginsLoaded(const V3MF_API* api) noexcept {
+  // Host main-thread callback window (V3MF_EVENT_PLUGINS_LOADED): safe to attach v3mf.panel.v1.
+  try {
+    RefreshPanelSummarySnapshotFromCurrentState();
+    const bool attached = m_panelAdapter.TryAttachOnPluginsLoaded(api, m_settings.v3mfPanel);
+    if (attached) {
+      V3_INFO("v3mf.panel.v1 attached on PLUGINS_LOADED (initial_visible=%d)",
+              int(m_settings.v3mfPanel));
+    } else if (v3::v3mf_bridge::IsHostPluginMode()) {
+      V3_INFO("v3mf.panel.v1 unavailable (v3mf-overlay missing or gui cap denied); staying on ImGui/native UI");
+    }
+  } catch (...) {
+  }
+}
+
+void Overlay::OnHostConfigReload() noexcept {
+  // Never mutate m_settings directly on the host main thread; defer to Present thread mailbox.
+  m_configReloadPending.store(true, std::memory_order_release);
+}
+
+void Overlay::DrainPendingConfigReload() {
+  if (!m_configReloadPending.exchange(false, std::memory_order_acq_rel)) return;
+  if (m_configBridge.IsPendingSeed()) {
+    V3_INFO("deferred V3MF_EVENT_CONFIG_RELOAD while v3mf.config.v1 initial seed is pending");
+    return;
+  }
+  std::vector<uint8_t> bytes;
+  if (!ReadFileBytes(m_settingsPath, &bytes) || bytes.empty()) {
+    V3_INFO("V3MF_EVENT_CONFIG_RELOAD: freight.ini missing or empty; retaining current settings");
+    return;
+  }
+  std::string text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+  if (text.starts_with("\xEF\xBB\xBF")) text.erase(0, 3);
+
+  Settings reloaded = m_settings;
+  std::istringstream in(text);
+  std::string line;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    const size_t eq = line.find('=');
+    if (eq == std::string::npos) continue;
+    const std::string k = TrimAscii(line.substr(0, eq));
+    const std::string v = TrimAscii(line.substr(eq + 1));
+    if (k == "native_enabled") reloaded.nativeEnabled = atoi(v.c_str()) != 0;
+    else if (k == "route_mode") reloaded.routeMode = atoi(v.c_str());
+    else if (k == "v3mf_panel") reloaded.v3mfPanel = atoi(v.c_str()) != 0;
+    else if (k.starts_with("economy_")) {
+      bool invalid = false;
+      reloaded.Read(k, v, &invalid);
+      if (invalid) {
+        V3_WARN("invalid economy setting during reload '%s'='%s'; using safe fallback/fail-closed value",
+                k.c_str(), v.c_str());
+      }
+    }
+  }
+  if (reloaded.routeMode < 0 || reloaded.routeMode > 2) reloaded.routeMode = 2;
+
+  const ConfigBridgeValues updated = ConfigBridgeValues::FromSettings(reloaded);
+  ApplyLiveConfigBridgeValues(updated, /*syncIniToDisk=*/false);
+  if (reloaded.v3mfPanel != m_settings.v3mfPanel) {
+    m_settings.v3mfPanel = reloaded.v3mfPanel;
+    if (m_panelAdapter.IsAttached()) {
+      if (m_settings.v3mfPanel) m_panelAdapter.RequestShow();
+      else m_panelAdapter.RequestHide();
+    }
+  }
+  ScheduleConfigPushToHost();
+  V3_INFO("applied live freight.ini settings from V3MF_EVENT_CONFIG_RELOAD (beta=%.3f settle=%d route_mode=%d)",
+          m_settings.economyBeta, int(m_settings.economySettle), m_settings.routeMode);
+}
+
+void Overlay::PushPanelSummarySnapshot(const std::shared_ptr<const LogisticsDocument>& document) noexcept {
+  try {
+    FreightPanelSummarySnapshot snap{};
+    snap.seq = m_panelSnapshotSeq.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    std::snprintf(snap.gameProfile, sizeof(snap.gameProfile), "%s", kGameVersion);
+    snap.worldEpoch = m_economyWorld.load(std::memory_order_acquire);
+
+    const uint64_t hostSessionGen = v3::v3mf_bridge::QueryHostSessionGen();
+    const uint64_t mapSessionGen = m_mapOverlayAdapter ? m_mapOverlayAdapter->ActiveSessionGen() : 0u;
+    snap.sessionGen = (std::max)(hostSessionGen, mapSessionGen);
+
+    const char* gfxName = m_gfxAdapter ? m_gfxAdapter->BackendName() : "local-dxgi";
+    std::snprintf(snap.gfxBackend, sizeof(snap.gfxBackend), "%s", gfxName ? gfxName : "local-dxgi");
+    if (m_gfxAdapter) {
+      const auto gfxStats = m_gfxAdapter->Stats();
+      snap.deviceLostCount = gfxStats.deviceLostCount;
+      snap.deviceRebuiltCount = gfxStats.hostDeviceResetReadyCount + gfxStats.deviceResetCount;
+    }
+
+    snap.arrowCapacity = static_cast<uint32_t>(v3::map_overlay::kMaxArrowPoolSlots);
+    if (m_mapOverlayAdapter) {
+      const auto mapStats = m_mapOverlayAdapter->Stats();
+      snap.arrowActiveSlots = static_cast<uint32_t>(mapStats.activeSlotCount);
+      snap.arrowRetiredSlots = static_cast<uint32_t>(mapStats.retiredSlotsCount);
+      snap.arrowCacheHits = mapStats.hits;
+    }
+
+    const bool mpBlocked = v3::v3mf_bridge::IsHostBlockedByMultiplayer();
+    snap.multiplayerBlocked = mpBlocked;
+    snap.nativePanelReady = !m_nativePanelUnavailable.load(std::memory_order_acquire);
+    snap.standaloneMode = !v3::v3mf_bridge::IsHostPluginMode();
+
+    if (document) {
+      snap.syntheticTestSnapshot = document->synthetic;
+      std::string focusText;
+      if (document->kind == FreightViewKind::State && document->state != UINT32_MAX) {
+        std::string stateName;
+        for (const auto& s : document->states) {
+          if (s.id == document->state) { stateName = s.name; break; }
+        }
+        focusText = stateName.empty()
+                        ? ("State #" + std::to_string(document->state))
+                        : ("State #" + std::to_string(document->state) + " (" + stateName + ")");
+      } else {
+        std::string marketName;
+        for (const auto& m : document->markets) {
+          if (m.id == document->market) { marketName = m.name; break; }
+        }
+        focusText = marketName.empty()
+                        ? ("Market #" + std::to_string(document->market))
+                        : ("Market #" + std::to_string(document->market) + " (" + marketName + ")");
+      }
+      TruncateUtf8Safe(focusText.c_str(), snap.focusLabel, sizeof(snap.focusLabel));
+
+      snap.totalGoodsVolume = document->allFreight;
+      snap.laidTrackLength = document->railMapUnits.value_or(document->builtRailLength);
+      if (document->nativeTrade) {
+        const double domVol = double(document->nativeTrade->domesticScopeQuantity) / 100000.0;
+        const double scopeVol = double(document->nativeTrade->scopeQuantity) / 100000.0;
+        snap.domesticVolume = domVol;
+        snap.internationalVolume = (std::max)(0.0, scopeVol - domVol);
+      } else {
+        snap.domesticVolume = document->allFreight;
+        snap.internationalVolume = 0.0;
+      }
+      if (document->scopeCapacity) {
+        snap.hasLaMetrics = true;
+        snap.rawLa = document->scopeCapacity->rawLa;
+        snap.dampedLa = document->scopeCapacity->dampedLa;
+        snap.demandTarget = document->scopeCapacity->targetTotal;
+        snap.demandAllocated = document->scopeCapacity->fulfilledTotal;
+        snap.demandUnmet = (std::max)(0.0, document->scopeCapacity->targetTotal -
+                                               document->scopeCapacity->fulfilledTotal);
+      } else {
+        snap.demandTarget = document->targetImport;
+        snap.demandAllocated = document->allocatedImport;
+        snap.demandUnmet = document->unmetDemand;
+      }
+    }
+
+    uint64_t econGen = 0;
+    const EconomySettings econCfg = m_economyWrites.Configuration(econGen);
+    const auto activePlan = m_economyWrites.CurrentPlan(m_economyWorld, m_snapshotMailbox);
+    snap.economyBeta = econCfg.economyBeta;
+    snap.economySettle = econCfg.economySettle;
+    snap.priceWriteCalls = m_priceWriteCalls.load(std::memory_order_relaxed);
+    snap.settleWriteCalls = m_settleWriteCalls.load(std::memory_order_relaxed);
+    if (mpBlocked) {
+      snap.economyWriteState = 2;
+    } else if (activePlan && (econCfg.economyBeta > 0.0f || econCfg.economySettle)) {
+      snap.economyWriteState = 1;
+    } else {
+      snap.economyWriteState = 0;
+    }
+
+    m_panelAdapter.UpdateSnapshot(snap);
+  } catch (...) {
+  }
+}
+
+void Overlay::RefreshPanelSummarySnapshotFromCurrentState() noexcept {
+  try {
+    std::shared_ptr<const LogisticsDocument> doc;
+    {
+      LockGuard lock(m_logisticsMutex);
+      doc = m_logisticsDocument;
+    }
+    PushPanelSummarySnapshot(doc);
+  } catch (...) {
+  }
+}
+
+void Overlay::WriteDiagnosticsSummaryToLog() noexcept {
+  try {
+    const auto mapStats = m_mapOverlayAdapter ? m_mapOverlayAdapter->Stats()
+                                              : v3::map_overlay::MapOverlayStats{};
+    const auto gfxStats = m_gfxAdapter ? m_gfxAdapter->Stats() : v3::gfx::GfxHostStats{};
+    uint64_t econGen = 0;
+    const EconomySettings econCfg = m_economyWrites.Configuration(econGen);
+    V3_INFO("DIAG build=%s ready=%d world=%llu hooks=%d gfx=%s lost=%llu rebuilt=%llu "
+            "pool=%llu/%llu ret=%llu hits=%llu beta=%.2f settle=%d price=%llu settleCalls=%llu panel=%s",
+            kGameVersion, int(Game::Instance().Ready()),
+            (unsigned long long)m_economyWorld.load(std::memory_order_acquire),
+            int(m_nativeHooks),
+            m_gfxAdapter ? m_gfxAdapter->BackendName() : "inactive",
+            (unsigned long long)gfxStats.deviceLostCount,
+            (unsigned long long)(gfxStats.hostDeviceResetReadyCount + gfxStats.deviceResetCount),
+            (unsigned long long)mapStats.activeSlotCount,
+            (unsigned long long)v3::map_overlay::kMaxArrowPoolSlots,
+            (unsigned long long)mapStats.retiredSlotsCount,
+            (unsigned long long)mapStats.hits,
+            double(econCfg.economyBeta), int(econCfg.economySettle),
+            (unsigned long long)m_priceWriteCalls.load(std::memory_order_relaxed),
+            (unsigned long long)m_settleWriteCalls.load(std::memory_order_relaxed),
+            PanelAdapterStateName(m_panelAdapter.State()));
+    LogFlush(true);
+  } catch (...) {
+  }
+}
+
+std::string Overlay::FormatDiagCommand(const char* args) noexcept {
+  // Strictly read-only console command formatter; never invokes game engine functions
+  // or v3mf.panel.v1 directly (visibility toggles are queued for the host main-thread on_frame).
+  try {
+    std::string raw = args ? TrimAscii(args) : std::string();
+    std::string lower = raw;
+    for (char& ch : lower) {
+      if (ch >= 'A' && ch <= 'Z') ch = char(ch + ('a' - 'A'));
+    }
+
+    if (lower == "panel" || lower.rfind("panel ", 0) == 0) {
+      std::string sub = lower.size() > 5 ? TrimAscii(lower.substr(5)) : std::string("toggle");
+      if (sub.empty()) sub = "toggle";
+      const PanelAdapterState st = m_panelAdapter.State();
+      if (sub == "status") {
+        std::ostringstream oss;
+        oss << "v3_freight panel: state=" << PanelAdapterStateName(st)
+            << " visible=" << (m_panelAdapter.IsVisible() ? 1 : 0)
+            << " auto_refresh=" << (m_panelAdapter.AutoRefreshEnabled() ? 1 : 0)
+            << " pushes=" << m_panelAdapter.PublishedRowPushCount();
+        return oss.str();
+      }
+      if (st != PanelAdapterState::Attached) {
+        return std::string("v3_freight panel: ") + PanelAdapterStateName(st) +
+               " (requires v3mf-overlay and gui capability; use Insert for ImGui diagnostics)";
+      }
+      RefreshPanelSummarySnapshotFromCurrentState();
+      if (sub == "show" || sub == "on") {
+        m_panelAdapter.RequestShow();
+        return "v3_freight panel: show queued for next main-thread frame";
+      }
+      if (sub == "hide" || sub == "off") {
+        m_panelAdapter.RequestHide();
+        return "v3_freight panel: hide queued for next main-thread frame";
+      }
+      if (sub == "toggle") {
+        m_panelAdapter.RequestToggleVisibility();
+        return "v3_freight panel: toggle queued for next main-thread frame";
+      }
+      return "Usage: freight [status | panel [show|hide|toggle|status]]";
+    }
+
+    const uint64_t world = m_economyWorld.load(std::memory_order_acquire);
+    const uint64_t hostSessionGen = v3::v3mf_bridge::QueryHostSessionGen();
+    const uint64_t mapSessionGen = m_mapOverlayAdapter ? m_mapOverlayAdapter->ActiveSessionGen() : 0u;
+    const uint64_t sessionGen = (std::max)(hostSessionGen, mapSessionGen);
+    const bool mpBlocked = v3::v3mf_bridge::IsHostBlockedByMultiplayer();
+    const auto gfxStats = m_gfxAdapter ? m_gfxAdapter->Stats() : v3::gfx::GfxHostStats{};
+    const auto mapStats = m_mapOverlayAdapter ? m_mapOverlayAdapter->Stats()
+                                              : v3::map_overlay::MapOverlayStats{};
+    uint64_t econGen = 0;
+    const EconomySettings econCfg = m_economyWrites.Configuration(econGen);
+    const auto activePlan = m_economyWrites.CurrentPlan(m_economyWorld, m_snapshotMailbox);
+    const char* writeState = mpBlocked
+                                 ? "MP_BLOCKED"
+                                 : ((activePlan && (econCfg.economyBeta > 0.0f || econCfg.economySettle))
+                                        ? "ACTIVE"
+                                        : "READ_ONLY");
+
+    char buf[512]{};
+    std::ostringstream out;
+    std::snprintf(buf, sizeof(buf),
+                  "v3_freight %s | mode=%s world=%llu session=%llu mp_guard=%s native_ui=%s",
+                  kGameVersion,
+                  v3::v3mf_bridge::IsHostPluginMode() ? "plugin" : "standalone",
+                  (unsigned long long)world, (unsigned long long)sessionGen,
+                  mpBlocked ? "BLOCKED" : "SP",
+                  m_nativePanelUnavailable.load(std::memory_order_acquire) ? "unavailable" : "ready");
+    out << buf << "\n";
+
+    std::snprintf(buf, sizeof(buf),
+                  "gfx=%s (cfg=%s) lost=%llu rebuilt=%llu | map=%s active=%llu/%llu ret=%llu hits=%llu",
+                  m_gfxAdapter ? m_gfxAdapter->BackendName() : "inactive",
+                  DecodeGfxHostMode(m_diagGfxHostMode.load(std::memory_order_acquire)),
+                  (unsigned long long)gfxStats.deviceLostCount,
+                  (unsigned long long)(gfxStats.hostDeviceResetReadyCount + gfxStats.deviceResetCount),
+                  m_mapOverlayAdapter ? m_mapOverlayAdapter->BackendName() : "inactive",
+                  (unsigned long long)mapStats.activeSlotCount,
+                  (unsigned long long)v3::map_overlay::kMaxArrowPoolSlots,
+                  (unsigned long long)mapStats.retiredSlotsCount,
+                  (unsigned long long)mapStats.hits);
+    out << buf << "\n";
+
+    std::snprintf(buf, sizeof(buf),
+                  "economy_v1=%s beta=%.2f settle=%d price_calls=%llu settle_calls=%llu | v2_pricing=frozen",
+                  writeState, double(econCfg.economyBeta), int(econCfg.economySettle),
+                  (unsigned long long)m_priceWriteCalls.load(std::memory_order_relaxed),
+                  (unsigned long long)m_settleWriteCalls.load(std::memory_order_relaxed));
+    out << buf << "\n";
+
+    std::snprintf(buf, sizeof(buf), "panel=%s visible=%d",
+                  PanelAdapterStateName(m_panelAdapter.State()),
+                  m_panelAdapter.IsVisible() ? 1 : 0);
+    out << buf;
+
+    v3::v3mf_bridge::HostProcessMemoryStats ram{};
+    if (v3::v3mf_bridge::QueryHostProcessMemory(&ram)) {
+      std::snprintf(buf, sizeof(buf),
+                    " | ram_private=%.1fMiB ram_ws=%.1fMiB ram_peak=%.1fMiB faults=%u",
+                    double(ram.private_bytes) / (1024.0 * 1024.0),
+                    double(ram.working_set_bytes) / (1024.0 * 1024.0),
+                    double(ram.peak_working_set_bytes) / (1024.0 * 1024.0),
+                    unsigned(ram.page_fault_count));
+      out << buf;
+    }
+    out << "\ncommands: freight [status | panel [show|hide|toggle|status]]";
+    return out.str();
+  } catch (...) {
+    return "v3_freight: diagnostics temporarily unavailable";
+  }
+}
+
 void Overlay::OnPluginsLoadedConfigEvent(const char*, void*, void* user) {
   try {
     auto* self = static_cast<Overlay*>(user);
@@ -1337,7 +1722,7 @@ void Overlay::DrainPendingConfigBridgeValues() {
   ApplyLiveConfigBridgeValues(updated);
 }
 
-void Overlay::ApplyLiveConfigBridgeValues(const ConfigBridgeValues& updated) {
+void Overlay::ApplyLiveConfigBridgeValues(const ConfigBridgeValues& updated, bool syncIniToDisk) {
   const bool prevNativeEnabled = m_settings.nativeEnabled;
   const int prevRouteMode = m_settings.routeMode;
   updated.ApplyToSettings(m_settings, /*includeRestartKeys=*/false);
@@ -1355,10 +1740,12 @@ void Overlay::ApplyLiveConfigBridgeValues(const ConfigBridgeValues& updated) {
     ResetShadowWeeks();
   }
   RequestNativeSnapshot(true);
-  std::string iniErr;
-  if (!V3mfConfigBridge::SyncFreightIniPreservingOtherKeys(
-          m_settingsPath, updated, /*includeRestartKeys=*/false, &iniErr)) {
-    V3_WARN("failed to sync freight.ini from v3mf.config.v1: %s", iniErr.c_str());
+  if (syncIniToDisk) {
+    std::string iniErr;
+    if (!V3mfConfigBridge::SyncFreightIniPreservingOtherKeys(
+            m_settingsPath, updated, /*includeRestartKeys=*/false, &iniErr)) {
+      V3_WARN("failed to sync freight.ini from v3mf.config.v1: %s", iniErr.c_str());
+    }
   }
 }
 
@@ -1493,16 +1880,38 @@ bool Overlay::InstallLocalDxgiHooks(std::string* error) {
   }
   std::string hookErr;
 #ifdef FREIGHT_V3MF_PLUGIN
-  const bool presentOk = v3::hooks::InstallSafe("dxgi_present", presentAddr,
+  const V3MF_API* hostApi = v3::v3mf_bridge::GetHostApi();
+  const bool presentHostRaw = HasExclusiveHostRawHook(hostApi, presentAddr);
+  const bool present1HostRaw = present1Addr && present1Addr != presentAddr &&
+                               HasExclusiveHostRawHook(hostApi, present1Addr);
+  const bool resizeHostRaw = HasExclusiveHostRawHook(hostApi, resizeAddr);
+  if (presentHostRaw) {
+    V3_WARN("host holds exclusive raw hook on DXGI Present (%p); skipping safe hook to avoid conflict",
+            presentAddr);
+  }
+  if (present1HostRaw) {
+    V3_WARN("host holds exclusive raw hook on DXGI Present1 (%p); skipping safe hook to avoid conflict",
+            present1Addr);
+  }
+  if (resizeHostRaw) {
+    V3_WARN("host holds exclusive raw hook on DXGI ResizeBuffers (%p); skipping safe hook to avoid conflict",
+            resizeAddr);
+  }
+  const bool presentOk = !presentHostRaw &&
+                         v3::hooks::InstallSafe("dxgi_present", presentAddr,
                                                 &Overlay::PresentSafePre, &Overlay::PresentSafePost,
                                                 nullptr, &hookErr);
-  const bool present1Ok = present1Addr && present1Addr != presentAddr &&
+  const bool present1Ok = !present1HostRaw && present1Addr && present1Addr != presentAddr &&
                           v3::hooks::InstallSafe("dxgi_present1", present1Addr,
                                                  &Overlay::Present1SafePre, &Overlay::Present1SafePost,
                                                  nullptr, &hookErr);
-  const bool resizeOk = v3::hooks::InstallSafe("dxgi_resize_buffers", resizeAddr,
+  const bool resizeOk = !resizeHostRaw &&
+                        v3::hooks::InstallSafe("dxgi_resize_buffers", resizeAddr,
                                                &Overlay::ResizeBuffersSafePre, &Overlay::ResizeBuffersSafePost,
                                                nullptr, &hookErr);
+  if (!presentOk && !present1Ok && (presentHostRaw || present1HostRaw) && hookErr.empty()) {
+    hookErr = "host holds exclusive raw hook on DXGI Present";
+  }
 #else
   const bool presentOk = v3::hooks::Install("dxgi_present", presentAddr,
                                             reinterpret_cast<void*>(&Overlay::PresentThunk),
@@ -1546,6 +1955,10 @@ void Overlay::RollbackMainPhase() noexcept {
     v3::v3mf_bridge::SetSessionResetCallback(nullptr);
     v3::v3mf_bridge::SetServiceRemovedCallback(nullptr);
     v3::v3mf_bridge::SetProcessExitCallback(nullptr);
+    v3::v3mf_bridge::SetConfigReloadCallback(nullptr);
+    v3::v3mf_bridge::SetDiagCommandFormatter(nullptr);
+    v3::v3mf_bridge::SetPluginsLoadedCallback(nullptr);
+    m_panelAdapter.OnProcessExit();
 
     const V3MF_API* api = v3::v3mf_bridge::GetHostApi();
     if (m_configEventsSubscribed && api && V3MF_HAS(api, off_event)) {
@@ -1625,6 +2038,8 @@ void Overlay::OnHostSessionReset(uint64_t sessionGen, uint32_t reason) noexcept 
     }
     if (reason == 'I' || reason == 'l') {
       m_lastDestroyRetiredWorldEpoch.store(0, std::memory_order_release);
+      m_panelAdapter.OnSessionReset(sessionGen);
+      RequestNativeSnapshot(false);
       V3_INFO("host session lifecycle event acknowledged without invalidating active world: gen=%llu reason=0x%x",
               (unsigned long long)sessionGen, unsigned(reason));
       return;
@@ -1633,6 +2048,7 @@ void Overlay::OnHostSessionReset(uint64_t sessionGen, uint32_t reason) noexcept 
         m_lastDestroyRetiredWorldEpoch.exchange(0, std::memory_order_acq_rel);
     const uint64_t currentWorld = m_economyWorld.load(std::memory_order_acquire);
     if (destroyEpoch != 0 && currentWorld >= destroyEpoch) {
+      m_panelAdapter.OnSessionReset(sessionGen);
       V3_INFO("host session reset skipped (already retired by DestroyNativeWorld): gen=%llu reason=0x%x destroy_epoch=%llu current_world=%llu",
               (unsigned long long)sessionGen, unsigned(reason),
               (unsigned long long)destroyEpoch, (unsigned long long)currentWorld);
@@ -1650,6 +2066,7 @@ void Overlay::OnHostSessionReset(uint64_t sessionGen, uint32_t reason) noexcept 
     if (m_mapOverlayAdapter) {
       m_mapOverlayAdapter->OnSessionReset(sessionGen, nextWorld);
     }
+    m_panelAdapter.OnSessionReset(sessionGen);
     V3_INFO("host session reset event: gen=%llu reason=0x%x next_world=%llu",
             (unsigned long long)sessionGen, unsigned(reason), (unsigned long long)nextWorld);
   } catch (...) {
@@ -1660,6 +2077,7 @@ void Overlay::OnHostServiceRemoved(const char* serviceName) noexcept {
   if (!serviceName || !serviceName[0]) return;
   try {
     (void)m_configBridge.OnServiceRemoved(serviceName);
+    (void)m_panelAdapter.OnServiceRemoved(serviceName);
     if (m_gfxAdapter) {
       m_gfxAdapter->OnServiceRemoved(serviceName);
       if (m_gfxAdapter->BackendKind() == v3::gfx::GfxBackendKind::LocalDxgi) {
@@ -1677,11 +2095,12 @@ void Overlay::OnHostServiceRemoved(const char* serviceName) noexcept {
 void Overlay::OnProcessExit(int32_t exitCode) noexcept {
   // Strict non-blocking shutdown under RtlExitUserProcess:
   // NEVER call join(), Deactivate(), ShutdownImGuiState(), SetWindowLongPtrW,
-  // D3D11 Release(), or unhook() (can deadlock with render/UI threads or MinHook SuspendThread).
+  // D3D11 Release(), destroy(), off_frame(), or unhook().
   try {
     m_nativeCaptureHooked.store(false, std::memory_order_release);
     m_economyHooksInstalled.store(false, std::memory_order_release);
     m_visible.store(false, std::memory_order_release);
+    m_panelAdapter.OnProcessExit();
     {
       std::lock_guard<std::mutex> lock(m_sidecarQueueMutex);
       m_sidecarStopping = true;
@@ -1731,9 +2150,21 @@ bool Overlay::Install(std::string* error) {
   LoadSettings();
   InstallConfigBridge(hostApi);
   m_economyWrites.Configure(m_settings);
+  {
+    V3mfPanelCallbacks panelCb{};
+    panelCb.onRefreshRequested = [this]() {
+      RequestNativeSnapshot(false);
+      RefreshPanelSummarySnapshotFromCurrentState();
+    };
+    panelCb.onFlushLogRequested = [this]() { WriteDiagnosticsSummaryToLog(); };
+    m_panelAdapter.SetCallbacks(std::move(panelCb));
+  }
   v3::v3mf_bridge::SetSessionResetCallback(&Overlay::HostSessionResetDispatch);
   v3::v3mf_bridge::SetServiceRemovedCallback(&Overlay::HostServiceRemovedDispatch);
   v3::v3mf_bridge::SetProcessExitCallback(&Overlay::HostProcessExitDispatch);
+  v3::v3mf_bridge::SetConfigReloadCallback(&Overlay::HostConfigReloadDispatch);
+  v3::v3mf_bridge::SetDiagCommandFormatter(&Overlay::HostDiagCommandDispatch);
+  v3::v3mf_bridge::SetPluginsLoadedCallback(&Overlay::HostPluginsLoadedDispatch);
 
   wchar_t clearBuf[8]{};
   m_clearTest = GetEnvironmentVariableW(L"IRONROAD_CLEAR_TEST", clearBuf, 8) > 0;
@@ -1924,12 +2355,16 @@ bool Overlay::Install(std::string* error) {
       }
     }
 
-    // Wire ResilientMapOverlayAdapter. Keep preferV3mfMapOverlayService=false (default)
-    // because current PR #33 runtime ships has_backend==0 and Path-A would otherwise
-    // shadow LocalMapOverlayAdapter's live 8,192-slot engine CArrow renderer.
+    // Wire ResilientMapOverlayAdapter. Keep preferV3mfMapOverlayService=false (locked):
+    // verified against V3MF PR #39 (c4b329e) that host_core.c never registers a live
+    // Victoria 3 1.15.3 CArrowObject backend (g_mo.has_backend == 0, synthetic tokens only).
+    // Live gameplay therefore stays on LocalMapOverlayAdapter's 8,192-slot engine pool.
     v3::map_overlay::MapOverlayFactoryOptions mapOpts{};
     mapOpts.preferV3mfMapOverlayService = false;
     mapOpts.hasGfxCapability = v3::v3mf_bridge::IsHostPluginMode();
+    mapOpts.hostGfxCouplesMapOverlayLost =
+        v3::v3mf_bridge::IsHostPluginMode() && (m_settings.v3mfGfxHost != "off") &&
+        IsValidGfxServiceTable(hostApi, nullptr);
     mapOpts.v3mfMapOverlayService =
         (hostApi && V3MF_HAS(hostApi, get_service))
             ? hostApi->get_service(v3::map_overlay::kV3mfMapOverlayServiceName)
@@ -2075,15 +2510,21 @@ bool Overlay::Install(std::string* error) {
     V3_WARN("native profile not ready; arrow hooks disabled");
   }
 
-  // Wire ResilientGfxHostAdapter. Default preferV3mfGfxService=false (Path B local DXGI)
-  // matching preferV3mfMapOverlayService=false until V3MF host primary-swapchain filtering
-  // and silent device reset fixes (PR #39) are released.
+  // Wire ResilientGfxHostAdapter. With V3MF PR #39 primary-swapchain filtering and
+  // silent device-reset fixes shipped, plugin mode defaults to v3mf_gfx_host=auto
+  // (preferring v3mf.gfx.v1 when valid so Present hooks coexist cleanly with PR #40
+  // v3mf-overlay). Users on legacy hosts may set v3mf_gfx_host=off to force local-dxgi.
   v3::gfx::GfxHostFactoryOptions gfxOpts{};
   const void* hostGfxSvc = nullptr;
   const bool pluginMode = v3::v3mf_bridge::IsHostPluginMode();
-  gfxOpts.preferV3mfGfxService = false;
+  const bool hasValidHostGfx = pluginMode && IsValidGfxServiceTable(hostApi, &hostGfxSvc);
+  const bool preferSharedGfx = pluginMode && (m_settings.v3mfGfxHost != "off") && hasValidHostGfx;
+  if (pluginMode && m_settings.v3mfGfxHost == "on" && !hasValidHostGfx) {
+    V3_WARN("v3mf_gfx_host=on requested but v3mf.gfx.v1 is unavailable; falling back to local-dxgi");
+  }
+  gfxOpts.preferV3mfGfxService = preferSharedGfx;
   gfxOpts.hasGfxCapability = pluginMode;
-  if (pluginMode && IsValidGfxServiceTable(hostApi, &hostGfxSvc)) {
+  if (hasValidHostGfx) {
     gfxOpts.v3mfGfxService = hostGfxSvc;
   }
   gfxOpts.localConfig.toggleHotkey = VK_INSERT;
@@ -2150,15 +2591,16 @@ bool Overlay::Install(std::string* error) {
       return;
     }
     const V3MF_API* api = v3::v3mf_bridge::GetHostApi();
-    if (api && V3MF_HAS(api, query_hook) && m_dxgiPresentTarget) {
-      V3MF_HookInfo info{};
-      info.struct_size = sizeof(info);
-      if (api->query_hook(m_dxgiPresentTarget, &info) == V3MF_OK &&
-          info.kind == V3MF_HOOK_RAW && info.state != 0) {
+    if (m_dxgiPresentTarget != nullptr) {
+      if (HasExclusiveHostRawHook(api, m_dxgiPresentTarget)) {
         V3_WARN("host holds exclusive raw hook on DXGI Present (%p); skipping local DXGI install",
                 m_dxgiPresentTarget);
         return;
       }
+    } else if (api && V3MF_HAS(api, query_hook)) {
+      // Path A started without probing local DXGI targets; InstallLocalDxgiHooks will
+      // check api->query_hook(presentAddr) immediately after probing before hooking.
+      V3_INFO("runtime graphics fallback probing DXGI targets with host query_hook guard");
     }
     std::string fbErr;
     if (!InstallLocalDxgiHooks(&fbErr)) {
@@ -2229,7 +2671,15 @@ void Overlay::LoadSettings() {
     else if (k == "probe_registry") m_settings.probeRegistry = atoi(v.c_str()) != 0;
     else if (k == "probe_panel_market") m_settings.probePanelMarket = atoi(v.c_str()) != 0;
     else if (k == "piggyback") m_piggyback = atoi(v.c_str()) != 0;
-    else if (k.starts_with("economy_")) {
+    else if (k == "v3mf_gfx_host") {
+      bool valid = true;
+      m_settings.v3mfGfxHost = NormalizeGfxHostMode(v, &valid);
+      if (!valid) {
+        V3_WARN("invalid v3mf_gfx_host='%s'; expected auto|on|off, defaulting to auto", v.c_str());
+      }
+    } else if (k == "v3mf_panel") {
+      m_settings.v3mfPanel = atoi(v.c_str()) != 0;
+    } else if (k.starts_with("economy_")) {
       bool invalid = false;
       m_settings.Read(k, v, &invalid);
       if (invalid) V3_WARN("invalid economy setting '%s'='%s'; using safe fallback/fail-closed value", k.c_str(), v.c_str());
@@ -2246,9 +2696,12 @@ void Overlay::LoadSettings() {
   if (!(m_settings.coordScale > 0.01f && m_settings.coordScale < 100.0f)) m_settings.coordScale = 1.0f;
   if (!(m_settings.heightScale >= 0.0f && m_settings.heightScale < 100.0f)) m_settings.heightScale = 0.0f;
   if (!(m_settings.previewConsumption > 0 && m_settings.previewConsumption <= 1.e9f)) m_settings.previewConsumption = 100;
-  V3_INFO("settings: type='%s' coordScale=%.3f heightScale=%.4f heightOffset=%.2f mode=%d",
+  m_settings.v3mfGfxHost = NormalizeGfxHostMode(m_settings.v3mfGfxHost, nullptr);
+  m_diagGfxHostMode.store(EncodeGfxHostMode(m_settings.v3mfGfxHost), std::memory_order_release);
+  V3_INFO("settings: type='%s' coordScale=%.3f heightScale=%.4f heightOffset=%.2f mode=%d v3mf_gfx_host=%s v3mf_panel=%d",
           m_settings.arrowType.c_str(), m_settings.coordScale, m_settings.heightScale,
-          m_settings.heightOffset, m_settings.routeMode);
+          m_settings.heightOffset, m_settings.routeMode,
+          m_settings.v3mfGfxHost.c_str(), int(m_settings.v3mfPanel));
   V3_INFO("settings flags: native=%d world_change=%d probe_econ=%d test_snapshot=%d",
           int(m_settings.nativeVariables), int(m_settings.testWorldChange),
           int(m_settings.probeEconomy), int(m_settings.testSnapshot));
@@ -2281,6 +2734,8 @@ void Overlay::SaveSettings() {
       << "probe_panel_market=" << (m_settings.probePanelMarket ? 1 : 0) << "\n"
       << "market_override=" << m_settings.marketOverride << "\n"
       << "piggyback=" << (m_piggyback ? 1 : 0) << "\n"
+      << "v3mf_gfx_host=" << m_settings.v3mfGfxHost << "\n"
+      << "v3mf_panel=" << (m_settings.v3mfPanel ? 1 : 0) << "\n"
       << "economy_beta=" << m_settings.economyBeta << "\n"
       << "economy_settle=" << (m_settings.economySettle ? 1 : 0) << "\n"
       << "economy_k1=" << m_settings.economyK1 << "\n"
@@ -2945,34 +3400,45 @@ void Overlay::HandleDeviceLost(IDXGISwapChain* swap, HRESULT reasonHr) {
 }
 
 void Overlay::LogVideoMemory(const char* tag, IDXGISwapChain* swap) {
-  if (!swap && !m_device) return;
-  IDXGIDevice* dxgiDevice = nullptr;
-  if (m_device && FAILED(m_device->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDevice))) dxgiDevice = nullptr;
-  if (!dxgiDevice && swap) {
-    ID3D11Device* dev = nullptr;
-    if (SUCCEEDED(swap->GetDevice(__uuidof(ID3D11Device), (void**)&dev)) && dev) {
-      dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDevice);
-      dev->Release();
-    }
-  }
-  if (!dxgiDevice) return;
-  IDXGIAdapter* adapter = nullptr;
-  if (SUCCEEDED(dxgiDevice->GetAdapter(&adapter)) && adapter) {
-    IDXGIAdapter3* adapter3 = nullptr;
-    if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), (void**)&adapter3)) && adapter3) {
-      DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-      if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
-        V3_INFO("VRAM PERF tag=%s usage_mib=%.2f budget_mib=%.2f available_mib=%.2f",
-                tag ? tag : "sample",
-                double(info.CurrentUsage) / (1024.0 * 1024.0),
-                double(info.Budget) / (1024.0 * 1024.0),
-                double(info.AvailableForReservation) / (1024.0 * 1024.0));
+  if (swap || m_device) {
+    IDXGIDevice* dxgiDevice = nullptr;
+    if (m_device && FAILED(m_device->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDevice))) dxgiDevice = nullptr;
+    if (!dxgiDevice && swap) {
+      ID3D11Device* dev = nullptr;
+      if (SUCCEEDED(swap->GetDevice(__uuidof(ID3D11Device), (void**)&dev)) && dev) {
+        dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDevice);
+        dev->Release();
       }
-      adapter3->Release();
     }
-    adapter->Release();
+    if (dxgiDevice) {
+      IDXGIAdapter* adapter = nullptr;
+      if (SUCCEEDED(dxgiDevice->GetAdapter(&adapter)) && adapter) {
+        IDXGIAdapter3* adapter3 = nullptr;
+        if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), (void**)&adapter3)) && adapter3) {
+          DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+          if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+            V3_INFO("VRAM PERF tag=%s usage_mib=%.2f budget_mib=%.2f available_mib=%.2f",
+                    tag ? tag : "sample",
+                    double(info.CurrentUsage) / (1024.0 * 1024.0),
+                    double(info.Budget) / (1024.0 * 1024.0),
+                    double(info.AvailableForReservation) / (1024.0 * 1024.0));
+          }
+          adapter3->Release();
+        }
+        adapter->Release();
+      }
+      dxgiDevice->Release();
+    }
   }
-  dxgiDevice->Release();
+  v3::v3mf_bridge::HostProcessMemoryStats ram{};
+  if (v3::v3mf_bridge::QueryHostProcessMemory(&ram)) {
+    V3_INFO("RAM PERF tag=%s private_mib=%.2f ws_mib=%.2f peak_ws_mib=%.2f faults=%u",
+            tag ? tag : "sample",
+            double(ram.private_bytes) / (1024.0 * 1024.0),
+            double(ram.working_set_bytes) / (1024.0 * 1024.0),
+            double(ram.peak_working_set_bytes) / (1024.0 * 1024.0),
+            unsigned(ram.page_fault_count));
+  }
 }
 
 bool Overlay::InitImGuiForFrame(const v3::gfx::GfxFrameContext& frame) {
@@ -3156,6 +3622,7 @@ void Overlay::RunPendingCapture() {
 
 void Overlay::RunMaintenanceOverlayFrame(const v3::gfx::GfxFrameContext& frame) {
   DrainPendingConfigBridgeValues();
+  DrainPendingConfigReload();
   auto* swap = static_cast<IDXGISwapChain*>(frame.swapChain);
   if (!m_imguiReady || !swap || !m_context) return;
   if (swap != m_swap) m_swap = swap;
@@ -3174,6 +3641,7 @@ void Overlay::RunMaintenanceOverlayFrame(const v3::gfx::GfxFrameContext& frame) 
 
 void Overlay::RenderOverlayFrame(const v3::gfx::GfxFrameContext& frame) {
   DrainPendingConfigBridgeValues();
+  DrainPendingConfigReload();
   auto* swap = static_cast<IDXGISwapChain*>(frame.swapChain);
   if (!m_imguiReady || !swap || !m_context) return;
   if (swap != m_swap) m_swap = swap;
@@ -3291,6 +3759,13 @@ void Overlay::OnPresentPostFrame(const v3::gfx::GfxFrameContext& frame) {
       LogVideoMemory("present", swap ? swap : m_swap);
     }
   }
+  if (m_panelAdapter.IsAttached() && m_panelAdapter.IsVisible()) {
+    const uint64_t nowMs = GetTickCount64();
+    if (nowMs - m_lastPanelPushAt >= 500) {
+      m_lastPanelPushAt = nowMs;
+      RefreshPanelSummarySnapshotFromCurrentState();
+    }
+  }
   Game::Instance().NextFrame();
   LogFlush(false);
 }
@@ -3362,6 +3837,7 @@ void Overlay::DrawStatus() {
                     : "version.dll -> freight/freight.dll");
   row("Graphics host", m_gfxAdapter ? m_gfxAdapter->BackendName() : "inactive");
   row("Map overlay", m_mapOverlayAdapter ? m_mapOverlayAdapter->BackendName() : "inactive");
+  row("V3MF panel", PanelAdapterStateName(m_panelAdapter.State()));
   row("Build", game.Ready() ? kGameVersion : "unsupported");
   if (!game.Ready()) {
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.55f, 0.45f, 1.0f));
@@ -3423,6 +3899,9 @@ void Overlay::PublishLogisticsDocument(std::shared_ptr<const LogisticsDocument> 
   }
   V3_INFO("publish document=%d synthetic=%d", int(document != nullptr),
           document ? int(document->synthetic) : -1);
+  if (m_panelAdapter.IsAttached() && m_panelAdapter.IsVisible()) {
+    PushPanelSummarySnapshot(document);
+  }
   PublishLogisticsVariables(document);
 }
 
@@ -4870,17 +5349,34 @@ void Overlay::DrawDiagnostics() {
                   m_geography->provinces.edges.size(), m_settings.routeMode == 2 ? "authored" : (m_settings.routeMode == 1 ? "province" : "straight"));
       ImGui::TextWrapped("last: %s", m_lastResult);
       ImGui::Text("log: %s", Narrow(LogPath()).c_str());
+      if (v3::v3mf_bridge::IsHostPluginMode()) {
+        const uint64_t nowMs = GetTickCount64();
+        if (nowMs - m_lastRamDiagAt >= 1000) {
+          m_lastRamDiagAt = nowMs;
+          v3::v3mf_bridge::HostProcessMemoryStats ram{};
+          m_hasCachedRamDiag = v3::v3mf_bridge::QueryHostProcessMemory(&ram);
+          if (m_hasCachedRamDiag) m_cachedRamDiag = ram;
+        }
+        if (m_hasCachedRamDiag) {
+          ImGui::Text("Process RAM: private %.1f MiB | ws %.1f MiB | peak %.1f MiB | faults %u",
+                      double(m_cachedRamDiag.private_bytes) / (1024.0 * 1024.0),
+                      double(m_cachedRamDiag.working_set_bytes) / (1024.0 * 1024.0),
+                      double(m_cachedRamDiag.peak_working_set_bytes) / (1024.0 * 1024.0),
+                      unsigned(m_cachedRamDiag.page_fault_count));
+        }
+      }
+      if (m_panelAdapter.IsAttached()) {
+        if (ImGui::Button("Toggle V3MF panel (Ctrl+F8)")) {
+          RefreshPanelSummarySnapshotFromCurrentState();
+          m_panelAdapter.RequestToggleVisibility();
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("panel %s", m_panelAdapter.IsVisible() ? "visible" : "hidden");
+      }
       if (ImGui::Button("Capture frame (readback.ppm)")) m_captureFrameRequested = true;
       ImGui::SameLine();
       if (ImGui::Button("Write diagnostics to log")) {
-        V3_INFO("DIAG build=%s ready=%d hooks=%d type=%p enabled=%d mode=%d pass=%llu "
-                "submitted=%llu uploads=%llu active=%d auto=%d last=%s",
-                kGameVersion, (int)Game::Instance().Ready(), (int)m_nativeHooks, m_type,
-                (int)m_settings.nativeEnabled, m_settings.routeMode,
-                (unsigned long long)m_passCalls, (unsigned long long)m_submitted,
-                (unsigned long long)m_uploadedRoutes, (int)m_routeActive,
-                (int)m_settings.autoTest, m_lastResult);
-        LogFlush(true);
+        WriteDiagnosticsSummaryToLog();
       }
     }
     ImGui::Separator();

@@ -17,14 +17,6 @@
 #include <stdexcept>
 
 namespace v3 {
-#ifdef FREIGHT_V3MF_PLUGIN
-namespace v3mf_bridge {
-// Declared in v3mf_plugin.h in Wave 3 by logi-builder; forward-declared here so
-// embedded_assets.cpp compiles against the frozen contract without stubbing.
-void InvalidateVfsNegCache();
-} // namespace v3mf_bridge
-#endif
-
 namespace {
 std::wstring runtimeRootOverride, runtimeRootDirectory, dataDirectory, assetArchive, guiArchive;
 std::atomic<bool> mountedArchiveLocal{false};

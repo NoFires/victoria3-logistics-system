@@ -285,6 +285,33 @@ bool LocalDxgiGfxAdapter::AcceptsFrame(const GfxFrameContext& frame) const noexc
   return InvokeBoolNoThrow(m_callbacks.isMainSwapChain, false, frame);
 }
 
+void LocalDxgiGfxAdapter::OnHostDeviceRebuilt() noexcept {
+  if (!IsActive()) return;
+  {
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    m_deadDevices.clear();
+  }
+  m_stats.hostDeviceResetReadyCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+void LocalDxgiGfxAdapter::ProbeCurrentDeviceHealth() noexcept {
+  if (!IsActive()) return;
+  const GfxDeviceState state = DeviceState();
+  if (state == GfxDeviceState::DeviceLost || state == GfxDeviceState::ShutDown) {
+    return;
+  }
+  void* currentDev = nullptr;
+  void* currentSwap = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    currentDev = m_device;
+    currentSwap = m_swapChain;
+  }
+  if (currentDev != nullptr && IsDeviceDeadOrRemoved(currentDev)) {
+    OnDeviceLost(currentSwap, kDxgiErrorDeviceRemoved);
+  }
+}
+
 void LocalDxgiGfxAdapter::OnPresentPre(const GfxFrameContext& frame) noexcept {
   if (!IsActive()) return;
   m_stats.presentPreCalls.fetch_add(1, std::memory_order_relaxed);
@@ -581,6 +608,8 @@ GfxHostStats LocalDxgiGfxAdapter::Stats() const noexcept {
   s.resizeAfterCalls = m_stats.resizeAfterCalls.load(std::memory_order_relaxed);
   s.deviceLostCount = m_stats.deviceLostCount.load(std::memory_order_relaxed);
   s.deviceResetCount = m_stats.deviceResetCount.load(std::memory_order_relaxed);
+  s.hostDeviceResetReadyCount =
+      m_stats.hostDeviceResetReadyCount.load(std::memory_order_relaxed);
   s.deadDeviceRejectedCount = m_stats.deadDeviceRejectedCount.load(std::memory_order_relaxed);
   s.hotkeyToggleCount = m_stats.hotkeyToggleCount.load(std::memory_order_relaxed);
   s.mouseCapturedCount = m_stats.mouseCapturedCount.load(std::memory_order_relaxed);
@@ -890,6 +919,10 @@ class V3mfGfxHostAdapter final : public IGfxHostAdapter {
     try {
       if (!user) return;
       auto* self = static_cast<V3mfGfxHostAdapter*>(user);
+      if (!self->m_active.load(std::memory_order_acquire) ||
+          self->m_serviceRevoked.load(std::memory_order_acquire)) {
+        return;
+      }
       GfxResizeContext ctx{};
       ctx.width = width;
       ctx.height = height;
@@ -897,6 +930,9 @@ class V3mfGfxHostAdapter final : public IGfxHostAdapter {
         self->OnResizeBefore(ctx);
       } else {
         self->OnResizeAfter(ctx);
+        // PR #39 gfx_hook_resize does not forward ResizeBuffers HRESULT; probe live
+        // device health immediately so DEVICE_REMOVED/RESET is caught without a 1-frame lag.
+        self->m_core.ProbeCurrentDeviceHealth();
       }
     } catch (...) {
     }
@@ -906,11 +942,18 @@ class V3mfGfxHostAdapter final : public IGfxHostAdapter {
     try {
       if (!user) return;
       auto* self = static_cast<V3mfGfxHostAdapter*>(user);
+      if (!self->m_active.load(std::memory_order_acquire) ||
+          self->m_serviceRevoked.load(std::memory_order_acquire)) {
+        return;
+      }
       if (is_lost != 0) {
         self->OnDeviceLost(nullptr, kDxgiErrorDeviceReset);
+      } else {
+        // Host signaled rebuild complete (including PR #39 silent [1, 0] device swap):
+        // clear stale dead-device address blacklist so a healthy COM device reusing
+        // the same address can rebuild on the next healthy Present frame.
+        self->m_core.OnHostDeviceRebuilt();
       }
-      // When is_lost == 0, the next healthy OnPresentPre(V3MF_GfxFrame*) delivers
-      // the fresh device/swapchain and triggers OnDeviceReset() automatically.
     } catch (...) {
     }
   }

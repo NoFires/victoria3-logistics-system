@@ -57,7 +57,12 @@ PLUGIN_KNOWN_CAPABILITIES: tuple[str, ...] = (
 PLUGIN_CAPABILITY_SYSTEM_DLLS: dict[str, frozenset[str]] = {
     "gfx": frozenset({"d3d11.dll", "dxgi.dll", "d3dcompiler_47.dll", "dwmapi.dll"}),
 }
-PLUGIN_EXPECTED_CAPABILITIES: frozenset[str] = frozenset({"hook", "gfx", "config", "content"})
+PLUGIN_EXPECTED_CAPABILITIES: frozenset[str] = frozenset({"hook", "gfx", "config", "content", "gui"})
+MAX_PE_IMAGE_BYTES = 128 * 1024 * 1024
+MIN_PE_SECTIONS = 1
+MAX_PE_SECTIONS = 96
+IMAGE_FILE_DLL = 0x2000
+V3MF_SDK_HEADER_SUFFIXES = frozenset({".h", ".hpp"})
 PLUGIN_FORBIDDEN_RUNTIME_DLLS = frozenset({
     "libgcc_s_seh-1.dll",
     "libgcc_s_dw2-1.dll",
@@ -194,15 +199,30 @@ def _read_cstr_bytes(data: bytes, offset: int, max_len: int = 512) -> str:
     return data[offset:end].decode("utf-8", errors="replace")
 
 
-def _parse_pe64_dirs(data: bytes, label: str) -> tuple[int, list[tuple[int, int]], list[tuple[int, int, int, int]]]:
-    if len(data) < 0x40 or data[:2] != b"MZ":
-        raise ValueError(f"Not a valid PE binary ({label}): missing MZ header")
+def _parse_pe64_dirs(
+    data: bytes,
+    label: str,
+    *,
+    require_dll: bool = True,
+) -> tuple[int, list[tuple[int, int]], list[tuple[int, int, int, int]]]:
+    if len(data) > MAX_PE_IMAGE_BYTES:
+        raise ValueError(f"PE binary exceeds {MAX_PE_IMAGE_BYTES} byte host limit ({label}): {len(data)} bytes")
+    if len(data) < 0x100 or data[:2] != b"MZ":
+        raise ValueError(f"Not a valid PE binary ({label}): missing MZ header or image too small")
     pe_off = struct.unpack_from("<I", data, 0x3C)[0]
-    if pe_off + 24 > len(data) or data[pe_off : pe_off + 4] != b"PE\x00\x00":
-        raise ValueError(f"Not a valid PE binary ({label}): missing PE signature")
-    machine, num_sections, _, _, _, opt_size, _ = struct.unpack_from("<HHIIIHH", data, pe_off + 4)
+    if pe_off < 0x40 or pe_off + 24 > len(data) or data[pe_off : pe_off + 4] != b"PE\x00\x00":
+        raise ValueError(f"Not a valid PE binary ({label}): invalid e_lfanew or missing PE signature")
+    machine, num_sections, _, _, _, opt_size, characteristics = struct.unpack_from("<HHIIIHH", data, pe_off + 4)
     if machine != 0x8664:
         raise ValueError(f"Expected x64 PE machine (0x8664) for {label}, got {machine:#x}")
+    if require_dll and not (characteristics & IMAGE_FILE_DLL):
+        raise ValueError(
+            f"Expected PE DLL (IMAGE_FILE_DLL={IMAGE_FILE_DLL:#x}) for {label}, got characteristics={characteristics:#x}"
+        )
+    if not (MIN_PE_SECTIONS <= num_sections <= MAX_PE_SECTIONS):
+        raise ValueError(
+            f"Invalid PE section count for {label}: {num_sections} (expected {MIN_PE_SECTIONS}..{MAX_PE_SECTIONS})"
+        )
     opt_off = pe_off + 24
     if opt_off + opt_size > len(data) or opt_size < 112 + 3 * 8:
         raise ValueError(f"Invalid PE32+ optional header ({label})")
@@ -627,6 +647,53 @@ def verify_plugin_bundle(
     return manifest
 
 
+def verify_v3mf_sdk_headers(v3mf_sdk: Path, repo_root: Path | None = None) -> list[str]:
+    """Verify flat native/third_party/v3mf/ headers match <v3mf_sdk>/{include,sdk}/ by filename and SHA-256."""
+    sdk_root = v3mf_sdk.resolve()
+    local_dir = ((repo_root or ROOT).resolve() / "native" / "third_party" / "v3mf")
+    if not local_dir.is_dir():
+        raise FileNotFoundError(f"Local V3MF header mirror directory not found: {local_dir}")
+
+    sdk_headers: dict[str, Path] = {}
+    for sub in ("include", "sdk"):
+        sub_dir = sdk_root / sub
+        if not sub_dir.is_dir():
+            raise FileNotFoundError(f"V3MF SDK header directory not found: {sub_dir}")
+        for entry in sorted(sub_dir.iterdir(), key=lambda p: p.name.lower()):
+            if not entry.is_file() or entry.suffix.lower() not in V3MF_SDK_HEADER_SUFFIXES:
+                continue
+            if entry.name in sdk_headers:
+                raise ValueError(f"Duplicate V3MF SDK header filename across include/ and sdk/: {entry.name}")
+            sdk_headers[entry.name] = entry
+    if not sdk_headers:
+        raise ValueError(f"No V3MF SDK headers found under {sdk_root}/{{include,sdk}}")
+
+    local_headers: dict[str, Path] = {
+        entry.name: entry
+        for entry in sorted(local_dir.iterdir(), key=lambda p: p.name.lower())
+        if entry.is_file() and entry.suffix.lower() in V3MF_SDK_HEADER_SUFFIXES
+    }
+    missing = sorted(set(sdk_headers) - set(local_headers))
+    extra = sorted(set(local_headers) - set(sdk_headers))
+    mismatched = sorted(
+        name
+        for name in (set(sdk_headers) & set(local_headers))
+        if sha256_bytes(sdk_headers[name].read_bytes()) != sha256_bytes(local_headers[name].read_bytes())
+    )
+    problems: list[str] = []
+    if missing:
+        problems.append(f"missing={missing}")
+    if extra:
+        problems.append(f"extra={extra}")
+    if mismatched:
+        problems.append(f"sha256_mismatch={mismatched}")
+    if problems:
+        raise ValueError(
+            f"Local V3MF SDK header mirror ({local_dir}) does not match {sdk_root}: {'; '.join(problems)}"
+        )
+    return sorted(sdk_headers)
+
+
 def _run_v3mf_sdk_check(v3mf_sdk: Path, plugin_dir: Path) -> dict:
     checker = v3mf_sdk.resolve() / "tools" / "v3mf_build.py"
     if not checker.is_file():
@@ -728,6 +795,7 @@ def package_plugin_release(
     verify_embedded_core(dll_bytes, base_root, str(dll_path))
     verify_core_profile(dll_bytes, profile, base_root, str(dll_path))
     if v3mf_sdk is not None:
+        verify_v3mf_sdk_headers(v3mf_sdk, base_root)
         _run_v3mf_sdk_check(v3mf_sdk, plugin_dir)
     return _write_reproducible_zip(
         out,
@@ -781,7 +849,7 @@ def package_release(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", required=True, help="Release tag or dev identifier (e.g. v0.1.1)")
+    parser.add_argument("--tag", default=None, help="Release tag or dev identifier (e.g. v0.1.1)")
     parser.add_argument("--profile", default=PROFILE_DEFAULT, help=f"Game profile (default {PROFILE_DEFAULT})")
     parser.add_argument("--plugin", action="store_true", help="Package the V3ModFramework plugin bundle (no version.dll)")
     parser.add_argument(
@@ -793,7 +861,12 @@ def main() -> int:
         "--v3mf-sdk",
         type=Path,
         default=None,
-        help="Optional V3ModFramework SDK root; runs <v3mf_sdk>/tools/v3mf_build.py --check-plugin",
+        help="Optional V3ModFramework SDK root; verifies mirrored headers SHA-256 and runs v3mf_build.py --check-plugin",
+    )
+    parser.add_argument(
+        "--check-sdk-headers",
+        action="store_true",
+        help="Verify native/third_party/v3mf/ headers match --v3mf-sdk/{include,sdk}/ by filename and SHA-256, then exit",
     )
     parser.add_argument("--dist-dir", type=Path, default=None, help="Dist directory (default dist/ or dist-plugin/ with --plugin)")
     parser.add_argument(
@@ -803,6 +876,18 @@ def main() -> int:
         help="Output directory for ZIP and SHA256SUMS.txt / SHA256SUMS-plugin.txt",
     )
     args = parser.parse_args()
+
+    if args.check_sdk_headers:
+        if args.v3mf_sdk is None:
+            parser.error("--check-sdk-headers requires --v3mf-sdk")
+        if args.plugin or args.tag is not None:
+            parser.error("--check-sdk-headers is standalone and cannot be combined with --plugin or --tag")
+        headers = verify_v3mf_sdk_headers(args.v3mf_sdk, ROOT)
+        print(f"OK: verified {len(headers)} V3MF SDK headers against {args.v3mf_sdk.resolve()}")
+        return 0
+
+    if not args.tag:
+        parser.error("--tag is required unless --check-sdk-headers is specified")
 
     if not args.plugin:
         if args.v3mf_sdk is not None:

@@ -999,7 +999,8 @@ struct FakeV3mfMapOverlayHost {
   uint64_t hits = 0;
   uint64_t failures = 0;
   uint64_t dropped = 0;
-  uint64_t generation = 0;
+  uint64_t sessionGen = 1;
+  uint64_t overlayGen = 1;
   uint64_t nextHandle = 1;
 
   std::unordered_map<std::string, V3MF_ArrowHandle> hashToHandle;
@@ -1013,6 +1014,7 @@ struct FakeV3mfMapOverlayHost {
   float lastMoveLength = 0.0f;
 
   std::atomic<int> submitBatchCalls{0};
+  std::atomic<int> submitBusyRejects{0};
   std::atomic<int> clearOwnerCalls{0};
   std::atomic<int> deviceLostCalls{0};
   std::atomic<int> sessionResetCalls{0};
@@ -1093,6 +1095,15 @@ struct FakeV3mfMapOverlayHost {
     if (CheckRevoked(h)) return V3MF_EFAIL;
     h->submitBatchCalls.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(h->mu);
+    // Mirror PR #39 map_overlay.c:484: non-zero session_gen must match host sessionGen.
+    if (batch->session_gen != 0u && batch->session_gen != h->sessionGen) {
+      h->dropped += batch->count;
+      if (outHandles && batch->count > 0u) {
+        std::memset(outHandles, 0, sizeof(V3MF_ArrowHandle) * batch->count);
+      }
+      h->submitBusyRejects.fetch_add(1, std::memory_order_relaxed);
+      return V3MF_EBUSY;
+    }
     if (h->forceSubmitRc != V3MF_OK) {
       if (h->forceSubmitRc == V3MF_EQUOTA) {
         // Mirror PR #33 map_overlay.c: already-cached hits still populate handles[] even on V3MF_EQUOTA.
@@ -1124,7 +1135,8 @@ struct FakeV3mfMapOverlayHost {
     for (uint32_t i = 0; i < batch->count; ++i) {
       const auto& d = batch->descs[i];
       if (d.struct_size < sizeof(V3MF_ArrowDesc) || !d.style_name || !d.style_name[0] ||
-          d.width <= 0.0f || d.point_count < 2 || !d.points) {
+          d.width <= 0.0f || d.point_count < 2 || !d.points ||
+          (d.session_gen != 0u && d.session_gen != h->sessionGen)) {
         ++h->dropped;
         if (outHandles) outHandles[i] = 0;
         continue;
@@ -1141,7 +1153,7 @@ struct FakeV3mfMapOverlayHost {
           ++h->dropped;
           if (outHandles) outHandles[i] = 0;
         } else {
-          const V3MF_ArrowHandle handle = ((h->generation + 1u) << 32) | (h->nextHandle++);
+          const V3MF_ArrowHandle handle = (h->overlayGen << 32) | (h->nextHandle++);
           h->hashToHandle[key] = handle;
           ++h->activeSlots;
           ++coldBuilt;
@@ -1172,9 +1184,12 @@ struct FakeV3mfMapOverlayHost {
     if (CheckRevoked(h)) return V3MF_EFAIL;
     h->deviceLostCalls.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(h->mu);
+    // Mirror PR #39 map_overlay.c:748-750: device lost increments overlayGen ONLY,
+    // never mutating sessionGen.
     h->retiredSlots = std::min(h->capacity, h->retiredSlots + h->activeSlots);
     h->activeSlots = 0;
     h->pending = 0;
+    ++h->overlayGen;
     h->hashToHandle.clear();
     return V3MF_OK;
   }
@@ -1185,10 +1200,17 @@ struct FakeV3mfMapOverlayHost {
     if (CheckRevoked(h)) return V3MF_EFAIL;
     h->sessionResetCalls.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(h->mu);
-    if (newGen < h->generation) {
+    // Mirror map_overlay.c:658-667: reject stale non-zero newGen < sessionGen,
+    // otherwise advance sessionGen and increment overlayGen.
+    if (newGen != 0u && newGen < h->sessionGen) {
       return V3MF_EBUSY;
     }
-    h->generation = newGen;
+    if (newGen == 0u) {
+      ++h->sessionGen;
+    } else {
+      h->sessionGen = newGen;
+    }
+    ++h->overlayGen;
     h->pending = 0;
     return V3MF_OK;
   }
@@ -1207,7 +1229,8 @@ struct FakeV3mfMapOverlayHost {
     out->hits = h->hits;
     out->failures = h->failures;
     out->dropped = h->dropped;
-    out->generation = h->generation;
+    // Mirror map_overlay.c:705: stats.generation reports overlayGen, NOT sessionGen.
+    out->generation = h->overlayGen;
     return V3MF_OK;
   }
 };
@@ -1225,8 +1248,8 @@ void TestWave2PathAV3mfMapOverlayLifecycleAndFallback() {
     SimulatedNativeEngine engine;
     engine.Init();
     MapOverlayFactoryOptions defaultOpt;
-    Require(!defaultOpt.preferV3mfMapOverlayService,
-            "MapOverlayFactoryOptions::preferV3mfMapOverlayService defaults to false");
+    Require(!defaultOpt.preferV3mfMapOverlayService && !defaultOpt.hostGfxCouplesMapOverlayLost,
+            "MapOverlayFactoryOptions defaults preferV3mfMapOverlayService=false and hostGfxCouplesMapOverlayLost=false");
     defaultOpt.hasGfxCapability = true;
     defaultOpt.v3mfMapOverlayService = &host.table;
     defaultOpt.localConfig.ops = engine.MakeOps();
@@ -1365,11 +1388,14 @@ void TestWave2PathAV3mfMapOverlayLifecycleAndFallback() {
                 host.sessionResetCalls.load() == resetCallsBeforeWorldOnly,
             "world-only change synchronizes via clear_owner without calling notify_session_reset");
 
-    // Host already advanced global generation (e.g. host.generation = 5) -> notify_session_reset(2)
-    // returns V3MF_EBUSY; Path-A must recover cleanly instead of deadlocking in retired state.
+    // Host already advanced global sessionGen=5 while overlayGen=8 (divergent due to
+    // earlier device losses) -> notify_session_reset(2) returns V3MF_EBUSY; Path-A must
+    // pass session_gen=0 ("current session") rather than copying overlayGen=8 (which would
+    // trigger V3MF_EBUSY deadlock against host sessionGen=5).
     {
       std::lock_guard<std::mutex> lock(host.mu);
-      host.generation = 5;
+      host.sessionGen = 5;
+      host.overlayGen = 8;
     }
     facade.OnDestroyNativeWorld(0xFACE0003ull, 4);
     facade.OnSessionReset(2, 4);
@@ -1379,22 +1405,36 @@ void TestWave2PathAV3mfMapOverlayLifecycleAndFallback() {
     pass.currentWorldEpoch = 4;
     pass.currentSessionGen = 2;
     Require(facade.OnRenderPass(pass) == 40 && !facade.IsWorldRetired() &&
-                host.lastSessionGen == 5,
-            "V3MF_EBUSY on notify_session_reset aligns with host generation instead of stalling");
+                host.lastSessionGen == 0 && host.submitBusyRejects.load() == 0,
+            "V3MF_EBUSY on notify_session_reset uses session_gen=0 instead of overlayGen=8");
+
+    // Once a subsequent session reset advances past host.sessionGen (6 > 5), notify_session_reset(6)
+    // returns V3MF_OK and clears the current-session fallback so batch.session_gen == 6 is sent.
+    facade.OnDestroyNativeWorld(0xFACE0004ull, 5);
+    facade.OnSessionReset(6, 5);
+    Require(facade.SubmitViewBatch({batch40, 5, 5, 6, true, true, false, false}),
+            "Path-A accepts world 5 / session 6 batch");
+    pass.frame = 8;
+    pass.currentWorldEpoch = 5;
+    pass.currentSessionGen = 6;
+    Require(facade.OnRenderPass(pass) == 40 && !facade.IsWorldRetired() &&
+                host.sessionGen == 6 && host.lastSessionGen == 6 &&
+                host.submitBusyRejects.load() == 0,
+            "subsequent V3MF_OK notify_session_reset restores explicit session_gen submission");
 
     // Partial cache hits + V3MF_EQUOTA: preserve materialized hit count instead of zeroing it.
     RibbonBatch mixedBatch;
     for (int i = 0; i < 10; ++i) mixedBatch.push_back(MakeTestRibbon(float(i)));  // 10 cached hits
     for (int i = 200; i < 205; ++i) mixedBatch.push_back(MakeTestRibbon(float(i)));  // 5 new -> EQUOTA
     host.forceSubmitRc = V3MF_EQUOTA;
-    Require(facade.SubmitViewBatch({mixedBatch, 5, 4, 2, true, true, false, false}),
+    Require(facade.SubmitViewBatch({mixedBatch, 6, 5, 6, true, true, false, false}),
             "Path-A accepts mixed hit/miss batch under V3MF_EQUOTA");
-    pass.frame = 8;
+    pass.frame = 9;
     const int callsBeforePartialQuota = host.submitBatchCalls.load();
     Require(facade.OnRenderPass(pass) == 10 && facade.Stats().visibleArrowCount == 10 &&
                 host.submitBatchCalls.load() == callsBeforePartialQuota + 1,
             "V3MF_EQUOTA preserves 10 already-cached materialized handles");
-    pass.frame = 9;
+    pass.frame = 10;
     Require(facade.OnRenderPass(pass) == 10 &&
                 host.submitBatchCalls.load() == callsBeforePartialQuota + 1,
             "unchanged view after partial V3MF_EQUOTA does not spin-retry submit_view_batch");
@@ -1402,7 +1442,7 @@ void TestWave2PathAV3mfMapOverlayLifecycleAndFallback() {
 
     // Device loss retires all 40 active slots permanently in host stats.
     facade.OnDeviceLost();
-    pass.frame = 10;
+    pass.frame = 11;
     pass.deviceReady = false;
     pass.activeDevice = nullptr;
     Require(facade.OnRenderPass(pass) == 0 && host.deviceLostCalls.load() == 1 &&
@@ -1413,7 +1453,7 @@ void TestWave2PathAV3mfMapOverlayLifecycleAndFallback() {
     // Full V3MF_EQUOTA (0 hits after device loss cleared cache) degrades gracefully without spinning.
     host.forceSubmitRc = V3MF_EQUOTA;
     bool consumed = false;
-    pass.frame = 11;
+    pass.frame = 12;
     pass.deviceReady = true;
     pass.activeDevice = reinterpret_cast<void*>(0xEE02);
     pass.outConsumedPoolReset = &consumed;
@@ -1421,7 +1461,7 @@ void TestWave2PathAV3mfMapOverlayLifecycleAndFallback() {
     Require(facade.OnRenderPass(pass) == 0 && consumed &&
                 host.submitBatchCalls.load() == callsBeforeQuota + 1,
             "Path-A V3MF_EQUOTA with 0 hits degrades gracefully after consuming device reset");
-    pass.frame = 12;
+    pass.frame = 13;
     Require(facade.OnRenderPass(pass) == 0 &&
                 host.submitBatchCalls.load() == callsBeforeQuota + 1,
             "Path-A does not spin-retry unchanged view after full V3MF_EQUOTA");
@@ -1472,6 +1512,83 @@ void TestWave2PathAV3mfMapOverlayLifecycleAndFallback() {
     pass.activeDevice = reinterpret_cast<void*>(0xEF01);
     Require(facade.OnRenderPass(pass) == 2,
             "LocalMapOverlayAdapter renders preserved view batch immediately after Path-A revocation");
+    facade.Deactivate();
+    host.Unbind();
+  }
+
+  // Part 4: PR #39 hostGfxCouplesMapOverlayLost == true skips duplicate svc->notify_device_lost()
+  // when gfx.c::device_lost_hook has already called v3mf_map_overlay_on_device_lost(), preventing
+  // double overlayGen increments while keeping sessionGen intact so post-loss submits never hit V3MF_EBUSY.
+  {
+    FakeV3mfMapOverlayHost host;
+    host.Bind();
+
+    SimulatedNativeEngine engine;
+    engine.Init();
+    MapOverlayFactoryOptions opt;
+    opt.preferV3mfMapOverlayService = true;
+    opt.hasGfxCapability = true;
+    opt.v3mfMapOverlayService = &host.table;
+    opt.hostGfxCouplesMapOverlayLost = true;
+    opt.localConfig.initialSessionGen = 1;
+    opt.localConfig.ops = engine.MakeOps();
+
+    ResilientMapOverlayAdapter facade(opt);
+    Require(facade.Activate(), "coupled Path-A V3mfMapOverlayAdapter activates");
+
+    RibbonBatch batch12;
+    for (int i = 0; i < 12; ++i) batch12.push_back(MakeTestRibbon(float(i)));
+    Require(facade.SubmitViewBatch({batch12, 1, 1, 1, true, true, false, false}),
+            "coupled Path-A accepts 12-ribbon batch with explicit sessionGen=1");
+
+    MapOverlayRenderPassInput pass{};
+    pass.frame = 1;
+    pass.expectedDomain = 0;
+    pass.expectedStage = 1;
+    pass.passContext = {{0, 1}, {1, 1}, {0, 1}};
+    pass.currentWorldEpoch = 1;
+    pass.currentSessionGen = 1;
+    pass.deviceReady = true;
+    pass.activeDevice = reinterpret_cast<void*>(0xF101);
+    Require(facade.OnRenderPass(pass) == 12 && host.submitBusyRejects.load() == 0,
+            "coupled Path-A materializes 12 arrows");
+
+    // Simulate PR #39 gfx.c::device_lost_hook calling v3mf_map_overlay_on_device_lost() ONCE
+    // before notifying subscribers (increments overlayGen ONLY; sessionGen remains 1).
+    const uint64_t overlayGenBeforeLost = host.overlayGen;
+    const uint64_t sessionGenBeforeLost = host.sessionGen;
+    Require(FakeV3mfMapOverlayHost::NotifyDeviceLost() == V3MF_OK,
+            "simulated host gfx device_lost_hook invokes map_overlay_on_device_lost");
+    Require(host.deviceLostCalls.load() == 1 && host.overlayGen == overlayGenBeforeLost + 1 &&
+                host.sessionGen == sessionGenBeforeLost,
+            "host gfx device_lost_hook incremented overlayGen once without altering sessionGen");
+
+    // Now Freight receives device-lost and runs render passes (lost -> healthy).
+    facade.OnDeviceLost();
+    pass.frame = 2;
+    pass.deviceReady = false;
+    pass.activeDevice = nullptr;
+    Require(facade.OnRenderPass(pass) == 0, "coupled Path-A blocks submission while device lost");
+    Require(host.deviceLostCalls.load() == 1 && host.overlayGen == overlayGenBeforeLost + 1 &&
+                host.sessionGen == sessionGenBeforeLost,
+            "hostGfxCouplesMapOverlayLost skips duplicate svc->notify_device_lost()");
+    Require(facade.RetiredSlotCount() == 12 &&
+                facade.RemainingQuota() == kMaxArrowPoolSlots - 12 &&
+                facade.Stats().deviceResets == 1 && facade.Stats().visibleArrowCount == 0,
+            "coupled Path-A still syncs retired_slots, quota, and local reset state");
+
+    bool consumed = false;
+    pass.frame = 3;
+    pass.deviceReady = true;
+    pass.activeDevice = reinterpret_cast<void*>(0xF102);
+    pass.outConsumedPoolReset = &consumed;
+    Require(facade.OnRenderPass(pass) == 12 && consumed &&
+                host.deviceLostCalls.load() == 1 && host.overlayGen == overlayGenBeforeLost + 1 &&
+                host.sessionGen == sessionGenBeforeLost &&
+                host.lastSessionGen == sessionGenBeforeLost &&
+                host.submitBusyRejects.load() == 0,
+            "coupled Path-A rebuilds 12 arrows with intact sessionGen=1 and zero V3MF_EBUSY");
+
     facade.Deactivate();
     host.Unbind();
   }
